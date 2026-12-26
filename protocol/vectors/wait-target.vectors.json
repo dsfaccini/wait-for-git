@@ -1,0 +1,151 @@
+{
+  "valid": [
+    {
+      "name": "pr_ready_with_options",
+      "payload": {
+        "kind": "pr_ready",
+        "prNumber": 42,
+        "allowDraft": false,
+        "requireMergeable": true,
+        "startupGraceMs": 60000,
+        "cancelGraceMs": 90000,
+        "ignore": ["codecov/*"],
+        "awaitCheck": ["ci/*"]
+      }
+    },
+    {
+      "name": "pr_ci",
+      "payload": {
+        "kind": "pr_ci",
+        "prNumber": 42,
+        "ignore": ["flake-*"]
+      }
+    },
+    {
+      "name": "pr_review",
+      "payload": {
+        "kind": "pr_review",
+        "prNumber": 42,
+        "requireApproval": true,
+        "excludeAuthor": ["dependabot[bot]"],
+        "marker": "review-bot:v2",
+        "since": "2026-12-26T15:00:00Z"
+      }
+    },
+    {
+      "name": "pr_comment",
+      "payload": {
+        "kind": "pr_comment",
+        "prNumber": 42,
+        "author": "github-actions[bot]",
+        "marker": "coverage-report",
+        "since": "2026-12-26T15:00:00Z"
+      }
+    },
+    {
+      "name": "pr_label",
+      "payload": {
+        "kind": "pr_label",
+        "prNumber": 42,
+        "label": "ready-to-merge",
+        "mode": "present"
+      }
+    },
+    {
+      "name": "pr_queue",
+      "payload": {
+        "kind": "pr_queue",
+        "prNumber": 42
+      }
+    },
+    {
+      "name": "pr_closed",
+      "payload": {
+        "kind": "pr_closed",
+        "prNumber": 42
+      }
+    },
+    {
+      "name": "run_by_id",
+      "payload": {
+        "kind": "run",
+        "runId": 2002,
+        "cancelGraceMs": 90000
+      }
+    },
+    {
+      "name": "status_by_context",
+      "payload": {
+        "kind": "status",
+        "ref": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "context": "deploy/preview"
+      }
+    },
+    {
+      "name": "issue_comment",
+      "payload": {
+        "kind": "issue",
+        "issueNumber": 100,
+        "mode": "comment",
+        "marker": "triage-bot"
+      }
+    },
+    {
+      "name": "release_tag_glob",
+      "payload": {
+        "kind": "release",
+        "tagPattern": "v1.*",
+        "includePrerelease": false,
+        "includeDraft": false
+      }
+    },
+    {
+      "name": "deploy_production",
+      "payload": {
+        "kind": "deploy",
+        "environment": "production",
+        "headSha": "beefcafebeefcafebeefcafebeefcafebeefcafe"
+      }
+    },
+    {
+      "name": "event_generic",
+      "payload": {
+        "kind": "event",
+        "eventType": "release",
+        "action": "published",
+        "sinceSeq": 10
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown_kind",
+      "payload": {
+        "kind": "pr_magic",
+        "prNumber": 42
+      }
+    },
+    {
+      "name": "zero_pr_number",
+      "payload": {
+        "kind": "pr_ready",
+        "prNumber": 0
+      }
+    },
+    {
+      "name": "status_missing_context",
+      "payload": {
+        "kind": "status",
+        "ref": "main"
+      }
+    },
+    {
+      "name": "negative_grace_ms",
+      "payload": {
+        "kind": "pr_ci",
+        "prNumber": 42,
+        "cancelGraceMs": -5
+      }
+    }
+  ]
+}

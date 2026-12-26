@@ -1,0 +1,333 @@
+{
+  "valid": [
+    {
+      "name": "check_run_completed_success",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_check_001",
+        "repo": "acme/widgets",
+        "event": "check_run",
+        "action": "completed",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "runId": 1001,
+        "runAttempt": 1,
+        "actor": "github-actions[bot]",
+        "actorIsBot": true,
+        "state": "completed",
+        "conclusion": "success",
+        "context": "test-suite",
+        "url": "https://github.com/acme/widgets/runs/5001"
+      }
+    },
+    {
+      "name": "check_suite_queued_human_push",
+      "payload": {
+        "seq": 2,
+        "deliveryId": "del_suite_002",
+        "repo": "acme/widgets",
+        "event": "check_suite",
+        "action": "requested",
+        "receivedAt": "2026-12-26T16:01:00Z",
+        "prNumbers": [42, 43],
+        "headSha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "actor": "octocat",
+        "actorIsBot": false,
+        "state": "queued",
+        "conclusion": null
+      }
+    },
+    {
+      "name": "workflow_run_lazy_rerun",
+      "payload": {
+        "seq": 3,
+        "deliveryId": "del_wf_003",
+        "repo": "acme/widgets",
+        "event": "workflow_run",
+        "action": "in_progress",
+        "receivedAt": "2026-12-26T16:02:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "runId": 2002,
+        "runAttempt": 2,
+        "actor": "octocat",
+        "actorIsBot": false,
+        "state": "in_progress",
+        "conclusion": null,
+        "context": "CI"
+      }
+    },
+    {
+      "name": "commit_status_failure",
+      "payload": {
+        "seq": 4,
+        "deliveryId": "del_status_004",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:03:00Z",
+        "prNumbers": [],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "actor": "ci-status[bot]",
+        "actorIsBot": true,
+        "state": "failure",
+        "context": "deploy/preview",
+        "url": "https://ci.example.test/builds/99"
+      }
+    },
+    {
+      "name": "pull_request_review_bot_with_marker",
+      "payload": {
+        "seq": 5,
+        "deliveryId": "del_review_005",
+        "repo": "acme/widgets",
+        "event": "pull_request_review",
+        "action": "submitted",
+        "receivedAt": "2026-12-26T16:04:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "actor": "github-actions[bot]",
+        "actorIsBot": true,
+        "state": "APPROVED",
+        "marker": "review-bot:v2",
+        "url": "https://github.com/acme/widgets/pull/42#pullrequestreview-77"
+      }
+    },
+    {
+      "name": "issue_comment_edited_with_marker",
+      "payload": {
+        "seq": 6,
+        "deliveryId": "del_comment_006",
+        "repo": "acme/widgets",
+        "event": "issue_comment",
+        "action": "edited",
+        "receivedAt": "2026-12-26T16:05:00Z",
+        "prNumbers": [42],
+        "actor": "github-actions[bot]",
+        "actorIsBot": true,
+        "marker": "coverage-report",
+        "url": "https://github.com/acme/widgets/pull/42#issuecomment-88"
+      }
+    },
+    {
+      "name": "pull_request_labeled",
+      "payload": {
+        "seq": 7,
+        "deliveryId": "del_pr_007",
+        "repo": "acme/widgets",
+        "event": "pull_request",
+        "action": "labeled",
+        "receivedAt": "2026-12-26T16:06:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "actor": "maintainer",
+        "actorIsBot": false,
+        "state": "OPEN",
+        "label": "ready-to-merge"
+      }
+    },
+    {
+      "name": "merge_group_destroyed_merged",
+      "payload": {
+        "seq": 8,
+        "deliveryId": "del_mg_008",
+        "repo": "acme/widgets",
+        "event": "merge_group",
+        "action": "destroyed",
+        "receivedAt": "2026-12-26T16:07:00Z",
+        "prNumbers": [],
+        "headSha": "beefcafebeefcafebeefcafebeefcafebeefcafe",
+        "actorIsBot": false,
+        "state": "merged"
+      }
+    },
+    {
+      "name": "deployment_status_success",
+      "payload": {
+        "seq": 9,
+        "deliveryId": "del_dep_009",
+        "repo": "acme/widgets",
+        "event": "deployment_status",
+        "action": "created",
+        "receivedAt": "2026-12-26T16:08:00Z",
+        "prNumbers": [],
+        "headSha": "beefcafebeefcafebeefcafebeefcafebeefcafe",
+        "actor": "deploy-bot[bot]",
+        "actorIsBot": true,
+        "state": "success",
+        "context": "production"
+      }
+    },
+    {
+      "name": "release_published",
+      "payload": {
+        "seq": 10,
+        "deliveryId": "del_rel_010",
+        "repo": "acme/widgets",
+        "event": "release",
+        "action": "published",
+        "receivedAt": "2026-12-26T16:09:00Z",
+        "prNumbers": [],
+        "actor": "release-bot[bot]",
+        "actorIsBot": true,
+        "context": "v1.2.3"
+      }
+    },
+    {
+      "name": "repository_advisory_published",
+      "payload": {
+        "seq": 11,
+        "deliveryId": "del_adv_011",
+        "repo": "acme/widgets",
+        "event": "repository_advisory",
+        "action": "published",
+        "receivedAt": "2026-12-26T16:10:00Z",
+        "prNumbers": [],
+        "actor": "security-team",
+        "actorIsBot": false,
+        "state": "published",
+        "context": "GHSA-0000-0000-0001"
+      }
+    },
+    {
+      "name": "pull_request_review_comment_created",
+      "payload": {
+        "seq": 12,
+        "deliveryId": "del_prc_012",
+        "repo": "acme/widgets",
+        "event": "pull_request_review_comment",
+        "action": "created",
+        "receivedAt": "2026-12-26T16:11:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "actor": "reviewer",
+        "actorIsBot": false,
+        "marker": "inline-note",
+        "url": "https://github.com/acme/widgets/pull/42#discussion_r801"
+      }
+    },
+    {
+      "name": "pull_request_review_thread_resolved",
+      "payload": {
+        "seq": 13,
+        "deliveryId": "del_prt_013",
+        "repo": "acme/widgets",
+        "event": "pull_request_review_thread",
+        "action": "resolved",
+        "receivedAt": "2026-12-26T16:12:00Z",
+        "prNumbers": [42],
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "actor": "octocat",
+        "actorIsBot": false,
+        "state": "resolved"
+      }
+    },
+    {
+      "name": "deployment_protection_rule_requested",
+      "payload": {
+        "seq": 14,
+        "deliveryId": "del_dpr_014",
+        "repo": "acme/widgets",
+        "event": "deployment_protection_rule",
+        "action": "requested",
+        "receivedAt": "2026-12-26T16:13:00Z",
+        "prNumbers": [42],
+        "headSha": "beefcafebeefcafebeefcafebeefcafebeefcafe",
+        "actor": "deploy-bot[bot]",
+        "actorIsBot": true,
+        "state": "requested",
+        "context": "production",
+        "url": "https://deploy.example.test/callback/302"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "negative_seq",
+      "payload": {
+        "seq": -1,
+        "deliveryId": "del_bad_1",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false
+      }
+    },
+    {
+      "name": "invalid_repo_format",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_bad_2",
+        "repo": "not-a-repo",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false
+      }
+    },
+    {
+      "name": "empty_delivery_id",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false
+      }
+    },
+    {
+      "name": "invalid_received_at_timestamp",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_bad_4",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "not-a-timestamp",
+        "prNumbers": [],
+        "actorIsBot": false
+      }
+    },
+    {
+      "name": "invalid_url",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_bad_5",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false,
+        "url": "not-a-url"
+      }
+    },
+    {
+      "name": "javascript_scheme_url",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_bad_6",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false,
+        "url": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "userinfo_embedded_url",
+      "payload": {
+        "seq": 1,
+        "deliveryId": "del_bad_7",
+        "repo": "acme/widgets",
+        "event": "status",
+        "receivedAt": "2026-12-26T16:00:00Z",
+        "prNumbers": [],
+        "actorIsBot": false,
+        "url": "https://user:pass@example.test/build/1"
+      }
+    }
+  ]
+}
