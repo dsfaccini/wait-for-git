@@ -26,24 +26,32 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             wheel_platform: manylinux_2_39_x86_64
+            npm_os: linux
+            npm_cpu: x64
             native: true
             macosx_deployment_target: ""
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             wheel_platform: manylinux_2_39_aarch64
+            npm_os: linux
+            npm_cpu: arm64
             native: true
             macosx_deployment_target: ""
           - label: darwin-x64
             os: macos-15
             target: x86_64-apple-darwin
             wheel_platform: macosx_11_0_x86_64
+            npm_os: darwin
+            npm_cpu: x64
             native: false
             macosx_deployment_target: "11.0"
           - label: darwin-arm64
             os: macos-15
             target: aarch64-apple-darwin
             wheel_platform: macosx_11_0_arm64
+            npm_os: darwin
+            npm_cpu: arm64
             native: true
             macosx_deployment_target: "11.0"
     steps:
@@ -120,27 +128,46 @@ jobs:
             --version "${RELEASE_VERSION}" \
             --platform-tag "${WHEEL_PLATFORM}" \
             --out-dir "dist/wheels-${MATRIX_LABEL}"
-      - name: Build npm alias tarballs (wfg, waitforgit, wait-for-git)
-        if: matrix.label == 'linux-x64'
+      - name: Build npm platform tarball
         env:
           CARGO_TARGET: ${{ matrix.target }}
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          NPM_OS: ${{ matrix.npm_os }}
+          NPM_CPU: ${{ matrix.npm_cpu }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           python3 -I cli/packaging/build_npm.py \
+            --mode platform \
             --binary "cli/target/${CARGO_TARGET}/release/wfg" \
             --version "${RELEASE_VERSION}" \
-            --os linux \
-            --cpu x64 \
-            --out-dir dist/npm
+            --os "${NPM_OS}" \
+            --cpu "${NPM_CPU}" \
+            --out-dir "dist/npm-platform-${MATRIX_LABEL}"
+      - name: Build npm root launcher tarballs (wfg, waitforgit, wait-for-git)
+        if: matrix.label == 'linux-x64'
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 -I cli/packaging/build_npm.py \
+            --mode root \
+            --version "${RELEASE_VERSION}" \
+            --out-dir dist/npm-root
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.label }}
           path: dist/wheels-${{ matrix.label }}/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-platform-${{ matrix.label }}
+          path: dist/npm-platform-${{ matrix.label }}/*.tgz
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: matrix.label == 'linux-x64'
         with:
-          name: npm-tarballs
-          path: dist/npm/*.tgz
+          name: npm-root
+          path: dist/npm-root/*.tgz
+          if-no-files-found: error
 
   publish-pypi:
     name: Publish PyPI aliases (OIDC Trusted Publishing)
@@ -162,7 +189,7 @@ jobs:
           packages-dir: dist/wheels
 
   publish-npm:
-    name: Publish npm aliases (OIDC Trusted Publishing)
+    name: Publish npm packages (OIDC Trusted Publishing)
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -173,23 +200,106 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: npm-tarballs
-          path: dist/npm
+          pattern: npm-platform-*
+          path: dist/npm-platform
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-root
+          path: dist/npm-root
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - name: Upgrade npm for OIDC Trusted Publishing support
-        run: npm install -g "npm@>=11.5.1"
-      - name: Publish wfg, waitforgit, and wait-for-git with provenance
+      - name: Verify bundled npm supports OIDC Trusted Publishing (>= 11.5.1)
         shell: bash
         run: |
+          npm_version="$(npm --version)"
+          python3 -I - "${npm_version}" <<'PY'
+          import sys
+
+          raw = sys.argv[1].strip()
+          parts = raw.split("-", 1)[0].split(".")
+          if len(parts) != 3 or not all(part.isdigit() for part in parts):
+              print(f"Unrecognized npm version: {raw!r}", file=sys.stderr)
+              sys.exit(1)
+          parsed = tuple(int(part) for part in parts)
+          required = (11, 5, 1)
+          if parsed < required:
+              print(
+                  f"npm {raw} is older than required 11.5.1 for OIDC Trusted Publishing",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified npm {raw} >= 11.5.1")
+          PY
+      - name: Publish platform binaries first, then root launchers with provenance
+        shell: bash
+        run: |
+          set -euo pipefail
           shopt -s nullglob
-          tarballs=(dist/npm/*.tgz)
-          if [[ "${#tarballs[@]}" -eq 0 ]]; then
-            echo "No npm tarballs found in dist/npm"
+
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "Unexpected ref for npm publish: ${GITHUB_REF}"
             exit 1
           fi
-          for tgz in "${tarballs[@]}"; do
+          version="${GITHUB_REF#refs/tags/v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version format: ${version}"
+            exit 1
+          fi
+
+          expected_platform_pkgs=(
+            "wait-for-git-linux-x64"
+            "wait-for-git-linux-arm64"
+            "wait-for-git-darwin-x64"
+            "wait-for-git-darwin-arm64"
+          )
+          expected_root_pkgs=(
+            "wfg"
+            "waitforgit"
+            "wait-for-git"
+          )
+
+          platform_tarballs=(dist/npm-platform/*.tgz)
+          root_tarballs=(dist/npm-root/*.tgz)
+          if [[ "${#platform_tarballs[@]}" -ne "${#expected_platform_pkgs[@]}" ]]; then
+            echo "Expected ${#expected_platform_pkgs[@]} npm platform tarballs in dist/npm-platform, found ${#platform_tarballs[@]}"
+            exit 1
+          fi
+          if [[ "${#root_tarballs[@]}" -ne "${#expected_root_pkgs[@]}" ]]; then
+            echo "Expected ${#expected_root_pkgs[@]} npm root tarballs in dist/npm-root, found ${#root_tarballs[@]}"
+            exit 1
+          fi
+
+          for pkg in "${expected_platform_pkgs[@]}"; do
+            tgz="dist/npm-platform/${pkg}-${version}.tgz"
+            if [[ ! -f "${tgz}" ]]; then
+              echo "Missing expected platform tarball: ${tgz}"
+              exit 1
+            fi
+          done
+          for pkg in "${expected_root_pkgs[@]}"; do
+            tgz="dist/npm-root/${pkg}-${version}.tgz"
+            if [[ ! -f "${tgz}" ]]; then
+              echo "Missing expected root tarball: ${tgz}"
+              exit 1
+            fi
+          done
+
+          publish_if_missing() {
+            local pkg="$1"
+            local tgz="$2"
+            if npm view "${pkg}@${version}" version >/dev/null 2>&1; then
+              echo "Skipping already-published package ${pkg}@${version}"
+              return 0
+            fi
             npm publish "${tgz}" --provenance --access public
+          }
+
+          for pkg in "${expected_platform_pkgs[@]}"; do
+            publish_if_missing "${pkg}" "dist/npm-platform/${pkg}-${version}.tgz"
+          done
+          for pkg in "${expected_root_pkgs[@]}"; do
+            publish_if_missing "${pkg}" "dist/npm-root/${pkg}-${version}.tgz"
           done
