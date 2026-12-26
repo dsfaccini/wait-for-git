@@ -2,5 +2,29 @@
   "primary_command": "wfg",
   "aliases": ["wfg", "waitforgit", "wait-for-git"],
   "pypi_packages": ["wfg", "waitforgit", "wait-for-git"],
-  "npm_packages": ["wfg", "waitforgit", "wait-for-git"]
+  "npm_packages": ["wfg", "waitforgit", "wait-for-git"],
+  "npm_platform_packages": {
+    "linux-x64": {
+      "name": "wait-for-git-linux-x64",
+      "os": "linux",
+      "cpu": "x64",
+      "libc": "glibc"
+    },
+    "linux-arm64": {
+      "name": "wait-for-git-linux-arm64",
+      "os": "linux",
+      "cpu": "arm64",
+      "libc": "glibc"
+    },
+    "darwin-x64": {
+      "name": "wait-for-git-darwin-x64",
+      "os": "darwin",
+      "cpu": "x64"
+    },
+    "darwin-arm64": {
+      "name": "wait-for-git-darwin-arm64",
+      "os": "darwin",
+      "cpu": "arm64"
+    }
+  }
 }

@@ -21,12 +21,20 @@ Run the check suite of every directory your change touches before committing:
 - `protocol/`: `pnpm --filter @wfg/protocol run check`
 - `gateway/`: `pnpm --filter @wfg/gateway run check`
 - `site/`: `pnpm --filter @wfg/site run check`
-- `cli/`: `cargo fmt --manifest-path cli/Cargo.toml --all -- --check && cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets -- -D warnings && cargo test --manifest-path cli/Cargo.toml --workspace`
+- `cli/`: `cargo fmt --manifest-path cli/Cargo.toml --all -- --check && cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets -- -D warnings && cargo test --manifest-path cli/Cargo.toml --workspace && python3 -I cli/packaging/test_packaging.py`
 - `infra/`: `tofu -chdir=infra fmt -check -recursive` (plus `tofu -chdir=infra validate` after `init -backend=false`)
 
 ## Workflow
 
-- Cut one branch per concern from `main` and open a pull request against `main`.
-- Merge `origin/main` to resolve conflicts on a pushed branch; never force push.
-- Push over HTTPS only. Use `git fetch` and `git rebase origin/main` rather than `git pull`.
-- Have a fresh-context reviewer inspect documentation edits against [GLOSSARY.md](GLOSSARY.md), [DECISIONS.md](DECISIONS.md), and the implementation before merging.
+- Cut one branch per concern from `main` in its own worktree using `slimtree new <branch> --from main` (or the checkout's local worktree wrapper when present).
+- Open a pull request against `main` for each branch.
+- Push over HTTPS only.
+- Update an unpushed branch with `git fetch` and `git rebase origin/main` instead of `git pull`.
+- Merge `origin/main` to update or resolve conflicts on a pushed branch.
+- Never force-push a branch because pushed commits remain public permanently.
+- Have a fresh-context reviewer inspect the pull request diff before merging.
+- Scope the review to security, state-machine and architectural invariants, documentation parity with [GLOSSARY.md](GLOSSARY.md) and [DECISIONS.md](DECISIONS.md), and regressions.
+- Resolve every review finding and every review thread before merging.
+- Confirm via `gh api --paginate repos/dsfaccini/wait-for-git/commits/<head_sha>/check-runs` that every `.github/workflows/ci.yml` job is present with status "completed" and conclusion "success", and no check run on `<head_sha>` is queued, in_progress, or failed.
+- Squash-merge the pull request at the reviewed `<head_sha>` via `gh pr merge <number> --squash --match-head-commit <head_sha>`.
+- From outside the worktree, remove the merged branch worktree with `slimtree rm <worktree-path>` instead of `git worktree remove`.
