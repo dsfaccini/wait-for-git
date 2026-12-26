@@ -299,6 +299,21 @@ const PullRequestReviewThreadPayloadSchema = BaseEnvelopeSchema.extend({
   }),
 });
 
+const IssuesPayloadSchema = BaseEnvelopeSchema.extend({
+  repository: RepositorySchema,
+  label: LabelRefSchema.nullable().optional(),
+  assignee: ActorSchema.nullable().optional(),
+  issue: z.object({
+    number: z.number().int().positive(),
+    state: z.string().min(1),
+    labels: z.array(LabelRefSchema).optional(),
+    assignees: z.array(ActorSchema).nullable().optional(),
+    body: z.string().nullable().optional(),
+    updated_at: z.string().min(1),
+    html_url: z.string().nullable().optional(),
+  }),
+});
+
 const IssueCommentPayloadSchema = BaseEnvelopeSchema.extend({
   repository: RepositorySchema,
   issue: z.object({
@@ -1042,6 +1057,77 @@ export function normalizeGitHubWebhook(input: NormalizeWebhookInput): NormalizeW
             threadId,
             isResolved,
             updatedAt,
+          },
+        },
+      };
+    }
+
+    case "issues": {
+      const parsed = IssuesPayloadSchema.safeParse(input.payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          code: "INVALID_PAYLOAD",
+          message: formatSchemaFailure("issues", parsed.error),
+        };
+      }
+      const data = parsed.data;
+      const issue = data.issue;
+      const state = issue.state.toUpperCase() === "CLOSED" ? "CLOSED" : "OPEN";
+      const labels = (issue.labels ?? [])
+        .map((entry) => entry.name)
+        .filter((name) => !containsSensitiveToken(name));
+      const eventLabel =
+        data.label != null && !containsSensitiveToken(data.label.name)
+          ? data.label.name
+          : undefined;
+      const assignees = (issue.assignees ?? [])
+        .map((entry) => entry.login)
+        .filter(
+          (login): login is string =>
+            typeof login === "string" && login.length > 0 && !containsSensitiveToken(login),
+        );
+      const eventAssignee =
+        data.assignee != null &&
+        data.assignee.login !== undefined &&
+        !containsSensitiveToken(data.assignee.login)
+          ? data.assignee.login
+          : undefined;
+      const markers = extractHtmlMarkers(issue.body);
+      const updatedAt = normalizeIsoTimestamp(issue.updated_at, receivedAt);
+      const url = sanitizeUrl(issue.html_url);
+      const actor = scrubOptionalMetadata(data.sender?.login);
+
+      return {
+        ok: true,
+        record: {
+          event: {
+            seq,
+            deliveryId: input.deliveryId,
+            repo: data.repository.full_name,
+            event: "issues",
+            ...buildOptionalAction(data.action),
+            receivedAt,
+            prNumbers: [],
+            ...(actor !== undefined ? { actor } : {}),
+            actorIsBot: isBotActor(data.sender),
+            state,
+            ...(eventLabel !== undefined ? { label: eventLabel } : {}),
+            ...(markers[0] !== undefined ? { marker: markers[0] } : {}),
+            ...buildOptionalUrl(url),
+          },
+          detail: {
+            event: "issues",
+            ...buildOptionalAction(data.action),
+            issueNumber: issue.number,
+            state,
+            labels,
+            ...(eventLabel !== undefined ? { eventLabel } : {}),
+            assignees,
+            ...(eventAssignee !== undefined ? { eventAssignee } : {}),
+            markers: [...markers],
+            updatedAt,
+            ...buildOptionalUrl(url),
           },
         },
       };

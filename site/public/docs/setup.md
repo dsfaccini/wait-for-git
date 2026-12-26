@@ -23,13 +23,13 @@ During setup:
 1. Authenticate with GitHub in your browser using the Device Flow code.
 2. Choose the GitHub App installation and repositories you want to watch.
 3. The Gateway verifies your authorized installations and repositories, exchanges the GitHub OAuth token once, and discards the raw `ghu_...` token immediately.
-4. A revocable, subscribe-only 256-bit **Machine Key** (`wfg_...`) is minted and returned once. RepoHub stores only its SHA-256 hash.
+4. A revocable, subscribe-only 256-bit **Machine Key** (`wfg_...`) is minted and returned once. `ControlPlaneDO` (the Gateway control plane) stores only its SHA-256 hash.
 
 ## 3. Store Your Machine Key Safely
 
 We recommend storing WFG_API_KEY in [scro](https://scro.dev) so coding agents can wait on GitHub events without holding raw credentials.
 
-Machine Keys are scoped strictly to authorized repositories and installations, carry zero GitHub code-read or write permissions, and can be revoked at any time via the [Console](/console/) or `DELETE /v1/keys`.
+Machine Keys are scoped strictly to authorized repositories and installations, carry zero GitHub code-read or write permissions, and can be revoked at any time via `DELETE /v1/keys` (the hosted [Console](/console/) is currently a static preview).
 
 ## 4. Verify with a First Wait
 

@@ -20,6 +20,6 @@ wfg setup
 ## Core Architecture
 
 - **Gateway**: Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates `wfg_` Machine Keys, enforces edge route policies, and routes traffic to the target RepoHub or relay target.
-- **RepoHub**: SQLite-backed Cloudflare Durable Object (`RepoHubDO`) scoped to a repository or GitHub App installation that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes matches over Hibernatable WebSockets.
+- **RepoHub**: SQLite-backed Cloudflare Durable Object (`RepoHubDO`) scoped to a repository owner (`owner:<owner>`) that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes matches over Hibernatable WebSockets.
 - **Machine Key**: Revocable, subscribe-only 256-bit opaque bearer token (`wfg_...`) minted during `wfg setup` after a one-time GitHub OAuth Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or mutation privileges.
 - **Sequence Cursor**: Monotonic integer identifier (`seq_<n>`) assigned by RepoHub to every stored event or digest batch so a caller re-arming with `--since seq_<n>` loses zero events between turns.

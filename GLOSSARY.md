@@ -21,7 +21,7 @@ A subscription (`wfg watch ...`) that delivers ongoing repository, pull-request,
 A configurable time window (`1m`, `5m`, `15m`, `30m`) during which RepoHub buffers and collapses intermediate transitions—such as matrix check-run completions, in-place bot comment edits, and superseded commits—into one net summary message, emitting nothing when idle.
 
 ## Settle Window
-A short quiet timer (`--settle <secs>`) after the first matching event in real-time mode that collects trailing webhook bursts from the same GitHub action before waking the caller.
+A short quiet timer (`--settle <duration>`, for example `--settle 15s`) after the first matching event in real-time mode that collects trailing webhook bursts from the same GitHub action before waking the caller.
 
 ## Quiet Hours
 A user- or CLI-configured schedule (`--quiet-hours "<HH:MM>-<HH:MM> <TZ>"`) during which RepoHub suppresses non-urgent notifications and delivers one deduplicated Morning Digest when active hours resume.

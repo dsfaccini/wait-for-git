@@ -21,7 +21,7 @@ pub use security::{
 pub use transport::{
     GatewayConnector, MAX_WS_MESSAGE_BYTES, MockAction, MockUpstreamConnector, UpstreamConnection,
     UpstreamConnector, UpstreamError, build_http_agent, build_rustls_client_config, gateway_ws_url,
-    http_get_json, http_post_form_json, http_post_json,
+    http_get_json, http_post_form_json, http_post_json, sanitize_error_detail,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

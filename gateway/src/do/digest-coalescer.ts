@@ -80,6 +80,7 @@ export interface EventFilterConfig {
 export interface CoalesceDigestOptions extends EventFilterConfig {
   readonly urgentOn?: readonly string[] | undefined;
   readonly morningDigest?: boolean | undefined;
+  readonly extraDroppedCount?: number | undefined;
 }
 
 export function matchGlob(pattern: string, input: string): boolean {
@@ -293,7 +294,11 @@ export function coalesceDigestEvents(
     return null;
   }
 
-  let droppedCount = 0;
+  const extraDropped =
+    options.extraDroppedCount !== undefined && Number.isFinite(options.extraDroppedCount)
+      ? Math.max(0, Math.trunc(options.extraDroppedCount))
+      : 0;
+  let droppedCount = extraDropped;
   const filtered: WfgEvent[] = [];
   for (const event of ordered) {
     if (shouldIgnoreEvent(event, options)) {

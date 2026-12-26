@@ -165,6 +165,7 @@ export interface AttachSocketOptions {
   readonly principalId?: string;
   readonly nowMs?: number;
   readonly keyId?: string;
+  readonly ownerLogin?: string;
   readonly allowedRepos?: readonly string[];
   readonly allowedInstallations?: readonly number[];
 }
@@ -230,6 +231,44 @@ function trySendFrame(socket: HibernatableSocketLike, frame: ServerFrame): boole
   }
 }
 
+function maxCursor(current: string, candidate: string): string {
+  const curSeq = parseSequenceCursor(current);
+  const candSeq = parseSequenceCursor(candidate);
+  if (curSeq === null) {
+    return candidate;
+  }
+  if (candSeq === null) {
+    return current;
+  }
+  return candSeq >= curSeq ? candidate : current;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor !== undefined) {
+        Object.defineProperty(sorted, key, {
+          value: canonicalizeValue(descriptor.value),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function canonicalInterestJson(interest: Interest): string {
+  return JSON.stringify(canonicalizeValue(interest));
+}
+
 function deduplicateInterests(interests: readonly Interest[]): Interest[] {
   const map = new Map<string, Interest>();
   for (const interest of interests) {
@@ -272,15 +311,32 @@ function matchesInterest(event: WfgEvent, interest: Interest): boolean {
   return true;
 }
 
-function filterConfigFromInterest(interest: Interest): {
+function resolveIgnoreSelf(
+  ignoreSelf: string | undefined,
+  ownerLogin: string | undefined,
+): string | undefined {
+  if (ignoreSelf === undefined) {
+    return undefined;
+  }
+  if (ignoreSelf === "__self__") {
+    return ownerLogin !== undefined && ownerLogin.length > 0 ? ownerLogin : undefined;
+  }
+  return ignoreSelf;
+}
+
+function filterConfigFromInterest(
+  interest: Interest,
+  ownerLogin?: string,
+): {
   readonly selfActor?: string;
   readonly ignoreBots: boolean;
   readonly ignoreBotPatterns: readonly string[];
 } {
+  const selfActor = resolveIgnoreSelf(interest.ignoreSelf, ownerLogin);
   return {
     ignoreBots: interest.ignoreBots,
     ignoreBotPatterns: interest.ignoreBotPatterns,
-    ...(interest.ignoreSelf !== undefined ? { selfActor: interest.ignoreSelf } : {}),
+    ...(selfActor !== undefined ? { selfActor } : {}),
   };
 }
 
@@ -414,6 +470,7 @@ export class RepoHubCore {
       nowMsArg ?? (typeof target === "string" ? this.nowMs() : (target.nowMs ?? this.nowMs()));
 
     const keyId = typeof target === "string" ? undefined : target.keyId;
+    const ownerLogin = typeof target === "string" ? undefined : target.ownerLogin;
     const allowedRepos = typeof target === "string" ? undefined : target.allowedRepos;
     const allowedInstallations =
       typeof target === "string" ? undefined : target.allowedInstallations;
@@ -426,6 +483,7 @@ export class RepoHubCore {
       maxAgeAtMs: nowMs + WS_MAX_AGE_MS,
       lastCursor: this.ringBuffer.getLatestCursor(),
       ...(keyId !== undefined ? { keyId } : {}),
+      ...(ownerLogin !== undefined ? { ownerLogin } : {}),
       ...(allowedRepos !== undefined ? { allowedRepos: [...allowedRepos] } : {}),
       ...(allowedInstallations !== undefined
         ? { allowedInstallations: [...allowedInstallations] }
@@ -506,6 +564,13 @@ export class RepoHubCore {
 
       if (frame.type === "interest.sync") {
         const deduped = deduplicateInterests(frame.interests);
+        const existingByKey = new Map<string, string>();
+        for (const item of existingInterests) {
+          existingByKey.set(
+            `${item.id}\0${item.repo.toLowerCase()}`,
+            canonicalInterestJson(item),
+          );
+        }
         const nextPairKeys = new Set(
           deduped.map((item) => `${item.id}\0${item.repo.toLowerCase()}`),
         );
@@ -513,7 +578,10 @@ export class RepoHubCore {
           (item) => !nextPairKeys.has(`${item.id}\0${item.repo.toLowerCase()}`),
         );
         nextInterests = deduped;
-        addedInterests = deduped;
+        addedInterests = deduped.filter((item) => {
+          const prevCanonical = existingByKey.get(`${item.id}\0${item.repo.toLowerCase()}`);
+          return prevCanonical !== canonicalInterestJson(item);
+        });
       } else if (frame.type === "interest.add") {
         const dedupedIncoming = deduplicateInterests(frame.interests);
         const merged = new Map<string, Interest>();
@@ -597,6 +665,7 @@ export class RepoHubCore {
           this.clearPendingEvents(subKey);
           this.removeSchedule(subKey);
           this.removeWakeHistory(subKey);
+          this.resetSuppressedCount(subKey);
         }
       }
 
@@ -632,24 +701,56 @@ export class RepoHubCore {
           if (interestSinceSeq === null) {
             continue;
           }
-          const matching = replay.events.filter(
-            (event) =>
-              event.seq > interestSinceSeq &&
-              matchesInterest(event, interest) &&
-              !shouldIgnoreEvent(event, filterConfigFromInterest(interest)),
+          const filterConfig = filterConfigFromInterest(interest, attachment.ownerLogin);
+          const candidateEvents = replay.events.filter(
+            (event) => event.seq > interestSinceSeq && matchesInterest(event, interest),
           );
-          if (matching.length === 0) {
-            continue;
+          const matching: WfgEvent[] = [];
+          let ignoredCount = 0;
+          let maxMatchedSeq: number | null = null;
+          for (const event of candidateEvents) {
+            if (maxMatchedSeq === null || event.seq > maxMatchedSeq) {
+              maxMatchedSeq = event.seq;
+            }
+            if (shouldIgnoreEvent(event, filterConfig)) {
+              ignoredCount += 1;
+            } else {
+              matching.push(event);
+            }
           }
           const subKey = buildSubscriptionKey(
             attachment.principalId,
             interest.id,
             interest.repo,
           );
+          const parsedQh =
+            interest.quietHours !== undefined
+              ? parseQuietHours(interest.quietHours)
+              : null;
+          const inQuietHours =
+            parsedQh !== null &&
+            parsedQh.ok &&
+            isWithinQuietHours(parsedQh.spec, nowMs);
+
+          if (ignoredCount > 0 && (interest.mode === "digest" || inQuietHours)) {
+            this.incrementSuppressedCount(subKey, ignoredCount);
+          }
+
+          if (matching.length === 0) {
+            continue;
+          }
+
           if (interest.mode === "realtime") {
             for (const event of matching) {
+              const triggers = matchUrgentTriggers(event, interest.urgentOn);
+              const urgentBypass =
+                triggers.length > 0 && interest.urgentBypassQuietHours;
+              if (inQuietHours && !urgentBypass) {
+                this.bufferPendingEvent(subKey, interest, event, nowMs);
+                continue;
+              }
               const cursor = formatSequenceCursor(event.seq);
-              lastCursor = cursor;
+              lastCursor = maxCursor(lastCursor, cursor);
               trySendFrame(socket, {
                 type: "event",
                 cursor,
@@ -658,14 +759,6 @@ export class RepoHubCore {
               });
             }
           } else {
-            const parsedQh =
-              interest.quietHours !== undefined
-                ? parseQuietHours(interest.quietHours)
-                : null;
-            const inQuietHours =
-              parsedQh !== null &&
-              parsedQh.ok &&
-              isWithinQuietHours(parsedQh.spec, nowMs);
             let hasUrgent = false;
 
             for (const event of matching) {
@@ -681,28 +774,108 @@ export class RepoHubCore {
 
             if (hasUrgent) {
               const pending = this.loadPendingEvents(subKey, nowMs);
+              const extraDroppedCount = this.loadSuppressedCount(subKey);
               const batch = coalesceDigestEvents(pending, {
-                ...filterConfigFromInterest(interest),
+                ...filterConfig,
                 urgentOn: interest.urgentOn,
                 morningDigest: false,
+                extraDroppedCount,
               });
               if (batch) {
+                const batchEndSeq = parseSequenceCursor(batch.windowEndCursor) ?? 0;
+                const finalEndCursor =
+                  maxMatchedSeq !== null && maxMatchedSeq > batchEndSeq
+                    ? formatSequenceCursor(maxMatchedSeq)
+                    : batch.windowEndCursor;
+                const adjustedBatch: DigestBatch =
+                  finalEndCursor !== batch.windowEndCursor
+                    ? { ...batch, windowEndCursor: finalEndCursor }
+                    : batch;
                 this.clearPendingEvents(subKey);
                 this.removeSchedule(subKey);
+                this.resetSuppressedCount(subKey);
                 this.recordWake(subKey, nowMs);
-                this.broadcastDigest(attachment.principalId, interest.id, batch, nowMs);
-                lastCursor = batch.windowEndCursor;
+                this.broadcastDigest(attachment.principalId, interest.id, adjustedBatch, nowMs);
+                lastCursor = maxCursor(lastCursor, adjustedBatch.windowEndCursor);
+              }
+            } else if (!inQuietHours) {
+              const firstMatched = matching[0];
+              const firstEventMs =
+                firstMatched !== undefined ? Date.parse(firstMatched.receivedAt) : Number.NaN;
+              const tracker = this.getWakeTracker(subKey);
+              const effectiveWindowMs = tracker.effectiveWindowMs(
+                interest.window,
+                interest.maxWakesPerHour,
+                nowMs,
+              );
+              if (
+                Number.isFinite(firstEventMs) &&
+                firstEventMs + effectiveWindowMs <= nowMs
+              ) {
+                const pending = this.loadPendingEvents(subKey, nowMs);
+                const extraDroppedCount = this.loadSuppressedCount(subKey);
+                const batch = coalesceDigestEvents(pending, {
+                  ...filterConfig,
+                  urgentOn: interest.urgentOn,
+                  morningDigest: false,
+                  extraDroppedCount,
+                });
+                if (batch) {
+                  const batchEndSeq = parseSequenceCursor(batch.windowEndCursor) ?? 0;
+                  const finalEndCursor =
+                    maxMatchedSeq !== null && maxMatchedSeq > batchEndSeq
+                      ? formatSequenceCursor(maxMatchedSeq)
+                      : batch.windowEndCursor;
+                  const adjustedBatch: DigestBatch =
+                    finalEndCursor !== batch.windowEndCursor
+                      ? { ...batch, windowEndCursor: finalEndCursor }
+                      : batch;
+                  this.clearPendingEvents(subKey);
+                  this.removeSchedule(subKey);
+                  this.resetSuppressedCount(subKey);
+                  this.recordWake(subKey, nowMs);
+                  this.broadcastDigest(attachment.principalId, interest.id, adjustedBatch, nowMs);
+                  lastCursor = maxCursor(lastCursor, adjustedBatch.windowEndCursor);
+                }
+              } else {
+                const rawTargetDueMs = Number.isFinite(firstEventMs)
+                  ? firstEventMs + effectiveWindowMs
+                  : nowMs + effectiveWindowMs;
+                const landsInQuietHours =
+                  parsedQh !== null &&
+                  parsedQh.ok &&
+                  isWithinQuietHours(parsedQh.spec, rawTargetDueMs);
+                const computedDueAtMs = landsInQuietHours
+                  ? nextActiveAt(parsedQh.spec, rawTargetDueMs)
+                  : rawTargetDueMs;
+                const existing = this.loadSchedule(subKey);
+                const dueAtMs =
+                  existing !== null
+                    ? Math.min(existing.dueAtMs, computedDueAtMs)
+                    : computedDueAtMs;
+                this.saveSchedule({
+                  subscriptionKey: subKey,
+                  dueAtMs,
+                  morningDigest:
+                    landsInQuietHours &&
+                    (existing === null || computedDueAtMs <= existing.dueAtMs)
+                      ? true
+                      : (existing?.morningDigest ?? false),
+                  interest,
+                });
               }
             }
           }
         }
       }
 
-      if (lastCursor !== attachment.lastCursor) {
+      if (maxCursor(attachment.lastCursor, lastCursor) !== attachment.lastCursor) {
+        const nextCursor = maxCursor(attachment.lastCursor, lastCursor);
+        lastCursor = nextCursor;
         socket.serializeAttachment(
           serializeSocketAttachment({
             ...attachment,
-            lastCursor,
+            lastCursor: nextCursor,
           }),
         );
       }
@@ -738,7 +911,7 @@ export class RepoHubCore {
               verdict: evaluation.output,
             });
             if (sent) {
-              evalCursorUpdated = latestCursor;
+              evalCursorUpdated = maxCursor(evalCursorUpdated, latestCursor);
             }
           } else if (evaluation.nextCheckAtMs !== undefined) {
             this.setWaitCheck(attachment.socketId, interest.id, evaluation.nextCheckAtMs);
@@ -746,11 +919,12 @@ export class RepoHubCore {
             this.deleteWaitCheck(attachment.socketId, interest.id);
           }
         }
-        if (evalCursorUpdated !== lastCursor) {
+        const finalEvalCursor = maxCursor(lastCursor, evalCursorUpdated);
+        if (finalEvalCursor !== lastCursor) {
           socket.serializeAttachment(
             serializeSocketAttachment({
               ...attachment,
-              lastCursor: evalCursorUpdated,
+              lastCursor: finalEvalCursor,
             }),
           );
         }
@@ -788,9 +962,14 @@ export class RepoHubCore {
 
       const urgentSubscriptions = new Map<
         string,
-        { readonly principalId: string; readonly interest: Interest }
+        {
+          readonly principalId: string;
+          readonly interest: Interest;
+          readonly ownerLogin?: string;
+        }
       >();
       const bufferedSubscriptions = new Set<string>();
+      const suppressedSubscriptions = new Set<string>();
 
       for (const socket of this.sockets.getWebSockets()) {
         const attachment = parseSocketAttachment(socket.deserializeAttachment());
@@ -834,7 +1013,7 @@ export class RepoHubCore {
                 verdict: evaluation.output,
               });
               if (sent) {
-                cursorUpdated = appendResult.cursor;
+                cursorUpdated = maxCursor(cursorUpdated, appendResult.cursor);
                 deliveredRealtimeCount += 1;
               }
             } else if (evaluation.nextCheckAtMs !== undefined) {
@@ -846,23 +1025,6 @@ export class RepoHubCore {
           }
 
           if (!matchesInterest(event, interest)) {
-            continue;
-          }
-          if (shouldIgnoreEvent(event, filterConfigFromInterest(interest))) {
-            continue;
-          }
-
-          if (interest.mode === "realtime") {
-            const sent = trySendFrame(socket, {
-              type: "event",
-              cursor: appendResult.cursor,
-              interestId: interest.id,
-              event,
-            });
-            if (sent) {
-              cursorUpdated = appendResult.cursor;
-              deliveredRealtimeCount += 1;
-            }
             continue;
           }
 
@@ -877,12 +1039,63 @@ export class RepoHubCore {
               : null;
           const inQuietHours =
             qhSpec !== null && qhSpec.ok && isWithinQuietHours(qhSpec.spec, nowMs);
+
+          if (shouldIgnoreEvent(event, filterConfigFromInterest(interest, attachment.ownerLogin))) {
+            if (
+              (interest.mode === "digest" || inQuietHours) &&
+              !suppressedSubscriptions.has(subKey)
+            ) {
+              this.incrementSuppressedCount(subKey, 1);
+              suppressedSubscriptions.add(subKey);
+            }
+            continue;
+          }
+
           const triggers = matchUrgentTriggers(event, interest.urgentOn);
+          const urgentBypass = triggers.length > 0 && interest.urgentBypassQuietHours;
+
+          if (interest.mode === "realtime") {
+            if (inQuietHours && !urgentBypass) {
+              if (!bufferedSubscriptions.has(subKey)) {
+                this.bufferPendingEvent(subKey, interest, event, nowMs);
+                bufferedSubscriptions.add(subKey);
+                bufferedDigestCount += 1;
+              }
+              continue;
+            }
+            if (inQuietHours && urgentBypass) {
+              const buffered = this.loadPendingEvents(subKey, nowMs);
+              if (buffered.length > 0) {
+                urgentSubscriptions.set(subKey, {
+                  principalId: attachment.principalId,
+                  interest,
+                  ...(attachment.ownerLogin !== undefined
+                    ? { ownerLogin: attachment.ownerLogin }
+                    : {}),
+                });
+                continue;
+              }
+            }
+            const sent = trySendFrame(socket, {
+              type: "event",
+              cursor: appendResult.cursor,
+              interestId: interest.id,
+              event,
+            });
+            if (sent) {
+              cursorUpdated = maxCursor(cursorUpdated, appendResult.cursor);
+              deliveredRealtimeCount += 1;
+            }
+            continue;
+          }
 
           if (triggers.length > 0 && (!inQuietHours || interest.urgentBypassQuietHours)) {
             urgentSubscriptions.set(subKey, {
               principalId: attachment.principalId,
               interest,
+              ...(attachment.ownerLogin !== undefined
+                ? { ownerLogin: attachment.ownerLogin }
+                : {}),
             });
             continue;
           }
@@ -907,14 +1120,17 @@ export class RepoHubCore {
       for (const [subKey, target] of urgentSubscriptions.entries()) {
         const pending = this.loadPendingEvents(subKey, nowMs);
         const combined = deduplicateEventsBySeq([...pending, event]);
+        const extraDroppedCount = this.loadSuppressedCount(subKey);
         const batch = coalesceDigestEvents(combined, {
-          ...filterConfigFromInterest(target.interest),
+          ...filterConfigFromInterest(target.interest, target.ownerLogin),
           urgentOn: target.interest.urgentOn,
           morningDigest: false,
+          extraDroppedCount,
         });
         if (batch) {
           this.clearPendingEvents(subKey);
           this.removeSchedule(subKey);
+          this.resetSuppressedCount(subKey);
           this.recordWake(subKey, nowMs);
           const recipients = this.broadcastDigest(
             target.principalId,
@@ -986,6 +1202,7 @@ export class RepoHubCore {
         if (pendingEvents.length === 0) {
           this.clearPendingEvents(schedule.subscriptionKey);
           this.removeSchedule(schedule.subscriptionKey);
+          this.resetSuppressedCount(schedule.subscriptionKey);
           continue;
         }
 
@@ -1005,10 +1222,18 @@ export class RepoHubCore {
           continue;
         }
 
+        const ownerLogin = this.findLiveOwnerLoginForSubscription(
+          decodedKey.principalId,
+          decodedKey.interestId,
+          decodedKey.repo,
+          nowMs,
+        );
+        const extraDroppedCount = this.loadSuppressedCount(schedule.subscriptionKey);
         const batch = coalesceDigestEvents(pendingEvents, {
-          ...filterConfigFromInterest(schedule.interest),
+          ...filterConfigFromInterest(schedule.interest, ownerLogin),
           urgentOn: schedule.interest.urgentOn,
           morningDigest: schedule.morningDigest,
+          extraDroppedCount,
         });
 
         this.clearPendingEvents(schedule.subscriptionKey);
@@ -1018,6 +1243,7 @@ export class RepoHubCore {
           continue;
         }
 
+        this.resetSuppressedCount(schedule.subscriptionKey);
         this.recordWake(schedule.subscriptionKey, nowMs);
         const recipients = this.broadcastDigest(
           decodedKey.principalId,
@@ -1139,7 +1365,7 @@ export class RepoHubCore {
             verdict: evaluation.output,
           });
           if (sent) {
-            cursorUpdated = latestCursor;
+            cursorUpdated = maxCursor(cursorUpdated, latestCursor);
             verdictsSent += 1;
           }
         } else if (evaluation.nextCheckAtMs !== undefined) {
@@ -1209,6 +1435,33 @@ export class RepoHubCore {
     return false;
   }
 
+  private findLiveOwnerLoginForSubscription(
+    principalId: string,
+    interestId: string,
+    repo: string,
+    nowMs: number,
+  ): string | undefined {
+    const repoLower = repo.toLowerCase();
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+        continue;
+      }
+      if (attachment.principalId !== principalId) {
+        continue;
+      }
+      const interests = this.loadSocketInterests(attachment.socketId);
+      if (
+        interests.some(
+          (item) => item.id === interestId && item.repo.toLowerCase() === repoLower,
+        )
+      ) {
+        return attachment.ownerLogin;
+      }
+    }
+    return undefined;
+  }
+
   private broadcastDigest(
     principalId: string,
     interestId: string,
@@ -1252,7 +1505,7 @@ export class RepoHubCore {
         socket.serializeAttachment(
           serializeSocketAttachment({
             ...attachment,
-            lastCursor: batch.windowEndCursor,
+            lastCursor: maxCursor(attachment.lastCursor, batch.windowEndCursor),
           }),
         );
         recipients += 1;
@@ -1320,47 +1573,57 @@ export class RepoHubCore {
       JSON.stringify(event),
     );
 
-    const existing = this.loadSchedule(subscriptionKey);
-    if (existing !== null) {
-      return;
-    }
-
     const parsedQh =
       interest.quietHours !== undefined ? parseQuietHours(interest.quietHours) : null;
+    let computedDueAtMs: number;
+    let computedMorningDigest: boolean;
+
     if (parsedQh !== null && parsedQh.ok && isWithinQuietHours(parsedQh.spec, nowMs)) {
-      const activeAt = nextActiveAt(parsedQh.spec, nowMs);
-      this.saveSchedule({
-        subscriptionKey,
-        dueAtMs: activeAt,
-        morningDigest: true,
-        interest,
-      });
-      return;
+      computedDueAtMs = nextActiveAt(parsedQh.spec, nowMs);
+      computedMorningDigest = true;
+    } else {
+      const tracker = this.getWakeTracker(subscriptionKey);
+      const effectiveMs = tracker.effectiveWindowMs(
+        interest.window,
+        interest.maxWakesPerHour,
+        nowMs,
+      );
+      const candidateDueAtMs = nowMs + effectiveMs;
+      if (
+        parsedQh !== null &&
+        parsedQh.ok &&
+        isWithinQuietHours(parsedQh.spec, candidateDueAtMs)
+      ) {
+        computedDueAtMs = nextActiveAt(parsedQh.spec, candidateDueAtMs);
+        computedMorningDigest = true;
+      } else {
+        computedDueAtMs = candidateDueAtMs;
+        computedMorningDigest = false;
+      }
     }
 
-    const tracker = this.getWakeTracker(subscriptionKey);
-    const effectiveMs = tracker.effectiveWindowMs(
-      interest.window,
-      interest.maxWakesPerHour,
-      nowMs,
-    );
-    const dueAtMs = nowMs + effectiveMs;
-
-    if (parsedQh !== null && parsedQh.ok && isWithinQuietHours(parsedQh.spec, dueAtMs)) {
-      const activeAt = nextActiveAt(parsedQh.spec, dueAtMs);
-      this.saveSchedule({
-        subscriptionKey,
-        dueAtMs: activeAt,
-        morningDigest: true,
-        interest,
-      });
+    const existing = this.loadSchedule(subscriptionKey);
+    if (existing !== null) {
+      if (computedDueAtMs < existing.dueAtMs) {
+        this.saveSchedule({
+          subscriptionKey,
+          dueAtMs: computedDueAtMs,
+          morningDigest: computedMorningDigest,
+          interest,
+        });
+      } else {
+        this.saveSchedule({
+          ...existing,
+          interest,
+        });
+      }
       return;
     }
 
     this.saveSchedule({
       subscriptionKey,
-      dueAtMs,
-      morningDigest: false,
+      dueAtMs: computedDueAtMs,
+      morningDigest: computedMorningDigest,
       interest,
     });
   }
@@ -1503,6 +1766,33 @@ export class RepoHubCore {
   private removeWakeHistory(subscriptionKey: string): void {
     this.sql.exec(
       "DELETE FROM repo_hub_wake_history WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+  }
+
+  private loadSuppressedCount(subscriptionKey: string): number {
+    const rows = this.sql.exec(
+      "SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+    const val = rows[0]?.["count"];
+    return typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.trunc(val) : 0;
+  }
+
+  private incrementSuppressedCount(subscriptionKey: string, delta: number = 1): void {
+    if (!Number.isSafeInteger(delta) || delta <= 0) {
+      return;
+    }
+    this.sql.exec(
+      "INSERT INTO repo_hub_suppressed_counts (subscription_key, count) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET count = count + excluded.count",
+      subscriptionKey,
+      delta,
+    );
+  }
+
+  private resetSuppressedCount(subscriptionKey: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_suppressed_counts WHERE subscription_key = ?",
       subscriptionKey,
     );
   }

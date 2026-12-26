@@ -10,6 +10,7 @@ export const SUPPORTED_WEBHOOK_EVENTS: readonly [
   "pull_request_review",
   "pull_request_review_comment",
   "pull_request_review_thread",
+  "issues",
   "issue_comment",
   "merge_group",
   "deployment_status",
@@ -25,6 +26,7 @@ export const SUPPORTED_WEBHOOK_EVENTS: readonly [
   "pull_request_review",
   "pull_request_review_comment",
   "pull_request_review_thread",
+  "issues",
   "issue_comment",
   "merge_group",
   "deployment_status",
@@ -192,6 +194,20 @@ export const PullRequestReviewThreadDetailSchema = z.object({
   updatedAt: z.string().datetime(),
 });
 
+export const IssuesDetailSchema = z.object({
+  event: z.literal("issues"),
+  action: z.string().min(1).optional(),
+  issueNumber: z.number().int().positive(),
+  state: z.enum(["OPEN", "CLOSED"]),
+  labels: z.array(z.string()),
+  eventLabel: z.string().min(1).optional(),
+  assignees: z.array(z.string()),
+  eventAssignee: z.string().min(1).optional(),
+  markers: z.array(z.string()),
+  updatedAt: z.string().datetime(),
+  url: SafeHttpUrlSchema.optional(),
+});
+
 export const IssueCommentDetailSchema = z.object({
   event: z.literal("issue_comment"),
   action: z.string().min(1).optional(),
@@ -270,6 +286,7 @@ export const WebhookDetailSchema = z.discriminatedUnion("event", [
   PullRequestReviewDetailSchema,
   PullRequestReviewCommentDetailSchema,
   PullRequestReviewThreadDetailSchema,
+  IssuesDetailSchema,
   IssueCommentDetailSchema,
   MergeGroupDetailSchema,
   DeploymentStatusDetailSchema,

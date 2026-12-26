@@ -461,6 +461,25 @@ describe("normalizeGitHubWebhook", () => {
       },
     },
     {
+      event: "issues",
+      payload: {
+        action: "assigned",
+        repository: repo,
+        sender: { login: "triage-bot[bot]", type: "Bot" },
+        label: { name: "bug" },
+        assignee: { login: "alice", type: "User" },
+        issue: {
+          number: 77,
+          state: "open",
+          labels: [{ name: "bug" }, { name: "needs-triage" }],
+          assignees: [{ login: "alice", type: "User" }],
+          body: "<!-- triage-marker --> PRIVATE_ISSUE_BODY ghu_secretvalue",
+          updated_at: "2026-12-26T15:59:00Z",
+          html_url: "https://github.com/acme/widgets/issues/77",
+        },
+      },
+    },
+    {
       event: "issue_comment",
       payload: {
         action: "edited",
@@ -548,7 +567,7 @@ describe("normalizeGitHubWebhook", () => {
     },
   ];
 
-  it("normalizes all 14 supported GitHub webhook events without retaining source code or tokens", () => {
+  it("normalizes all 15 supported GitHub webhook events without retaining source code or tokens", () => {
     expect(fixtures.length).toBe(SUPPORTED_WEBHOOK_EVENTS.length);
     for (let i = 0; i < fixtures.length; i += 1) {
       const fixture = fixtures[i];
@@ -772,6 +791,34 @@ describe("normalizeGitHubWebhook", () => {
       expect(scrubbedRunFields.record.detail.triggerEvent).toBe("[redacted]");
       expect(scrubbedRunFields.record.detail.conclusion).toBe("[redacted]");
       expect(scrubbedRunFields.record.detail.jobs[0]?.conclusion).toBe("[redacted]");
+    }
+  });
+
+  it("accepts nullable label, assignee, and assignees on issues webhooks", () => {
+    const res = normalizeGitHubWebhook({
+      deliveryId: "del-issues-nulls",
+      event: "issues",
+      payload: {
+        action: "edited",
+        repository: repo,
+        label: null,
+        assignee: null,
+        issue: {
+          number: 99,
+          state: "open",
+          labels: [],
+          assignees: null,
+          updated_at: receivedAt,
+        },
+      },
+      receivedAt,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok && res.record.detail.event === "issues") {
+      expect(res.record.detail.eventLabel).toBeUndefined();
+      expect(res.record.detail.eventAssignee).toBeUndefined();
+      expect(res.record.detail.assignees).toEqual([]);
+      expect(res.record.event.prNumbers).toEqual([]);
     }
   });
 });

@@ -109,6 +109,7 @@ export const SocketAttachmentSchema = z.object({
   maxAgeAtMs: z.number().int().nonnegative(),
   lastCursor: z.string().regex(/^seq_\d+$/),
   keyId: z.string().min(1).max(128).optional(),
+  ownerLogin: z.string().trim().min(1).max(100).optional(),
   allowedRepos: z.array(z.string().min(1).max(200)).optional(),
   allowedInstallations: z.array(z.number().int().positive()).optional(),
 });

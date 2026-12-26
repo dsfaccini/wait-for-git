@@ -9,8 +9,12 @@ A One-Shot Wait reconciles initial GitHub state, awaits a terminal condition via
 ```bash
 wfg pr 42 ready
 wfg run 12345
-wfg run --workflow ci.yml --sha <commit-sha>
+wfg run --workflow ci.yml --sha <commit-sha> --attempt 1
+wfg release --since seq_10
+wfg deploy --environment production
 ```
+
+`wfg release` matches release webhook events (`EVENT_MATCHED`, or `COMPLETE` once reconciled, exit `0`). `wfg deploy` returns `DEPLOYED` (exit `0`) on `success`, `CI_FAILED` (exit `1`) on `failure`/`error`, and `PENDING_DEPLOYMENT` (exit `3`) on `waiting` (while `pending` continues waiting server-side).
 
 ## Key Flags
 
@@ -20,11 +24,12 @@ wfg run --workflow ci.yml --sha <commit-sha>
 | `--since seq_<n>` | none | Passes a **Sequence Cursor** so re-arming between agent turns loses zero events. |
 | `--timeout <duration>` | command default | Bounds total wait duration before exiting with code `4` (`TIMEOUT`). |
 | `--json` | off | Emits the terminal verdict or digest record in structured JSON format on stdout. |
-| `--verbose` | off | Emits progress diagnostics to stderr only while keeping stdout quiet. |
+| `--progress` | off | Emits progress diagnostics to stderr only while keeping stdout quiet. |
 
 ## Built-In Documentation Commands
 
-- `wfg skill` — Prints or installs the compiled-in agent skill (`SKILL.md`).
+- `wfg skill` — Prints the compiled-in agent skill (`SKILL.md`).
+- `wfg skill --install` — Installs `SKILL.md` to `~/.agents/skills/wfg/SKILL.md` and `~/.claude/skills/wfg/SKILL.md` offline.
 - `wfg docs [topic]` — Prints offline documentation directly from the CLI binary.
 
 ## Startup Gap Protection
@@ -55,4 +60,4 @@ RepoHub assigns a monotonic **Sequence Cursor** (`seq_<n>`) to every normalized 
 
 ## Local Multiplexer
 
-When several local CLI processes wait concurrently, `wfg` can route them through the optional per-user **Local Multiplexer** at `$XDG_RUNTIME_DIR/wfg.sock`. The multiplexer shares one outbound WebSocket connection per repository owner to the Gateway and rotates connections with make-before-break handoff.
+When several local CLI processes wait concurrently, `wfg` can route them through the optional per-user **Local Multiplexer** at `$XDG_RUNTIME_DIR/wfg.sock` (started in the foreground with `wfg mux start`). The multiplexer shares one outbound WebSocket connection per repository owner to the Gateway and rotates connections with make-before-break handoff.

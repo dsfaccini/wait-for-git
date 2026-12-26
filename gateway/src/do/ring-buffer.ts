@@ -283,6 +283,9 @@ export class EventRingBuffer {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_wake_history (subscription_key TEXT PRIMARY KEY, timestamps_json TEXT NOT NULL)",
     );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_suppressed_counts (subscription_key TEXT PRIMARY KEY, count INTEGER NOT NULL)",
+    );
   }
 
   public getLatestSeq(): number {
@@ -509,6 +512,7 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
   private readonly pendingDigests = new Map<string, PendingDigestRow>();
   private readonly schedules = new Map<string, ScheduleRow>();
   private readonly wakeHistory = new Map<string, WakeHistoryRow>();
+  private readonly suppressedCounts = new Map<string, number>();
   private readonly relayQuota = new Map<string, QuotaRow>();
   private readonly waitChecks = new Map<
     string,
@@ -809,6 +813,35 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
     ) {
       const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
       this.wakeHistory.delete(subscriptionKey);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT COUNT FROM REPO_HUB_SUPPRESSED_COUNTS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const count = this.suppressedCounts.get(subscriptionKey);
+      return count === undefined ? [] : [{ count }];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_SUPPRESSED_COUNTS (SUBSCRIPTION_KEY, COUNT) VALUES (?, ?) ON CONFLICT(SUBSCRIPTION_KEY) DO UPDATE SET COUNT = COUNT + EXCLUDED.COUNT"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const delta = expectNumberParam(bindings[1], "count");
+      const prev = this.suppressedCounts.get(subscriptionKey) ?? 0;
+      this.suppressedCounts.set(subscriptionKey, prev + delta);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_SUPPRESSED_COUNTS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      this.suppressedCounts.delete(subscriptionKey);
       return [];
     }
 

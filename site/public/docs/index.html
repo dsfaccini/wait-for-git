@@ -96,9 +96,9 @@ wfg setup</code></pre>
         </li>
         <li>
           <strong>RepoHub</strong>: SQLite-backed Cloudflare Durable Object
-          (<code>RepoHubDO</code>) scoped to a repository or GitHub App installation that stores a
-          bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest
-          Windows, and pushes matches over Hibernatable WebSockets.
+          (<code>RepoHubDO</code>) scoped to a repository owner (<code>owner:&lt;owner&gt;</code>)
+          that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates,
+          coalesces Digest Windows, and pushes matches over Hibernatable WebSockets.
         </li>
         <li>
           <strong>Machine Key</strong>: Revocable, subscribe-only 256-bit opaque bearer token

@@ -1905,7 +1905,7 @@ describe("review regression fixes", () => {
     });
     expect(evaluatePredicate(statusTie, { kind: "issue", issueNumber: 9, mode: "closed" }, T0_MS)).toMatchObject({
       status: "terminal",
-      output: { verdict: "CLOSED_UNMERGED" },
+      output: { verdict: "EVENT_MATCHED", exitCode: EXIT_CODE.MATCH },
     });
     expect(evaluatePredicate(statusTie, { kind: "event", eventType: "nonexistent" }, T0_MS).status).toBe("pending");
     expect(evaluatePredicate(statusTie, { kind: "event", eventType: "release", sinceSeq: 999 }, T0_MS).status).toBe("pending");
@@ -2269,5 +2269,489 @@ describe("review regression fixes", () => {
       status: "pending",
       reason: "CHECKS_PENDING",
     });
+  });
+});
+
+describe("PR 10 dogfood predicate parity", () => {
+  it("normalizes issues webhooks, handles closed/assigned/multi-label predicates, markers, and omits empty headSha", () => {
+    const baseState = createRepoState(REPO);
+    const assigned = mustNormalize("iss-1", "issues", {
+      action: "assigned",
+      repository: { full_name: REPO },
+      sender: { login: "alice", type: "User" },
+      assignee: { login: "bob", type: "User" },
+      issue: {
+        number: 50,
+        state: "open",
+        labels: [{ name: "bug" }, { name: "p1" }],
+        assignees: [{ login: "bob", type: "User" }],
+        body: "<!-- deploy-ready --> details",
+        updated_at: "2026-12-26T16:00:00Z",
+        html_url: "https://github.com/owner/repo/issues/50",
+      },
+    });
+    expect(assigned.event.prNumbers).toEqual([]);
+    expect(assigned.event.marker).toBe("deploy-ready");
+    const s1 = applyWebhookEvent(baseState, assigned);
+
+    const assignedMatch = evaluatePredicate(
+      s1,
+      { kind: "issue", issueNumber: 50, mode: "assigned", assignee: "Bob", sinceSeq: 0 },
+      T0_MS,
+    );
+    expect(assignedMatch).toMatchObject({
+      status: "terminal",
+      output: { verdict: "EVENT_MATCHED", exitCode: EXIT_CODE.MATCH, reason: "Bob" },
+    });
+    if (assignedMatch.status === "terminal") {
+      expect(assignedMatch.output.headSha).toBeUndefined();
+    }
+
+    expect(
+      evaluatePredicate(
+        s1,
+        { kind: "issue", issueNumber: 50, mode: "assigned", excludeAuthor: ["alice"] },
+        T0_MS,
+      ).status,
+    ).toBe("pending");
+
+    expect(
+      evaluatePredicate(
+        s1,
+        { kind: "issue", issueNumber: 50, mode: "assigned", sinceSeq: 1 },
+        T0_MS,
+      ).status,
+    ).toBe("pending");
+
+    expect(
+      evaluatePredicate(
+        s1,
+        { kind: "issue", issueNumber: 50, mode: "label", labels: ["bug", "p1"], labelMode: "present" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "LABEL_MATCHED", exitCode: EXIT_CODE.MATCH },
+    });
+    expect(
+      evaluatePredicate(
+        s1,
+        { kind: "issue", issueNumber: 50, mode: "label", labels: ["wontfix"], labelMode: "absent" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "LABEL_MATCHED", exitCode: EXIT_CODE.MATCH },
+    });
+
+    const closed = mustNormalize("iss-2", "issues", {
+      action: "closed",
+      repository: { full_name: REPO },
+      sender: { login: "alice", type: "User" },
+      issue: {
+        number: 50,
+        state: "closed",
+        labels: [{ name: "bug" }],
+        assignees: [{ login: "bob", type: "User" }],
+        updated_at: "2026-12-26T16:01:00Z",
+        html_url: "https://github.com/owner/repo/issues/50",
+      },
+    });
+    const s2 = applyWebhookEvent(s1, closed);
+    expect(
+      evaluatePredicate(s2, { kind: "issue", issueNumber: 50, mode: "closed" }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "EVENT_MATCHED", exitCode: EXIT_CODE.MATCH },
+    });
+    expect(
+      evaluatePredicate(
+        s2,
+        { kind: "issue", issueNumber: 50, mode: "label", labels: ["p1"], labelMode: "absent" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "LABEL_MATCHED", exitCode: EXIT_CODE.MATCH },
+    });
+
+    // Marker filter accepts both wrapped HTML comment and bare token.
+    const commentState = applyWebhookEvent(
+      s2,
+      mustNormalize("ic-marker", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        issue: { number: 50 },
+        comment: {
+          id: 901,
+          user: { login: "reviewer", type: "User" },
+          created_at: "2026-12-26T16:02:00Z",
+          updated_at: "2026-12-26T16:02:00Z",
+          body: "<!-- preview-ready --> ok",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(
+        commentState,
+        { kind: "issue", issueNumber: 50, mode: "comment", marker: "<!-- preview-ready -->" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "COMMENTED", exitCode: EXIT_CODE.MATCH },
+    });
+    expect(
+      evaluatePredicate(
+        commentState,
+        { kind: "issue", issueNumber: 50, mode: "comment", marker: "preview-ready" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "COMMENTED", exitCode: EXIT_CODE.MATCH },
+    });
+  });
+
+  it("supports multi-PR, allowThreads, headSha/followHead, failFast, until=complete, runAttempt, and env-less deploy", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 10,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          unresolvedThreads: 2,
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "build",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+        },
+        {
+          number: 11,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_2,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 2,
+              name: "lint",
+              headSha: SHA_2,
+              status: "completed",
+              conclusion: "failure",
+              updatedAt: T0,
+            },
+            {
+              id: 3,
+              name: "e2e",
+              headSha: SHA_2,
+              status: "in_progress",
+              conclusion: null,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+      workflowRuns: [
+        {
+          id: 500,
+          name: "CI",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 2,
+        },
+      ],
+      deployments: [
+        {
+          id: 800,
+          environment: "canary",
+          headSha: SHA_1,
+          state: "success",
+          updatedAt: T0,
+        },
+      ],
+    });
+
+    // allowThreads permits READY while still reporting unresolvedThreads count.
+    expect(
+      evaluatePredicate(state, { kind: "pr_ready", prNumber: 10, allowThreads: true }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: EXIT_CODE.MATCH, unresolvedThreads: 2 },
+    });
+    expect(
+      evaluatePredicate(state, { kind: "pr_ready", prNumber: 10 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "THREADS_OPEN", exitCode: EXIT_CODE.BLOCKED, unresolvedThreads: 2 },
+    });
+
+    // headSha pinning returns SUPERSEDED unless followHead is true.
+    expect(
+      evaluatePredicate(state, { kind: "pr_ci", prNumber: 10, headSha: SHA_2 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "SUPERSEDED", exitCode: EXIT_CODE.SUPERSEDED, headSha: SHA_1 },
+    });
+    expect(
+      evaluatePredicate(
+        state,
+        { kind: "pr_ci", prNumber: 10, headSha: SHA_2, followHead: true },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "GREEN", exitCode: EXIT_CODE.MATCH, headSha: SHA_1 },
+    });
+
+    // failFast short-circuits on failure while e2e is still in_progress; until=complete waits.
+    expect(
+      evaluatePredicate(state, { kind: "pr_ci", prNumber: 11, failFast: true }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED", exitCode: EXIT_CODE.NEGATIVE_VERDICT, failingChecks: ["lint"] },
+    });
+    expect(
+      evaluatePredicate(state, { kind: "pr_ci", prNumber: 11, until: "complete" }, T0_MS),
+    ).toMatchObject({
+      status: "pending",
+      reason: "CHECKS_PENDING",
+    });
+
+    // Multi-PR short-circuits immediately when one PR fails with failFast.
+    expect(
+      evaluatePredicate(
+        state,
+        { kind: "pr_ci", prNumber: 10, prNumbers: [11], failFast: true },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "CI_FAILED",
+        exitCode: EXIT_CODE.NEGATIVE_VERDICT,
+        target: "pr#11:ci",
+      },
+    });
+
+    // Multi-PR returns positive only when all PRs succeed.
+    const allGreenState = applyWebhookEvent(
+      state,
+      mustNormalize("cr-fixed-1", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 2,
+          name: "lint",
+          head_sha: SHA_2,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-26T16:05:00Z",
+        },
+      }),
+    );
+    const allGreen2 = applyWebhookEvent(
+      allGreenState,
+      mustNormalize("cr-fixed-2", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 3,
+          name: "e2e",
+          head_sha: SHA_2,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-26T16:05:00Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(
+        allGreen2,
+        { kind: "pr_ci", prNumber: 10, prNumbers: [11], until: "complete" },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "COMPLETE", exitCode: EXIT_CODE.MATCH, target: "pr#10,pr#11:ci" },
+    });
+
+    // runAttempt handling: < pending, == matches, > superseded.
+    expect(
+      evaluatePredicate(state, { kind: "run", runId: 500, runAttempt: 3 }, T0_MS),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_RUN_ATTEMPT" });
+    expect(
+      evaluatePredicate(state, { kind: "run", runId: 500, runAttempt: 2 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "COMPLETE", exitCode: EXIT_CODE.MATCH },
+    });
+    expect(
+      evaluatePredicate(state, { kind: "run", runId: 500, runAttempt: 1 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "SUPERSEDED", exitCode: EXIT_CODE.SUPERSEDED },
+    });
+
+    // deploy without environment matches across all environments.
+    expect(
+      evaluatePredicate(state, { kind: "deploy", headSha: SHA_1 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "DEPLOYED", exitCode: EXIT_CODE.MATCH, target: "deploy" },
+    });
+  });
+
+  it("keeps placeholder IssueRecord/PullRequestRecord pending, avoids updatedAt poisoning, and filters pendingDeployments by since", () => {
+    // 1. issue_comment creates a placeholder IssueRecord (isPlaceholder: true, epoch updatedAt).
+    const base = createRepoState(REPO);
+    const withIssueComment = applyWebhookEvent(
+      base,
+      mustNormalize("ic-placeholder", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        issue: { number: 301 },
+        comment: {
+          id: 1001,
+          user: { login: "alice", type: "User" },
+          created_at: "2026-12-26T18:00:00Z",
+          updated_at: "2026-12-26T18:00:00Z",
+          body: "hello",
+        },
+      }),
+    );
+    expect(withIssueComment.issues["301"]?.isPlaceholder).toBe(true);
+    expect(
+      evaluatePredicate(
+        withIssueComment,
+        { kind: "issue", issueNumber: 301, mode: "label", labels: ["bug"], labelMode: "absent" },
+        T0_MS,
+      ),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_ISSUE_STATE" });
+    expect(
+      evaluatePredicate(withIssueComment, { kind: "issue", issueNumber: 301, mode: "closed" }, T0_MS),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_ISSUE_STATE" });
+    expect(
+      evaluatePredicate(withIssueComment, { kind: "issue", issueNumber: 301, mode: "assigned" }, T0_MS),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_ISSUE_STATE" });
+    expect(
+      evaluatePredicate(withIssueComment, { kind: "issue", issueNumber: 301, mode: "state", state: "OPEN" }, T0_MS),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_ISSUE_STATE" });
+
+    // An older issues webhook still replaces the placeholder unconditionally and clears isPlaceholder.
+    const hydratedIssue = applyWebhookEvent(
+      withIssueComment,
+      mustNormalize("iss-hydrate", "issues", {
+        action: "opened",
+        repository: { full_name: REPO },
+        issue: {
+          number: 301,
+          state: "open",
+          labels: [],
+          assignees: [],
+          updated_at: "2026-12-26T17:00:00Z",
+        },
+      }),
+    );
+    expect(hydratedIssue.issues["301"]?.isPlaceholder).toBe(false);
+    expect(hydratedIssue.issues["301"]?.updatedAt).toBe("2026-12-26T17:00:00.000Z");
+
+    // A subsequent issue_comment must NOT overwrite existing IssueRecord.updatedAt.
+    const afterSecondComment = applyWebhookEvent(
+      hydratedIssue,
+      mustNormalize("ic-no-poison", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        issue: { number: 301 },
+        comment: {
+          id: 1002,
+          user: { login: "bob", type: "User" },
+          created_at: "2026-12-26T19:00:00Z",
+          updated_at: "2026-12-26T19:00:00Z",
+          body: "later comment",
+        },
+      }),
+    );
+    expect(afterSecondComment.issues["301"]?.updatedAt).toBe("2026-12-26T17:00:00.000Z");
+    expect(
+      evaluatePredicate(
+        afterSecondComment,
+        { kind: "issue", issueNumber: 301, mode: "label", labels: ["bug"], labelMode: "absent" },
+        T0_MS,
+      ),
+    ).toMatchObject({ status: "terminal", output: { verdict: "LABEL_MATCHED" } });
+
+    // 2. Placeholder PullRequestRecord with pr_label mode: "absent" returns pending.
+    const withPrPlaceholder = applyWebhookEvent(
+      base,
+      mustNormalize("ic-pr-placeholder", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        issue: { number: 404, pull_request: { url: "https://github.com/owner/repo/pull/404" } },
+        comment: {
+          id: 2001,
+          user: { login: "alice", type: "User" },
+          created_at: "2026-12-26T18:00:00Z",
+          updated_at: "2026-12-26T18:00:00Z",
+          body: "pr comment",
+        },
+      }),
+    );
+    expect(withPrPlaceholder.pullRequests["404"]?.isPlaceholder).toBe(true);
+    expect(
+      evaluatePredicate(
+        withPrPlaceholder,
+        { kind: "pr_label", prNumber: 404, label: "blocked", mode: "absent" },
+        T0_MS,
+      ),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_PR_STATE" });
+
+    // 3. deploy pendingDeployments honors target.since timestamp filter.
+    const depState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pendingDeployments: [
+        {
+          environment: "prod",
+          state: "waiting",
+          headSha: SHA_1,
+          updatedAt: "2026-12-26T15:00:00.000Z",
+        },
+      ],
+    });
+    expect(
+      evaluatePredicate(
+        depState,
+        { kind: "deploy", environment: "prod", headSha: SHA_1, since: "2026-12-26T16:00:00.000Z" },
+        T0_MS,
+      ),
+    ).toMatchObject({ status: "pending", reason: "AWAITING_DEPLOYMENT" });
+    expect(
+      evaluatePredicate(
+        depState,
+        { kind: "deploy", environment: "prod", headSha: SHA_1, since: "2026-12-26T14:00:00.000Z" },
+        T0_MS,
+      ),
+    ).toMatchObject({ status: "terminal", output: { verdict: "PENDING_DEPLOYMENT" } });
   });
 });

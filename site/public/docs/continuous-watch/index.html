@@ -67,11 +67,11 @@
         When lower latency matters more than batching, enable <code>--realtime</code> paired with a
         <strong>Settle Window</strong>:
       </p>
-      <pre><code>wfg watch --repo owner/name --realtime --settle 15</code></pre>
+      <pre><code>wfg watch --repo owner/name --realtime --settle 15s</code></pre>
       <p>
-        The <strong>Settle Window</strong> (<code>--settle &lt;secs&gt;</code>) starts a short quiet
-        timer after the first matching event so trailing webhook bursts from the same GitHub action
-        are collected before waking the caller.
+        The <strong>Settle Window</strong> (<code>--settle &lt;duration&gt;</code>) starts a short
+        quiet timer after the first matching event so trailing webhook bursts from the same GitHub
+        action are collected before waking the caller.
       </p>
 
       <h2>Quiet Hours and Morning Digest</h2>
@@ -98,7 +98,11 @@
             </tr>
             <tr>
               <td><code>--ignore-self</code></td>
-              <td>Suppresses events triggered by the authenticated GitHub user or bot actor to prevent self-wake loops.</td>
+              <td>Suppresses events triggered by the authenticated GitHub user to prevent self-wake loops.</td>
+            </tr>
+            <tr>
+              <td><code>--ignore-bots</code></td>
+              <td>Suppresses events from bot accounts (<code>actorIsBot == true</code>).</td>
             </tr>
             <tr>
               <td><code>--max-wakes-per-hour &lt;n&gt;</code></td>

@@ -2,7 +2,7 @@
 
 `wfg watch` delivers ongoing repository or pull-request activity in inference-safe Digest Windows (`--window 5m` default) or real-time bursts (`--realtime`).
 
-Canonical online documentation: https://waitforgit.dev/docs/watch
+Canonical online documentation: https://waitforgit.dev/docs/continuous-watch/
 
 ## Usage
 

@@ -2,7 +2,7 @@
 
 `wfg` supports One-Shot Waits beyond pull requests using the same quiet stdout contract and exit codes (`0..6`).
 
-Canonical online documentation: https://waitforgit.dev/docs/run
+Canonical online documentation: https://waitforgit.dev/docs/cli/#run
 
 ## Workflow Runs (`wfg run`)
 
@@ -32,18 +32,18 @@ Supports `--since <seq_n>`, `--exclude-author <login>`, `--added <label>`, and `
 ## Releases (`wfg release`)
 
 ```sh
-wfg release [<tag>] [--repo owner/name] [--timeout 1h]
+wfg release [<tag>] [--repo owner/name] [--since <seq_n>] [--timeout 1h]
 ```
 
-Waits for a `release` webhook matching the optional tag name.
+Waits for a `release` webhook matching the optional tag name and Sequence Cursor (`--since`).
 
 ## Deployments (`wfg deploy`)
 
 ```sh
-wfg deploy --environment production [--sha <commit-sha>] [--timeout 1h]
+wfg deploy [--environment production] [--sha <commit-sha>] [--since <seq_n>] [--timeout 1h]
 ```
 
-Returns `DEPLOYED` (`0`) on `success`, `CI_FAILED` (`1`) on `failure`/`error`, or `PENDING_DEPLOYMENT` (`3`) on `waiting`/`pending`.
+Returns `DEPLOYED` (`0`) on `success`, `CI_FAILED` (`1`) on `failure`/`error`, or `PENDING_DEPLOYMENT` (`3`) on `waiting`/`pending_approval`/`requested` or `deployment_protection_rule` (while `pending` continues waiting server-side).
 
 ## Arbitrary Events (`wfg event`)
 

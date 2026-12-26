@@ -35,6 +35,8 @@ export const DOC_PAGES: readonly DocPageEntry[] = [
 
 export const REQUIRED_PUBLIC_FILES: readonly string[] = [
   "index.html",
+  "404.html",
+  "_headers",
   "styles.css",
   "console/index.html",
   "llms.txt",
@@ -50,7 +52,7 @@ const ALT_MARKDOWN_REGEX =
 const ALT_MARKDOWN_REVERSED_REGEX =
   /<link\b[^>]*type="text\/markdown"[^>]*rel="alternate"[^>]*href="([^"]+)"/i;
 const LLMS_MD_REGEX = /(?:https:\/\/waitforgit\.dev)?(\/docs(?:\/[a-z0-9-]+)*\.md)\b/g;
-const ANY_HTTPS_URL_REGEX = /https:\/\/[^\s)>\]"'`,]+/g;
+const ANY_HTTPS_URL_REGEX = /https:\/\/[^\s)>\]"'`,\\]+/g;
 const MARKDOWN_LINK_REGEX = /\[[^\]]+\]\(([^)\s]+)\)/g;
 const SITEMAP_LOC_REGEX = /<loc>([^<]+)<\/loc>/gi;
 const HEADING_TAG_REGEX = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;

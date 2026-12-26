@@ -62,7 +62,8 @@
         </li>
         <li>
           A revocable, subscribe-only 256-bit <strong>Machine Key</strong> (<code>wfg_...</code>) is
-          minted and returned once. RepoHub stores only its SHA-256 hash.
+          minted and returned once. <code>ControlPlaneDO</code> (the Gateway control plane) stores
+          only its SHA-256 hash.
         </li>
       </ol>
 
@@ -75,8 +76,9 @@
       </div>
       <p>
         Machine Keys are scoped strictly to authorized repositories and installations, carry zero
-        GitHub code-read or write permissions, and can be revoked at any time via the
-        <a href="/console/">Console</a> or <code>DELETE /v1/keys</code>.
+        GitHub code-read or write permissions, and can be revoked at any time via
+        <code>DELETE /v1/keys</code> (the hosted <a href="/console/">Console</a> is currently a
+        static preview).
       </p>
 
       <h2>4. Verify with a First Wait</h2>

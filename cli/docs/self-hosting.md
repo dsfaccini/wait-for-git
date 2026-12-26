@@ -2,7 +2,7 @@
 
 `wait-for-git` supports two self-hosting architectures so operators can choose between 1-click onboarding and full sovereign isolation.
 
-Canonical online documentation: https://waitforgit.dev/docs/self-hosting
+Canonical online documentation: https://waitforgit.dev/docs/self-hosting/
 
 ## Mode 1: Official App Relay
 
@@ -15,10 +15,11 @@ The official `wait-for-git` GitHub App verifies incoming GitHub webhook signatur
 ## Mode 2: Sovereign App (2-Click GitHub App Manifest)
 
 ```sh
-wfg setup --self-hosted --own-app --gateway-url https://wfg.example.com
+wfg setup --self-hosted --own-app --gateway-url https://api.example.com --print-manifest
+wfg setup --self-hosted --own-app --gateway-url https://api.example.com
 ```
 
-Uses GitHub's App Manifest flow so GitHub creates your own private GitHub App delivering webhooks directly to your Gateway (`/webhooks/github`) with zero third-party relay in the path.
+Uses GitHub's App Manifest flow so GitHub creates your own private GitHub App delivering webhooks directly to your Gateway (`/webhooks/github`) with zero third-party relay in the path. Pass `--print-manifest` to output the minimal read-only manifest JSON (`hook_attributes.url` and `redirect_url` bound to your Gateway origin).
 
 ## Gateway HTTP Endpoints
 

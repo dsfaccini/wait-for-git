@@ -124,6 +124,7 @@ export const IssueSnapshotSchema = z.object({
   number: z.number().int().positive(),
   state: z.enum(["OPEN", "CLOSED"]),
   labels: z.array(z.string()),
+  assignees: z.array(z.string()).optional(),
   updatedAt: z.string().datetime(),
   url: SafeHttpUrlSchema.optional(),
   comments: z.array(CommentSnapshotSchema).optional(),

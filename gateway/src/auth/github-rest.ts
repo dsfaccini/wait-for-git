@@ -99,7 +99,7 @@ export function createGitHubRestAuthClient(
     const endpoint = `${baseUrl}${pathAndQuery}`;
     const response = await fetchFn(endpoint, {
       method: "GET",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Authorization: `Bearer ${token}`,
@@ -108,6 +108,13 @@ export function createGitHubRestAuthClient(
         "User-Agent": "wait-for-git",
       },
     });
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`GitHub API redirect response ${String(response.status)} rejected`);
+    }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       throw new Error(`GitHub API request failed with status ${String(response.status)}`);

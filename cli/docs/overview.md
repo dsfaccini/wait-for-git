@@ -2,7 +2,7 @@
 
 `wait-for-git` (`wfg`, also installed as `waitforgit` and `wait-for-git`) replaces GitHub API polling loops with webhook-driven push notifications, server-side state reconciliation, and inference-safe Digest Windows for AI coding agents and developers.
 
-Canonical online documentation: https://waitforgit.dev/docs/overview
+Canonical online documentation: https://waitforgit.dev/docs/
 
 ## Core Concepts
 
@@ -31,7 +31,8 @@ Canonical online documentation: https://waitforgit.dev/docs/overview
 
 ## Management Commands
 
-- `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon.
+- `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon (`start` runs in the foreground).
+- `wfg skill [--install] [--json]` — print or install the embedded `SKILL.md` offline.
 - `wfg doctor [--json]` — verify credential permissions, `scro` detection, installed skill drift, and Local Multiplexer health.
 - `wfg update` — print installed version and upgrade instructions (`uv tool upgrade wfg`, `pip install -U wfg`, `npm install -g wfg`).
 - `wfg uninstall [--purge]` — stop the Local Multiplexer, remove non-symlink skill files, and remove config/credentials when `--purge` is passed.

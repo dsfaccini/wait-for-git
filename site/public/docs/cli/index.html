@@ -46,15 +46,25 @@
         <strong>Continuous Watch</strong> subscriptions without polling the GitHub API.
       </p>
 
-      <h2>One-Shot Wait</h2>
+      <h2 id="pr">One-Shot Wait</h2>
       <p>
         A One-Shot Wait reconciles initial GitHub state, awaits a terminal condition via push
         invalidation from <strong>RepoHub</strong>, prints one structured verdict record on stdout,
         and exits with a semantic exit code (<code>0..6</code>).
       </p>
-      <pre><code>wfg pr 42 ready
+      <pre id="run"><code>wfg pr 42 ready
 wfg run 12345
-wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
+wfg run --workflow ci.yml --sha &lt;commit-sha&gt; --attempt 1
+wfg release --since seq_10
+wfg deploy --environment production</code></pre>
+      <p>
+        <code>wfg release</code> matches release webhook events (<code>EVENT_MATCHED</code>, or
+        <code>COMPLETE</code> once reconciled, exit <code>0</code>). <code>wfg deploy</code> returns
+        <code>DEPLOYED</code> (exit <code>0</code>) on <code>success</code>,
+        <code>CI_FAILED</code> (exit <code>1</code>) on <code>failure</code>/<code>error</code>, and
+        <code>PENDING_DEPLOYMENT</code> (exit <code>3</code>) on <code>waiting</code> (while
+        <code>pending</code> continues waiting server-side).
+      </p>
 
       <h2>Key Flags</h2>
       <div class="table-wrap">
@@ -95,7 +105,7 @@ wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
               <td>Emits the terminal verdict or digest record in structured JSON format on stdout.</td>
             </tr>
             <tr>
-              <td><code>--verbose</code></td>
+              <td><code>--progress</code></td>
               <td>off</td>
               <td>Emits progress diagnostics to stderr only while keeping stdout quiet.</td>
             </tr>
@@ -105,7 +115,12 @@ wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
 
       <h2>Built-In Documentation Commands</h2>
       <ul>
-        <li><code>wfg skill</code> — Prints or installs the compiled-in agent skill (<code>SKILL.md</code>).</li>
+        <li><code>wfg skill</code> — Prints the compiled-in agent skill (<code>SKILL.md</code>).</li>
+        <li>
+          <code>wfg skill --install</code> — Installs <code>SKILL.md</code> to
+          <code>~/.agents/skills/wfg/SKILL.md</code> and
+          <code>~/.claude/skills/wfg/SKILL.md</code> offline.
+        </li>
         <li><code>wfg docs [topic]</code> — Prints offline documentation directly from the CLI binary.</li>
       </ul>
 
@@ -133,7 +148,7 @@ wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
         <li>Progress diagnostics go exclusively to stderr when requested.</li>
       </ul>
 
-      <h2>Semantic Exit Codes</h2>
+      <h2 id="exit-codes">Semantic Exit Codes</h2>
       <div class="table-wrap">
         <table>
           <thead>
@@ -197,9 +212,9 @@ wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
       <p>
         When several local CLI processes wait concurrently, <code>wfg</code> can route them through
         the optional per-user <strong>Local Multiplexer</strong> at
-        <code>$XDG_RUNTIME_DIR/wfg.sock</code>. The multiplexer shares one outbound WebSocket
-        connection per repository owner to the Gateway and rotates connections with
-        make-before-break handoff.
+        <code>$XDG_RUNTIME_DIR/wfg.sock</code> (started in the foreground with
+        <code>wfg mux start</code>). The multiplexer shares one outbound WebSocket connection per
+        repository owner to the Gateway and rotates connections with make-before-break handoff.
       </p>
     </main>
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use wfg_mux::{
-    GatewayConnector, MuxConfig, MuxDaemon, append_file_0600, check_not_symlink_target,
+    GatewayConnector, MuxConfig, MuxDaemon, MuxError, append_file_0600, check_not_symlink_target,
     default_socket_path, install_shutdown_handlers, ping_socket, send_mux_request,
     subscribe_with_fallback_streaming, verify_secure_dir, verify_socket_file,
 };
@@ -30,7 +30,7 @@ mod setup;
 use config::{
     Credentials, DEFAULT_GATEWAY_URL, HostPaths, SkillState, check_config_permissions,
     check_skill_drift, detect_repo_from_git, detect_scro, install_skill_files,
-    load_runtime_credentials, save_credentials_file, uninstall_files,
+    load_credentials_file, load_runtime_credentials, save_credentials_file, uninstall_files,
 };
 use docs::{find_topic, format_topic_index};
 use setup::{
@@ -76,13 +76,23 @@ enum Command {
     Update,
     /// Stop the Local Multiplexer and remove installed skill files (and config with --purge).
     Uninstall(UninstallArgs),
-    /// Print the embedded agent skill Markdown offline.
-    Skill,
+    /// Print or install the embedded agent skill Markdown offline.
+    Skill(SkillArgs),
     /// Print offline documentation and canonical waitforgit.dev links.
     Docs {
-        /// Optional topic name.
+        /// Optional topic name or alias (overview, pr, run, watch, self-hosting, security, exit-codes, setup, cli, continuous-watch).
         topic: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct SkillArgs {
+    /// Install SKILL.md to ~/.agents/skills/wfg/SKILL.md and ~/.claude/skills/wfg/SKILL.md offline.
+    #[arg(long)]
+    install: bool,
+    /// Emit structured JSON output when installing.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -101,14 +111,19 @@ enum IssueOnArg {
 
 #[derive(Debug, Args)]
 struct CommonWaitFlags {
+    /// Target repository slug (`owner/repo`). Defaults to `git remote get-url origin`.
     #[arg(long)]
     repo: Option<String>,
+    /// Maximum wait duration (`1s..=72h`, explicit unit suffix required).
     #[arg(long, default_value = "1h")]
     timeout: String,
+    /// Emit a single JSON verdict or digest record on stdout.
     #[arg(long)]
     json: bool,
+    /// Emit diagnostic progress messages on stderr while keeping stdout quiet.
     #[arg(long)]
     progress: bool,
+    /// Bypass the Local Multiplexer daemon and connect directly to the Gateway.
     #[arg(long)]
     no_mux: bool,
 }
@@ -118,36 +133,52 @@ struct PrArgs {
     /// Optional `<number>` and/or `<mode>` (`ready|ci|review|comment|label|queue|closed`).
     #[arg(value_name = "ARG")]
     positionals: Vec<String>,
+    /// Comma-separated list of pull request numbers to wait on together.
     #[arg(long, value_delimiter = ',')]
     prs: Vec<u64>,
+    /// Path to a file containing pull request numbers (one per line or comma-separated).
     #[arg(long)]
     prs_file: Option<String>,
+    /// Pin the wait to a specific commit SHA (returns exit 5 SUPERSEDED on new push).
     #[arg(long)]
     head: Option<String>,
+    /// Follow newly pushed head commits instead of exiting 5 SUPERSEDED.
     #[arg(long)]
     follow_head: bool,
+    /// CI completion condition (`green` waits for checks to pass -> `GREEN`; `complete` waits for all checks to settle -> `COMPLETE`).
     #[arg(long, value_enum, default_value_t = UntilArg::Green)]
     until: UntilArg,
+    /// Exit immediately with `CI_FAILED` on the first non-ignored failing check.
     #[arg(long)]
     fail_fast: bool,
+    /// Ignore matching check or status names (glob pattern, repeatable).
     #[arg(long)]
     ignore: Vec<String>,
+    /// Require a matching check name to register before reporting READY or GREEN (glob pattern, repeatable).
     #[arg(long)]
     await_check: Vec<String>,
+    /// Do not block `ready` on unresolved review threads (`THREADS_OPEN`).
     #[arg(long)]
     allow_threads: bool,
+    /// Match reviews from the specified GitHub login.
     #[arg(long)]
     reviewer: Option<String>,
+    /// Match comments containing the specified marker text (optional `<!--` / `-->` wrappers stripped).
     #[arg(long)]
     marker: Option<String>,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
     #[arg(long)]
     since: Option<String>,
+    /// Exclude reviews or comments from the specified GitHub login (repeatable).
     #[arg(long)]
     exclude_author: Vec<String>,
+    /// Match pull request label additions matching the label name (repeatable).
     #[arg(long)]
     added: Vec<String>,
+    /// Match pull request label removals matching the label name (repeatable).
     #[arg(long)]
     removed: Vec<String>,
+    /// Startup Gap grace duration after push or cancellation (explicit unit suffix required).
     #[arg(long, default_value = "90s")]
     cancel_grace: String,
     #[command(flatten)]
@@ -156,13 +187,18 @@ struct PrArgs {
 
 #[derive(Debug, Args)]
 struct RunArgs {
+    /// GitHub Actions workflow run ID to wait on.
     run_id: Option<u64>,
+    /// Workflow filename or name to match (e.g. `ci.yml`).
     #[arg(long)]
     workflow: Option<String>,
+    /// Commit SHA to filter workflow runs.
     #[arg(long)]
     sha: Option<String>,
+    /// Branch name to filter workflow runs.
     #[arg(long)]
     branch: Option<String>,
+    /// Specific workflow run attempt number to wait on (must be >= 1).
     #[arg(long)]
     attempt: Option<u64>,
     #[command(flatten)]
@@ -171,8 +207,10 @@ struct RunArgs {
 
 #[derive(Debug, Args)]
 struct StatusArgs {
+    /// Commit SHA whose status context is awaited.
     #[arg(long)]
     sha: String,
+    /// Commit status context name or glob pattern (e.g. `deploy/*`).
     #[arg(long)]
     context: String,
     #[command(flatten)]
@@ -181,15 +219,21 @@ struct StatusArgs {
 
 #[derive(Debug, Args)]
 struct IssueArgs {
+    /// Issue number to wait on.
     number: u64,
+    /// Issue event mode to wait for (`comment|label|closed|assigned`).
     #[arg(long, value_enum, default_value_t = IssueOnArg::Comment)]
     on: IssueOnArg,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
     #[arg(long)]
     since: Option<String>,
+    /// Exclude comments from the specified GitHub login (repeatable).
     #[arg(long)]
     exclude_author: Vec<String>,
+    /// Match issue label additions matching the label name (repeatable).
     #[arg(long)]
     added: Vec<String>,
+    /// Match issue label removals matching the label name (repeatable).
     #[arg(long)]
     removed: Vec<String>,
     #[command(flatten)]
@@ -198,25 +242,36 @@ struct IssueArgs {
 
 #[derive(Debug, Args)]
 struct ReleaseArgs {
+    /// Optional release tag name or pattern to match.
     tag: Option<String>,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
+    #[arg(long)]
+    since: Option<String>,
     #[command(flatten)]
     common: CommonWaitFlags,
 }
 
 #[derive(Debug, Args)]
 struct DeployArgs {
+    /// Optional deployment environment name (e.g. `production`).
     #[arg(long)]
     environment: Option<String>,
+    /// Optional commit SHA to match deployment status events.
     #[arg(long)]
     sha: Option<String>,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
+    #[arg(long)]
+    since: Option<String>,
     #[command(flatten)]
     common: CommonWaitFlags,
 }
 
 #[derive(Debug, Args)]
 struct EventArgs {
+    /// Normalized webhook event key or glob pattern (e.g. `workflow_dispatch.*`).
     #[arg(long)]
     on: String,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
     #[arg(long)]
     since: Option<String>,
     #[command(flatten)]
@@ -225,40 +280,58 @@ struct EventArgs {
 
 #[derive(Debug, Args)]
 struct WatchArgs {
+    /// Target repository slug (`owner/repo`). Defaults to `git remote get-url origin`.
     #[arg(long)]
     repo: Option<String>,
+    /// Comma-separated list of pull request numbers to filter events.
     #[arg(long, value_delimiter = ',')]
     prs: Vec<u64>,
+    /// Digest Window duration (`1m..=30m`, explicit unit suffix required).
     #[arg(long, default_value = "5m")]
     window: String,
+    /// Deliver bursts after `--settle` instead of waiting for a full Digest Window.
     #[arg(long)]
     realtime: bool,
+    /// Settle Window duration after the first event in `--realtime` mode (`0s..=3600s`).
     #[arg(long, default_value = "3s")]
     settle: String,
+    /// Print one non-empty digest batch and exit 0 (cannot combine with `--stream`).
     #[arg(long)]
     exit_on_batch: bool,
+    /// Keep the watch open and emit each digest batch until interrupted or `--timeout` expires.
     #[arg(long)]
     stream: bool,
+    /// Append emitted digest batches as JSONL to a non-symlink 0600 file.
     #[arg(long)]
     inbox_file: Option<String>,
+    /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
     #[arg(long)]
     since: Option<String>,
+    /// Suppress non-urgent events during Quiet Hours (`"HH:MM-HH:MM TZ"`).
     #[arg(long)]
     quiet_hours: Option<String>,
+    /// Immediately flush events matching this event key or glob pattern (repeatable).
     #[arg(long)]
     urgent_on: Vec<String>,
+    /// Suppress events triggered by the authenticated GitHub user.
     #[arg(long)]
     ignore_self: bool,
+    /// Suppress events where `actorIsBot` is true.
     #[arg(long)]
     ignore_bots: bool,
+    /// Cap wake frequency per hour to protect inference budgets.
     #[arg(long)]
     max_wakes_per_hour: Option<u32>,
+    /// Optional maximum watch duration (`1s..=72h`, explicit unit suffix required).
     #[arg(long)]
     timeout: Option<String>,
+    /// Emit structured JSON digest batches and verdicts on stdout.
     #[arg(long)]
     json: bool,
+    /// Emit diagnostic progress messages on stderr while keeping stdout quiet.
     #[arg(long)]
     progress: bool,
+    /// Bypass the Local Multiplexer daemon and connect directly to the Gateway.
     #[arg(long)]
     no_mux: bool,
 }
@@ -271,9 +344,13 @@ struct MuxArgs {
 
 #[derive(Debug, Subcommand)]
 enum MuxAction {
+    /// Start the Local Multiplexer daemon in the foreground.
     Start,
+    /// Request graceful shutdown of the running Local Multiplexer daemon.
     Stop,
+    /// Report Local Multiplexer daemon status and connection counters.
     Status {
+        /// Emit structured JSON status output on stdout.
         #[arg(long)]
         json: bool,
     },
@@ -281,30 +358,42 @@ enum MuxAction {
 
 #[derive(Debug, Args)]
 struct SetupArgs {
+    /// Gateway base URL override (required with `--self-hosted` unless `WFG_GATEWAY_URL` is set).
     #[arg(long)]
     gateway_url: Option<String>,
+    /// Configure against a self-hosted Gateway deployment (Official App Relay by default).
     #[arg(long)]
     self_hosted: bool,
+    /// Configure a self-hosted Sovereign App instead of Official App Relay (requires `--self-hosted`).
     #[arg(long)]
     own_app: bool,
+    /// Print the minimal read-only GitHub App Manifest JSON for `--self-hosted --own-app` and exit 0.
+    #[arg(long)]
+    print_manifest: bool,
+    /// Disable interactive Device Flow prompts (requires `--api-key-stdin`).
     #[arg(long)]
     non_interactive: bool,
+    /// Read an existing `wfg_` Machine Key from stdin instead of running Device Flow.
     #[arg(long)]
     api_key_stdin: bool,
+    /// Skip installing the embedded `SKILL.md` into agent skill directories.
     #[arg(long)]
     skip_skill_install: bool,
+    /// Emit structured JSON setup output or errors on stdout.
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
+    /// Emit structured JSON health check output on stdout.
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 struct UninstallArgs {
+    /// Also delete local credentials and remove empty config and skill directories.
     #[arg(long)]
     purge: bool,
 }
@@ -356,6 +445,52 @@ fn resolve_repo(explicit: Option<&str>) -> Result<String, String> {
     }
 }
 
+const MAX_PR_NUMBERS: usize = 64;
+const MAX_URGENT_ON_RULES: usize = 16;
+const MAX_WAKES_PER_HOUR: u32 = 3600;
+const MAX_STDIN_API_KEY_BYTES: usize = 4096;
+
+fn dedup_preserve_order(items: Vec<u64>) -> Vec<u64> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn validate_strict_manifest_origin(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("--print-manifest requires a valid HTTPS origin".to_owned());
+    }
+    if raw.contains('@') || raw.contains('?') || raw.contains('#') || raw.contains('\\') {
+        return Err(
+            "--print-manifest --gateway-url must not contain credentials, query strings, fragments, or backslashes"
+                .to_owned(),
+        );
+    }
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    let Some((scheme, host)) = trimmed.split_once("://") else {
+        return Err("--print-manifest --gateway-url must use https://".to_owned());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("--print-manifest --gateway-url must use https://".to_owned());
+    }
+    if host.is_empty() || host.contains('/') || host.contains(':') {
+        return Err(
+            "--print-manifest --gateway-url must be a bare https://<host> origin with no path or custom port"
+                .to_owned(),
+        );
+    }
+    let normalized = format!("https://{}", host.to_ascii_lowercase());
+    validate_gateway_url(&normalized).map_err(|e| e.to_string())
+}
+
 fn validate_optional_cursor(since: &Option<String>) -> Result<(), String> {
     if let Some(raw) = since {
         let _ = parse_cursor(raw).map_err(|e| e.to_string())?;
@@ -398,6 +533,13 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
     }
     if pr_numbers.is_empty() {
         return Err("specify a PR number, --prs, or --prs-file".to_owned());
+    }
+    let pr_numbers = dedup_preserve_order(pr_numbers);
+    if pr_numbers.len() > MAX_PR_NUMBERS {
+        return Err(format!(
+            "too many PR numbers ({}; maximum is {MAX_PR_NUMBERS})",
+            pr_numbers.len()
+        ));
     }
     let timeout_secs = parse_timeout_secs(&args.common.timeout).map_err(|e| e.to_string())?;
     let cancel_grace_secs = parse_settle_secs(&args.cancel_grace).map_err(|e| e.to_string())?;
@@ -465,7 +607,17 @@ fn build_issue_spec(args: &IssueArgs, repo: String) -> Result<WaitSpec, String> 
     validate_optional_cursor(&args.since)?;
     let mode = match args.on {
         IssueOnArg::Comment => IssueEventMode::Comment,
-        IssueOnArg::Label => IssueEventMode::Label,
+        IssueOnArg::Label => {
+            if args.added.is_empty() && args.removed.is_empty() {
+                return Err("wfg issue --on label requires --added or --removed".to_owned());
+            }
+            if !args.added.is_empty() && !args.removed.is_empty() {
+                return Err(
+                    "cannot combine --added and --removed on wfg issue --on label".to_owned(),
+                );
+            }
+            IssueEventMode::Label
+        }
         IssueOnArg::Closed => IssueEventMode::Closed,
         IssueOnArg::Assigned => IssueEventMode::Assigned,
     };
@@ -489,8 +641,28 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
     if args.prs.contains(&0) {
         return Err("PR number must be positive".to_owned());
     }
+    let prs = dedup_preserve_order(args.prs.clone());
+    if prs.len() > MAX_PR_NUMBERS {
+        return Err(format!(
+            "too many PR numbers ({}; maximum is {MAX_PR_NUMBERS})",
+            prs.len()
+        ));
+    }
+    if args.urgent_on.len() > MAX_URGENT_ON_RULES {
+        return Err(format!(
+            "too many --urgent-on patterns ({}; maximum is {MAX_URGENT_ON_RULES})",
+            args.urgent_on.len()
+        ));
+    }
     if args.max_wakes_per_hour == Some(0) {
         return Err("--max-wakes-per-hour must be positive".to_owned());
+    }
+    if let Some(max_wakes) = args.max_wakes_per_hour
+        && max_wakes > MAX_WAKES_PER_HOUR
+    {
+        return Err(format!(
+            "--max-wakes-per-hour must be <= {MAX_WAKES_PER_HOUR}"
+        ));
     }
     let window_secs = parse_window_secs(&args.window).map_err(|e| e.to_string())?;
     let settle_secs = parse_settle_secs(&args.settle).map_err(|e| e.to_string())?;
@@ -507,7 +679,7 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
     }
     Ok(WatchSpec {
         repo,
-        prs: args.prs.clone(),
+        prs,
         window_secs,
         realtime: args.realtime,
         settle_secs,
@@ -516,6 +688,7 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
         quiet_hours: args.quiet_hours.clone(),
         urgent_on: args.urgent_on.clone(),
         ignore_self: args.ignore_self,
+        ignore_self_login: None,
         ignore_bots: args.ignore_bots,
         max_wakes_per_hour: args.max_wakes_per_hour,
         timeout_secs,
@@ -543,6 +716,78 @@ fn emit_verdict(out: &VerdictOutput, json: bool) -> u8 {
     out.exit_code
 }
 
+fn emit_usage_error(repo: &str, target: &str, msg: String, json: bool) -> ProcessExitCode {
+    if json {
+        let out = VerdictOutput::simple(Verdict::UsageError, repo, target, Some(msg));
+        return ProcessExitCode::from(emit_verdict(&out, true));
+    }
+    eprintln!("error: {msg}");
+    ProcessExitCode::from(ExitCode::UsageError.as_u8())
+}
+
+fn emit_setup_error(json: bool, code: ExitCode, msg: &str) -> ProcessExitCode {
+    if json {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SetupError<'a> {
+            status: &'static str,
+            exit_code: u8,
+            error: &'a str,
+        }
+        if let Ok(line) = serde_json::to_string(&SetupError {
+            status: "error",
+            exit_code: code.as_u8(),
+            error: msg,
+        }) {
+            println!("{line}");
+        }
+    } else {
+        eprintln!("error: {msg}");
+    }
+    ProcessExitCode::from(code.as_u8())
+}
+
+fn build_sovereign_manifest_json(gateway_url: &str) -> serde_json::Value {
+    let origin = gateway_url.trim_end_matches('/');
+    serde_json::json!({
+        "name": "wait-for-git Sovereign",
+        "url": origin,
+        "description": "Read-only webhook delivery for wait-for-git (wfg)",
+        "public": false,
+        "redirect_url": format!("{origin}/v1/auth/github/callback"),
+        "hook_attributes": {
+            "url": format!("{origin}/webhooks/github"),
+            "active": true
+        },
+        "default_permissions": {
+            "checks": "read",
+            "statuses": "read",
+            "pull_requests": "read",
+            "issues": "read",
+            "actions": "read",
+            "deployments": "read",
+            "metadata": "read"
+        },
+        "default_events": [
+            "check_run",
+            "check_suite",
+            "status",
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "pull_request_review_thread",
+            "issues",
+            "issue_comment",
+            "workflow_run",
+            "release",
+            "deployment_status",
+            "deployment_protection_rule",
+            "merge_group",
+            "repository_advisory"
+        ]
+    })
+}
+
 fn handle_streamed_response(
     resp: MuxResponse,
     repo: &str,
@@ -558,11 +803,29 @@ fn handle_streamed_response(
                 let encoded = match serde_json::to_string(&batch) {
                     Ok(s) => format!("{s}\n"),
                     Err(e) => {
+                        let out = VerdictOutput::simple(
+                            Verdict::Unavailable,
+                            repo,
+                            target,
+                            Some(format!("error serializing digest batch: {e}")),
+                        );
+                        if json {
+                            return emit_verdict(&out, true);
+                        }
                         eprintln!("error serializing digest batch: {e}");
                         return ExitCode::Unavailable.as_u8();
                     }
                 };
                 if let Err(err) = append_file_0600(Path::new(path), encoded.as_bytes()) {
+                    let out = VerdictOutput::simple(
+                        Verdict::Unavailable,
+                        repo,
+                        target,
+                        Some(format!("error writing inbox file '{path}': {err}")),
+                    );
+                    if json {
+                        return emit_verdict(&out, true);
+                    }
                     eprintln!("error writing inbox file '{path}': {err}");
                     return ExitCode::Unavailable.as_u8();
                 }
@@ -609,18 +872,31 @@ fn handle_streamed_response(
 
 fn execute_subscription(
     paths: &HostPaths,
-    subscription: SubscriptionSpec,
+    mut subscription: SubscriptionSpec,
     since: Option<String>,
     no_mux: bool,
     progress: bool,
     json: bool,
     inbox_file: Option<&str>,
 ) -> ProcessExitCode {
+    let has_env_key = std::env::var("WFG_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if let SubscriptionSpec::Watch(ref mut watch) = subscription
+        && watch.ignore_self
+        && watch.ignore_self_login.is_none()
+        && !has_env_key
+    {
+        watch.ignore_self_login = load_credentials_file(paths).ok().and_then(|c| c.login);
+    }
+
     let repo = subscription.repo().to_owned();
     let target = match &subscription {
         SubscriptionSpec::Wait(w) => w.target_label(),
         SubscriptionSpec::Watch(_) => "watch".to_owned(),
     };
+    let is_streaming_inbox = inbox_file.is_some()
+        && matches!(&subscription, SubscriptionSpec::Watch(w) if !w.exit_on_batch);
 
     let (api_key, gateway_url) = match load_runtime_credentials(paths) {
         Ok(pair) => pair,
@@ -661,6 +937,23 @@ fn execute_subscription(
         connector,
         MuxConfig::default(),
         |resp| {
+            if is_streaming_inbox
+                && batches_written.get() > 0
+                && matches!(
+                    &resp,
+                    MuxResponse::Verdict(v) if v.verdict == Verdict::Timeout
+                )
+            {
+                last_code.set(ExitCode::Match.as_u8());
+                return;
+            }
+            if is_streaming_inbox
+                && batches_written.get() > 0
+                && matches!(&resp, MuxResponse::ShuttingDown)
+            {
+                last_code.set(ExitCode::Match.as_u8());
+                return;
+            }
             if matches!(resp, MuxResponse::Verdict(_) | MuxResponse::Error { .. }) {
                 saw_verdict.set(true);
             }
@@ -689,6 +982,9 @@ fn execute_subscription(
 
     let final_code = if last_code.get() != 0 {
         last_code.get()
+    } else if is_streaming_inbox && batches_written.get() > 0 && exit_opt == Some(ExitCode::Timeout)
+    {
+        ExitCode::Match.as_u8()
     } else {
         exit_opt.map_or(ExitCode::Match.as_u8(), ExitCode::as_u8)
     };
@@ -696,44 +992,120 @@ fn execute_subscription(
 }
 
 fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
-    let raw_gateway_url = args
-        .gateway_url
-        .clone()
-        .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+    if args.own_app && !args.self_hosted {
+        return emit_setup_error(
+            args.json,
+            ExitCode::UsageError,
+            "--own-app requires --self-hosted",
+        );
+    }
+    if args.print_manifest && (!args.self_hosted || !args.own_app) {
+        return emit_setup_error(
+            args.json,
+            ExitCode::UsageError,
+            "--print-manifest requires --self-hosted and --own-app",
+        );
+    }
+
+    let env_gateway_url = std::env::var("WFG_GATEWAY_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let raw_gateway_url = if args.self_hosted {
+        match args.gateway_url.clone().or(env_gateway_url) {
+            Some(u) => u,
+            None => {
+                return emit_setup_error(
+                    args.json,
+                    ExitCode::UsageError,
+                    "--self-hosted requires --gateway-url https://<your-gateway-domain>",
+                );
+            }
+        }
+    } else {
+        args.gateway_url
+            .clone()
+            .or(env_gateway_url)
+            .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned())
+    };
     let gateway_url = match validate_gateway_url(&raw_gateway_url) {
         Ok(u) => u,
         Err(err) => {
-            eprintln!("error: {err}");
-            return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+            return emit_setup_error(args.json, ExitCode::UsageError, &err.to_string());
         }
     };
+
+    if args.print_manifest {
+        let origin = match validate_strict_manifest_origin(&raw_gateway_url) {
+            Ok(o) => o,
+            Err(msg) => return emit_setup_error(args.json, ExitCode::UsageError, &msg),
+        };
+        let manifest = build_sovereign_manifest_json(&origin);
+        if let Ok(text) = serde_json::to_string_pretty(&manifest) {
+            println!("{text}");
+        }
+        return ProcessExitCode::from(ExitCode::Match.as_u8());
+    }
+
     let scro = detect_scro(paths);
 
     if args.self_hosted && args.own_app {
         eprintln!(
-            "Sovereign App mode: register your private GitHub App via the 2-click App Manifest flow pointing webhooks to {gateway_url}/webhooks/github"
+            "Sovereign App mode:\n  1. Run `wfg setup --self-hosted --own-app --gateway-url {gateway_url} --print-manifest` to print the minimal read-only GitHub App Manifest JSON.\n  2. Create your private GitHub App via the 2-click manifest flow (hook_attributes.url: {gateway_url}/webhooks/github, redirect_url: {gateway_url}/v1/auth/github/callback).\n  3. Guide: https://waitforgit.dev/docs/self-hosting/"
         );
     } else if args.self_hosted {
         eprintln!(
-            "Official App Relay mode: verify your Gateway domain via POST {gateway_url}/v1/relay/verify"
+            "Official App Relay mode:\n  1. Verify your Gateway domain via POST {gateway_url}/v1/relay/verify.\n  2. Guide: https://waitforgit.dev/docs/self-hosting/"
         );
     }
 
     let (api_key, key_id, login) = if args.api_key_stdin {
-        let mut raw = Zeroizing::new(String::new());
-        if let Err(e) = io::stdin().read_to_string(&mut raw) {
-            eprintln!("error reading API key from stdin: {e}");
-            return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+        let mut raw = Zeroizing::new(Vec::new());
+        if let Err(e) = io::stdin()
+            .take((MAX_STDIN_API_KEY_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+        {
+            return emit_setup_error(
+                args.json,
+                ExitCode::UsageError,
+                &format!("reading API key from stdin: {e}"),
+            );
         }
-        let trimmed = Zeroizing::new(raw.trim().to_owned());
+        if raw.len() > MAX_STDIN_API_KEY_BYTES {
+            return emit_setup_error(
+                args.json,
+                ExitCode::UsageError,
+                "Machine Key input on stdin exceeds 4096 bytes",
+            );
+        }
+        let text = match String::from_utf8(std::mem::take(&mut *raw)) {
+            Ok(s) => Zeroizing::new(s),
+            Err(_) => {
+                return emit_setup_error(
+                    args.json,
+                    ExitCode::UsageError,
+                    "Machine Key input on stdin must be valid UTF-8",
+                );
+            }
+        };
+        let trimmed = Zeroizing::new(text.trim().to_owned());
+        if trimmed.is_empty() {
+            return emit_setup_error(
+                args.json,
+                ExitCode::UsageError,
+                "no Machine Key provided on stdin",
+            );
+        }
         if let Err(err) = validate_machine_key(&trimmed) {
-            eprintln!("error: {err}");
-            return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+            return emit_setup_error(args.json, ExitCode::UsageError, &err.to_string());
         }
         (trimmed, None, None)
     } else if args.non_interactive {
-        eprintln!("error: --non-interactive requires --api-key-stdin");
-        return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+        return emit_setup_error(
+            args.json,
+            ExitCode::UsageError,
+            "--non-interactive requires --api-key-stdin",
+        );
     } else {
         let client_id = std::env::var("WFG_GITHUB_CLIENT_ID")
             .unwrap_or_else(|_| DEFAULT_GITHUB_CLIENT_ID.to_owned());
@@ -760,8 +1132,7 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
                 (Zeroizing::new(resp.token), key_id, login)
             }
             Err(msg) => {
-                eprintln!("error: {msg}");
-                return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
+                return emit_setup_error(args.json, ExitCode::Unavailable, &msg);
             }
         }
     };
@@ -782,8 +1153,11 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
         mode: Some(mode.to_owned()),
     };
     if let Err(err) = save_credentials_file(paths, &creds) {
-        eprintln!("error saving credentials: {err}");
-        return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
+        return emit_setup_error(
+            args.json,
+            ExitCode::Unavailable,
+            &format!("saving credentials: {err}"),
+        );
     }
 
     let skills = if args.skip_skill_install {
@@ -855,7 +1229,7 @@ fn run_doctor(args: DoctorArgs, paths: &HostPaths) -> ProcessExitCode {
             (Ok(_), Ok(()), Ok(MuxResponse::Pong { pid, uptime_secs })) => {
                 (true, format!("running (pid={pid}, uptime={uptime_secs}s)"))
             }
-            (Ok(_), Ok(()), Err(_)) => (true, "stale socket file present".to_owned()),
+            (Ok(_), Ok(()), Err(_)) => (false, "stale socket file present".to_owned()),
             (Err(e), _, _) | (_, Err(e), _) => (false, e.to_string()),
             (_, _, Ok(other)) => (false, format!("unexpected ping response: {other:?}")),
         }
@@ -905,6 +1279,20 @@ fn run_doctor(args: DoctorArgs, paths: &HostPaths) -> ProcessExitCode {
             report.scro.detected,
             if skills_ok { "current" } else { "attention" }
         );
+        if !skills_ok {
+            for s in &report.skills {
+                if !matches!(s.state, SkillState::Current) {
+                    let state_label = match &s.state {
+                        SkillState::Current => "current".to_owned(),
+                        SkillState::Missing => "missing".to_owned(),
+                        SkillState::Drifted => "drifted".to_owned(),
+                        SkillState::Symlinked => "symlinked".to_owned(),
+                        SkillState::Error(e) => format!("error: {e}"),
+                    };
+                    println!("  skill {} ({state_label})", s.path);
+                }
+            }
+        }
     }
 
     if overall_ok {
@@ -963,7 +1351,11 @@ fn run_mux(args: MuxArgs, paths: &HostPaths) -> ProcessExitCode {
                     ProcessExitCode::from(ExitCode::Unavailable.as_u8())
                 }
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    let msg = match err {
+                        MuxError::NotFound(_) => "not running (socket not found)".to_owned(),
+                        other => other.to_string(),
+                    };
+                    eprintln!("error: {msg}");
                     ProcessExitCode::from(ExitCode::Unavailable.as_u8())
                 }
             }
@@ -996,7 +1388,25 @@ fn run_mux(args: MuxArgs, paths: &HostPaths) -> ProcessExitCode {
                     ProcessExitCode::from(ExitCode::Match.as_u8())
                 }
                 Err(err) => {
-                    eprintln!("mux not running: {err}");
+                    let msg = match err {
+                        MuxError::NotFound(_) => "not running (socket not found)".to_owned(),
+                        other => other.to_string(),
+                    };
+                    if json {
+                        #[derive(Serialize)]
+                        struct MuxStopped<'a> {
+                            running: bool,
+                            error: &'a str,
+                        }
+                        if let Ok(line) = serde_json::to_string(&MuxStopped {
+                            running: false,
+                            error: &msg,
+                        }) {
+                            println!("{line}");
+                        }
+                    } else {
+                        eprintln!("mux not running: {msg}");
+                    }
                     ProcessExitCode::from(ExitCode::Unavailable.as_u8())
                 }
             }
@@ -1009,9 +1419,50 @@ fn main() -> ProcessExitCode {
     let paths = HostPaths::from_env();
 
     match cli.command {
-        Command::Skill => {
-            print!("{}", docs::EMBEDDED_SKILL_MD);
-            ProcessExitCode::from(ExitCode::Match.as_u8())
+        Command::Skill(args) => {
+            if args.install {
+                let skills = install_skill_files(&paths);
+                let has_warning = skills
+                    .iter()
+                    .any(|s| matches!(s.state, SkillState::Symlinked | SkillState::Error(_)));
+                if args.json {
+                    #[derive(Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct SkillInstallSummary {
+                        status: &'static str,
+                        skills: Vec<config::SkillInstallOutcome>,
+                    }
+                    let summary = SkillInstallSummary {
+                        status: if has_warning {
+                            "ok_with_warnings"
+                        } else {
+                            "ok"
+                        },
+                        skills,
+                    };
+                    if let Ok(line) = serde_json::to_string(&summary) {
+                        println!("{line}");
+                    }
+                } else {
+                    if has_warning {
+                        eprintln!(
+                            "warning: one or more SKILL.md targets were skipped (symlink or error)."
+                        );
+                    }
+                    let installed = skills
+                        .iter()
+                        .filter(|s| matches!(s.state, SkillState::Current))
+                        .count();
+                    println!(
+                        "SKILL_INSTALL_OK installed={installed} total={}",
+                        skills.len()
+                    );
+                }
+                ProcessExitCode::from(ExitCode::Match.as_u8())
+            } else {
+                print!("{}", docs::EMBEDDED_SKILL_MD);
+                ProcessExitCode::from(ExitCode::Match.as_u8())
+            }
         }
         Command::Docs { topic } => match topic {
             None => {
@@ -1061,16 +1512,17 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "pr",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
-            let spec = match build_pr_spec(&args, repo) {
+            let spec = match build_pr_spec(&args, repo.clone()) {
                 Ok(s) => s,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
-                }
+                Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
             };
             execute_subscription(
                 &paths,
@@ -1086,16 +1538,17 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "run",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
-            let spec = match build_run_spec(&args, repo) {
+            let spec = match build_run_spec(&args, repo.clone()) {
                 Ok(s) => s,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
-                }
+                Err(msg) => return emit_usage_error(&repo, "run", msg, args.common.json),
             };
             execute_subscription(
                 &paths,
@@ -1111,15 +1564,18 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "status",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
             let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(&repo, "status", e.to_string(), args.common.json);
                 }
             };
             let spec = WaitSpec {
@@ -1144,16 +1600,17 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "issue",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
-            let spec = match build_issue_spec(&args, repo) {
+            let spec = match build_issue_spec(&args, repo.clone()) {
                 Ok(s) => s,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
-                }
+                Err(msg) => return emit_usage_error(&repo, "issue", msg, args.common.json),
             };
             execute_subscription(
                 &paths,
@@ -1169,28 +1626,35 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "release",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
             let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(&repo, "release", e.to_string(), args.common.json);
                 }
             };
+            if let Err(msg) = validate_optional_cursor(&args.since) {
+                return emit_usage_error(&repo, "release", msg, args.common.json);
+            }
             let spec = WaitSpec {
                 target: WaitTarget::Release,
                 repo,
                 tag: args.tag,
+                since: args.since.clone(),
                 timeout_secs,
                 ..WaitSpec::default()
             };
             execute_subscription(
                 &paths,
                 SubscriptionSpec::Wait(Box::new(spec)),
-                None,
+                args.since,
                 args.common.no_mux,
                 args.common.progress,
                 args.common.json,
@@ -1201,29 +1665,36 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "deploy",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
             let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(&repo, "deploy", e.to_string(), args.common.json);
                 }
             };
+            if let Err(msg) = validate_optional_cursor(&args.since) {
+                return emit_usage_error(&repo, "deploy", msg, args.common.json);
+            }
             let spec = WaitSpec {
                 target: WaitTarget::Deploy,
                 repo,
                 environment: args.environment,
                 sha: args.sha,
+                since: args.since.clone(),
                 timeout_secs,
                 ..WaitSpec::default()
             };
             execute_subscription(
                 &paths,
                 SubscriptionSpec::Wait(Box::new(spec)),
-                None,
+                args.since,
                 args.common.no_mux,
                 args.common.progress,
                 args.common.json,
@@ -1234,20 +1705,22 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "event",
+                        msg,
+                        args.common.json,
+                    );
                 }
             };
             let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(&repo, "event", e.to_string(), args.common.json);
                 }
             };
             if let Err(msg) = validate_optional_cursor(&args.since) {
-                eprintln!("error: {msg}");
-                return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                return emit_usage_error(&repo, "event", msg, args.common.json);
             }
             let spec = WaitSpec {
                 target: WaitTarget::Event,
@@ -1271,16 +1744,17 @@ fn main() -> ProcessExitCode {
             let repo = match resolve_repo(args.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+                    return emit_usage_error(
+                        args.repo.as_deref().unwrap_or(""),
+                        "watch",
+                        msg,
+                        args.json,
+                    );
                 }
             };
-            let spec = match build_watch_spec(&args, repo) {
+            let spec = match build_watch_spec(&args, repo.clone()) {
                 Ok(s) => s,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ProcessExitCode::from(ExitCode::UsageError.as_u8());
-                }
+                Err(msg) => return emit_usage_error(&repo, "watch", msg, args.json),
             };
             execute_subscription(
                 &paths,
@@ -1307,20 +1781,250 @@ mod tests {
         assert!(docs::EMBEDDED_SKILL_MD.contains("windowEndCursor"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("wait-for-git"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("CHANGES_REQUESTED"));
-        for slug in [
-            "overview",
-            "pr",
-            "run",
-            "watch",
-            "self-hosting",
-            "security",
-            "exit-codes",
-        ] {
+        let expected_urls = [
+            ("overview", "https://waitforgit.dev/docs/"),
+            ("pr", "https://waitforgit.dev/docs/cli/#pr"),
+            ("run", "https://waitforgit.dev/docs/cli/#run"),
+            ("watch", "https://waitforgit.dev/docs/continuous-watch/"),
+            ("self-hosting", "https://waitforgit.dev/docs/self-hosting/"),
+            ("security", "https://waitforgit.dev/docs/security/"),
+            ("exit-codes", "https://waitforgit.dev/docs/cli/#exit-codes"),
+        ];
+        for (slug, expected_url) in expected_urls {
             let topic = find_topic(slug).unwrap_or_else(|| panic!("missing doc topic {slug}"));
-            assert!(topic.url.ends_with(slug));
+            assert_eq!(topic.url, expected_url);
             assert!(!topic.content.is_empty());
         }
+        assert_eq!(find_topic("setup").expect("setup alias").slug, "overview");
+        assert_eq!(find_topic("cli").expect("cli alias").slug, "pr");
+        assert_eq!(
+            find_topic("continuous-watch")
+                .expect("continuous-watch alias")
+                .slug,
+            "watch"
+        );
         assert!(find_topic("nonexistent").is_none());
+    }
+
+    #[test]
+    fn builds_sovereign_manifest_and_camel_case_mux_status_and_removes_empty_skill_dirs() {
+        let manifest = build_sovereign_manifest_json("https://api.example.com");
+        assert_eq!(manifest["public"], false);
+        assert_eq!(
+            manifest["hook_attributes"]["url"],
+            "https://api.example.com/webhooks/github"
+        );
+        assert_eq!(
+            manifest["redirect_url"],
+            "https://api.example.com/v1/auth/github/callback"
+        );
+        assert!(manifest["default_permissions"].get("contents").is_none());
+
+        let status = MuxResponse::Status {
+            pid: 42,
+            uptime_secs: 7,
+            active_waiters: 2,
+            primary_connected: true,
+            rotation_count: 1,
+            reconnect_count: 0,
+            socket_path: "/tmp/wfg.sock".to_owned(),
+        };
+        let encoded = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(encoded["uptimeSecs"], 7);
+        assert_eq!(encoded["activeWaiters"], 2);
+        assert_eq!(encoded["primaryConnected"], true);
+        assert_eq!(encoded["rotationCount"], 1);
+        assert_eq!(encoded["reconnectCount"], 0);
+        assert_eq!(encoded["socketPath"], "/tmp/wfg.sock");
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let home = dir.path().join("home");
+        let xdg = home.join(".config");
+        let paths = HostPaths::from_roots(&home, &xdg);
+        let _ = install_skill_files(&paths);
+        let (removed, skipped) = uninstall_files(&paths, true);
+        assert!(skipped.is_empty());
+        assert!(removed.iter().any(|p| p.ends_with(".agents/skills/wfg")));
+        assert!(removed.iter().any(|p| p.ends_with(".claude/skills/wfg")));
+        assert!(!home.join(".agents/skills/wfg").exists());
+        assert!(!home.join(".claude/skills/wfg").exists());
+    }
+
+    #[test]
+    fn skill_install_and_release_since_flags_parse_cleanly() {
+        let cli = Cli::try_parse_from(["wfg", "skill", "--install", "--json"])
+            .expect("parse skill --install");
+        match cli.command {
+            Command::Skill(args) => {
+                assert!(args.install);
+                assert!(args.json);
+            }
+            _ => panic!("expected Skill"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "wfg",
+            "release",
+            "v1.0.0",
+            "--repo",
+            "owner/repo",
+            "--since",
+            "seq_42",
+        ])
+        .expect("parse release --since");
+        match cli.command {
+            Command::Release(args) => {
+                assert_eq!(args.tag.as_deref(), Some("v1.0.0"));
+                assert_eq!(args.since.as_deref(), Some("seq_42"));
+            }
+            _ => panic!("expected Release"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "wfg",
+            "setup",
+            "--self-hosted",
+            "--own-app",
+            "--print-manifest",
+            "--gateway-url",
+            "https://api.example.com",
+        ])
+        .expect("parse setup --print-manifest");
+        match cli.command {
+            Command::Setup(args) => {
+                assert!(args.self_hosted);
+                assert!(args.own_app);
+                assert!(args.print_manifest);
+            }
+            _ => panic!("expected Setup"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["wfg", "deploy", "--repo", "owner/repo", "--since", "seq_12"])
+                .expect("parse deploy --since");
+        match cli.command {
+            Command::Deploy(args) => assert_eq!(args.since.as_deref(), Some("seq_12")),
+            _ => panic!("expected Deploy"),
+        }
+    }
+
+    #[test]
+    fn enforces_manifest_origin_issue_labels_bounds_dedup_and_env_key_validation() {
+        assert_eq!(
+            validate_strict_manifest_origin("https://api.example.com/").expect("valid origin"),
+            "https://api.example.com"
+        );
+        for bad in [
+            "http://api.example.com",
+            "wss://api.example.com",
+            "https://api.example.com/sub",
+            "https://api.example.com:8443",
+            "https://api.example.com?a=1",
+            "https://api.example.com#frag",
+            "https://user@api.example.com",
+        ] {
+            assert!(
+                validate_strict_manifest_origin(bad).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+
+        let manifest = build_sovereign_manifest_json("https://api.example.com");
+        let events: Vec<&str> = manifest["default_events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required in [
+            "issues",
+            "release",
+            "deployment_protection_rule",
+            "repository_advisory",
+        ] {
+            assert!(
+                events.contains(&required),
+                "manifest missing event {required}"
+            );
+        }
+
+        let empty_label = Cli::try_parse_from(["wfg", "issue", "7", "--on", "label"])
+            .expect("parse empty issue label");
+        if let Command::Issue(args) = empty_label.command {
+            assert!(build_issue_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+        let mixed_label = Cli::try_parse_from([
+            "wfg",
+            "issue",
+            "7",
+            "--on",
+            "label",
+            "--added",
+            "a",
+            "--removed",
+            "b",
+        ])
+        .expect("parse mixed issue label");
+        if let Command::Issue(args) = mixed_label.command {
+            assert!(build_issue_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let dup_prs = Cli::try_parse_from(["wfg", "pr", "--prs", "5,3,5,3,7"]).expect("parse");
+        if let Command::Pr(args) = dup_prs.command {
+            let spec = build_pr_spec(&args, "owner/repo".to_owned()).expect("spec");
+            assert_eq!(spec.pr_numbers, vec![5, 3, 7]);
+        }
+
+        let too_many_prs = (1..=65)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let over_prs = Cli::try_parse_from(["wfg", "pr", "--prs", &too_many_prs]).expect("parse");
+        if let Command::Pr(args) = over_prs.command {
+            assert!(build_pr_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let mut watch_args = vec!["wfg", "watch", "--repo", "owner/repo", "--prs", "4,4,9"];
+        let dup_watch = Cli::try_parse_from(&watch_args).expect("parse");
+        if let Command::Watch(args) = dup_watch.command {
+            let spec = build_watch_spec(&args, "owner/repo".to_owned()).expect("spec");
+            assert_eq!(spec.prs, vec![4, 9]);
+        }
+        for _ in 0..17 {
+            watch_args.push("--urgent-on");
+            watch_args.push("pull_request.closed");
+        }
+        let over_urgent = Cli::try_parse_from(&watch_args).expect("parse");
+        if let Command::Watch(args) = over_urgent.command {
+            assert!(build_watch_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+        let over_wakes = Cli::try_parse_from([
+            "wfg",
+            "watch",
+            "--repo",
+            "owner/repo",
+            "--max-wakes-per-hour",
+            "3601",
+        ])
+        .expect("parse");
+        if let Command::Watch(args) = over_wakes.command {
+            assert!(build_watch_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let home = dir.path().join("home");
+        let xdg = home.join(".config");
+        let paths = HostPaths::from_roots(&home, &xdg);
+        let (ok_bad, msg_bad) =
+            config::check_config_permissions_with_env_key(&paths, Some("ghp_not_allowed"));
+        assert!(!ok_bad);
+        assert!(msg_bad.contains("invalid WFG_API_KEY"));
+        let (ok_good, _) =
+            config::check_config_permissions_with_env_key(&paths, Some("wfg_valid_key_123"));
+        assert!(ok_good);
+        let (ok_none, msg_none) = config::check_config_permissions_with_env_key(&paths, None);
+        assert!(!ok_none);
+        assert!(msg_none.contains("not configured"));
     }
 
     #[test]
@@ -1445,6 +2149,7 @@ mod tests {
                 .any(|p| p.ends_with(".agents/skills/wfg/SKILL.md"))
         );
         assert!(removed.iter().any(|p| p.ends_with("credentials.json")));
+        assert!(decoy_dir.join("wfg").exists());
         assert_eq!(skipped.len(), 1);
     }
 

@@ -165,6 +165,7 @@ fn build_http_agent_with_proxy(
     let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_redirects(0)
+        .http_status_as_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)
@@ -177,6 +178,137 @@ fn build_http_agent_with_proxy(
     Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
+const MAX_SANITIZED_ERROR_CHARS: usize = 256;
+const SECRET_TOKEN_PREFIXES: &[&str] = &["wfg_", "ghu_", "ghp_", "gho_", "ghs_", "github_pat_"];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Sanitize upstream error detail text by replacing ASCII control characters
+/// with spaces, redacting known credential prefixes and `Bearer` tokens, and
+/// capping the output length at 256 characters.
+#[must_use]
+pub fn sanitize_error_detail(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if code <= 0x1F || code == 0x7F {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+
+    let mut out = String::with_capacity(cleaned.len().min(MAX_SANITIZED_ERROR_CHARS));
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &cleaned[i..];
+
+        // Redact case-insensitive `Bearer <token>` sequences.
+        if bytes.len() - i >= 7
+            && rest.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            out.push_str(&cleaned[i..i + 6]);
+            i += 6;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let tok_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > tok_start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+
+        // Redact credential prefixes followed by [A-Za-z0-9_-]+.
+        let matched_prefix = SECRET_TOKEN_PREFIXES.iter().find(|prefix| {
+            rest.starts_with(*prefix)
+                && i.checked_sub(1)
+                    .is_none_or(|prev| !is_token_char(bytes[prev]))
+                && bytes
+                    .get(i + prefix.len())
+                    .is_some_and(|next| is_token_char(*next))
+        });
+        if let Some(prefix) = matched_prefix {
+            i += prefix.len();
+            while i < bytes.len() && is_token_char(bytes[i]) {
+                i += 1;
+            }
+            out.push_str("[REDACTED]");
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.trim().chars().take(MAX_SANITIZED_ERROR_CHARS).collect()
+}
+
+fn read_json_or_http_error<T: DeserializeOwned>(
+    mut resp: ureq::http::Response<ureq::Body>,
+    label: &str,
+) -> Result<T, UpstreamError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(
+            &mut std::io::Read::take(resp.body_mut().as_reader(), 4096),
+            &mut buf,
+        );
+        let parsed = serde_json::from_slice::<serde_json::Value>(&buf).ok();
+        let err_code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let err_desc = parsed
+            .as_ref()
+            .and_then(|v| v.get("error_description").or_else(|| v.get("message")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let detail = match (err_code, err_desc) {
+            (Some("no_authorized_installations" | "no_authorized_repos"), _) => {
+                "no GitHub App installation found for this account; install the wait-for-git GitHub App on at least one repository first".to_owned()
+            }
+            (Some(c), Some(d)) => sanitize_error_detail(&format!("{c}: {d}")),
+            (Some(c), None) => sanitize_error_detail(c),
+            (None, Some(d)) => sanitize_error_detail(d),
+            (None, None) => format!("HTTP {code}"),
+        };
+        let msg = if detail.starts_with("HTTP ") {
+            format!("{label} failed ({detail})")
+        } else {
+            format!("{label} failed (HTTP {code}): {detail}")
+        };
+        return if code == 401 || code == 403 {
+            Err(UpstreamError::AuthFailed(msg))
+        } else {
+            Err(UpstreamError::Unavailable(msg))
+        };
+    }
+    resp.body_mut()
+        .read_json::<T>()
+        .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
+}
+
 pub fn http_get_json<T: DeserializeOwned>(
     url: &str,
     bearer_token: Option<&str>,
@@ -187,12 +319,10 @@ pub fn http_get_json<T: DeserializeOwned>(
     if let Some(tok) = bearer_token {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
-    let mut resp = req
+    let resp = req
         .call()
         .map_err(|e| UpstreamError::Unavailable(format!("HTTP GET failed: {e}")))?;
-    resp.body_mut()
-        .read_json::<T>()
-        .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
+    read_json_or_http_error(resp, "HTTP GET")
 }
 
 pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
@@ -206,12 +336,10 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
     if let Some(tok) = bearer_token {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
-    let mut resp = req
+    let resp = req
         .send_json(body)
         .map_err(|e| UpstreamError::Unavailable(format!("HTTP POST failed: {e}")))?;
-    resp.body_mut()
-        .read_json::<T>()
-        .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
+    read_json_or_http_error(resp, "HTTP POST")
 }
 
 pub fn http_post_form_json<T: DeserializeOwned>(
@@ -220,14 +348,12 @@ pub fn http_post_form_json<T: DeserializeOwned>(
     timeout: Duration,
 ) -> Result<T, UpstreamError> {
     let agent = build_http_agent_for_url(url, timeout)?;
-    let mut resp = agent
+    let resp = agent
         .post(url)
         .header("Accept", "application/json")
         .send_form(params.iter().copied())
         .map_err(|e| UpstreamError::Unavailable(format!("HTTP form POST failed: {e}")))?;
-    resp.body_mut()
-        .read_json::<T>()
-        .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
+    read_json_or_http_error(resp, "HTTP form POST")
 }
 
 /// Convert a validated `http(s)://` or `ws(s)://` Gateway base URL into its `/v1/connect` WebSocket URL.
@@ -821,6 +947,90 @@ mod tests {
         .expect("form");
         assert_eq!(v3["ok"], true);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_helpers_parse_error_bodies_and_map_auth_statuses() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for (status, body) in [
+                (
+                    "403 Forbidden",
+                    r#"{"error":"no_authorized_installations"}"#,
+                ),
+                (
+                    "401 Unauthorized",
+                    r#"{"error":"invalid_key","error_description":"revoked"}"#,
+                ),
+                ("503 Service Unavailable", r#"{"message":"overloaded"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let err1 = http_post_json::<_, serde_json::Value>(
+            &format!("{base}/e1"),
+            &serde_json::json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("expected 403 error");
+        assert!(matches!(err1, UpstreamError::AuthFailed(_)));
+        assert!(
+            err1.to_string()
+                .contains("no GitHub App installation found")
+        );
+
+        let err2 =
+            http_get_json::<serde_json::Value>(&format!("{base}/e2"), None, Duration::from_secs(2))
+                .expect_err("expected 401 error");
+        assert!(matches!(err2, UpstreamError::AuthFailed(_)));
+        assert!(err2.to_string().contains("invalid_key: revoked"));
+
+        let err3 = http_post_form_json::<serde_json::Value>(
+            &format!("{base}/e3"),
+            &[("k", "v")],
+            Duration::from_secs(2),
+        )
+        .expect_err("expected 503 error");
+        assert!(matches!(err3, UpstreamError::Unavailable(_)));
+        assert!(err3.to_string().contains("overloaded"));
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn sanitize_error_detail_redacts_secrets_strips_controls_and_caps_length() {
+        let dirty = "bad\x1b[31m\r\ntoken wfg_secret_123 ghu_abc ghp_def gho_ghi ghs_jkl github_pat_mno_99 bearer my.jwt.tok";
+        let clean = sanitize_error_detail(dirty);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        for secret in [
+            "wfg_secret_123",
+            "ghu_abc",
+            "ghp_def",
+            "gho_ghi",
+            "ghs_jkl",
+            "github_pat_mno_99",
+            "my.jwt.tok",
+        ] {
+            assert!(!clean.contains(secret), "leaked {secret} in {clean:?}");
+        }
+        assert!(clean.contains("bearer [REDACTED]"));
+
+        let long = "x".repeat(400);
+        assert_eq!(sanitize_error_detail(&long).chars().count(), 256);
     }
 
     #[test]

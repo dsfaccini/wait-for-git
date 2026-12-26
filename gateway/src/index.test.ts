@@ -192,6 +192,7 @@ describe("@wfg/gateway trunk routing", () => {
       new Request("https://api.waitforgit.dev/webhooks/github", {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "X-GitHub-Event": "status",
           "X-GitHub-Delivery": "del-bad-sig",
           "X-Hub-Signature-256": `sha256=${"0".repeat(64)}`,
@@ -200,6 +201,7 @@ describe("@wfg/gateway trunk routing", () => {
       }),
     );
     expect(badSig.status).toBe(401);
+    expect(badSig.headers.get("Cache-Control")).toBe("no-store");
 
     const unsupportedBody = JSON.stringify({ repository: { full_name: "acme/app" } });
     const unsupportedSig = await signGitHubBody(WEBHOOK_SECRET, unsupportedBody);
@@ -207,6 +209,7 @@ describe("@wfg/gateway trunk routing", () => {
       new Request("https://api.waitforgit.dev/webhooks/github", {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "X-GitHub-Event": "star",
           "X-GitHub-Delivery": "del-star",
           "X-Hub-Signature-256": unsupportedSig,
@@ -234,6 +237,7 @@ describe("@wfg/gateway trunk routing", () => {
       new Request("https://api.waitforgit.dev/webhooks/github", {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "X-GitHub-Event": "status",
           "X-GitHub-Delivery": "del-status-1",
           "X-Hub-Signature-256": statusSig,
@@ -790,6 +794,7 @@ describe("@wfg/gateway trunk routing", () => {
       new Request("https://api.waitforgit.dev/webhooks/github", {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "X-GitHub-Event": "status",
           "X-GitHub-Delivery": "del-moved-202",
           "X-Hub-Signature-256": movedSig,
@@ -1101,6 +1106,7 @@ describe("@wfg/gateway trunk routing", () => {
         new Request("https://api.waitforgit.dev/webhooks/github", {
           method: "POST",
           headers: {
+            "Content-Type": "application/json",
             "X-GitHub-Event": "status",
             "X-GitHub-Delivery": deliveryId,
             "X-Hub-Signature-256": sig,
@@ -1148,6 +1154,7 @@ describe("@wfg/gateway trunk routing", () => {
           new Request("https://api.waitforgit.dev/webhooks/github", {
             method: "POST",
             headers: {
+              "Content-Type": "application/json",
               "X-GitHub-Event": "status",
               "X-GitHub-Delivery": "del-relay-7",
               "X-Hub-Signature-256": sig7,
@@ -1770,6 +1777,7 @@ describe("@wfg/gateway trunk routing", () => {
             new Request("https://api.waitforgit.dev/webhooks/github", {
               method: "POST",
               headers: {
+                "Content-Type": "application/json",
                 "X-GitHub-Event": "status",
                 "X-GitHub-Delivery": `d-${repo}`,
                 "X-Hub-Signature-256": sig,
@@ -2414,5 +2422,164 @@ describe("@wfg/gateway trunk routing", () => {
     expect(afterSeed).toEqual({ installation_id: 202 });
 
     db.close();
+  });
+
+  it("rejects traversal raw paths with 404 and non-JSON POST bodies with 415", async () => {
+    const { handler, keyStore } = createTestHarness();
+    const minted = await mintMachineKey({
+      ownerUserId: 1,
+      ownerLogin: "alice",
+      allowedRepos: ["acme/app"],
+      allowedInstallations: [101],
+      label: "defense-test",
+    });
+    await keyStore.put(minted.record);
+
+    for (const badPath of [
+      "https://api.waitforgit.dev/v1/../healthz",
+      "https://api.waitforgit.dev\\..\\healthz",
+      "https://api.waitforgit.dev/./healthz",
+      "https://api.waitforgit.dev/v1//state",
+      "https://api.waitforgit.dev/v1/state\\extra",
+      "https://api.waitforgit.dev/v1/%2e%2e/healthz",
+      "https://api.waitforgit.dev/v1/%252e%252e/healthz",
+      "https://api.waitforgit.dev/v1/state%2fextra",
+      "https://api.waitforgit.dev/v1/state%5cextra",
+      "https://api.waitforgit.dev/v1/state%00",
+    ]) {
+      const req = new Request("https://api.waitforgit.dev/healthz", { method: "GET" });
+      Object.defineProperty(req, "url", { value: badPath });
+      const res = await handler(req);
+      expect(res.status, badPath).toBe(404);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+    }
+
+    const notFound404 = await handler(new Request("https://api.waitforgit.dev/unknown-path"));
+    expect(notFound404.status).toBe(404);
+    expect(notFound404.headers.get("Cache-Control")).toBe("no-store");
+
+    const method405 = await handler(
+      new Request("https://api.waitforgit.dev/healthz", { method: "DELETE" }),
+    );
+    expect(method405.status).toBe(405);
+    expect(method405.headers.get("Cache-Control")).toBe("no-store");
+
+    const cpDb = new DatabaseSync(":memory:");
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+              const stmt = cpDb.prepare(query);
+              const isReader = stmt.columns().length > 0;
+              if (isReader) {
+                const rawRows = stmt.all(...args);
+                const rows: SqlRow[] = rawRows.map((raw) => {
+                  const row: SqlRow = {};
+                  if (raw !== null && typeof raw === "object") {
+                    for (const [k, v] of Object.entries(raw)) {
+                      Object.defineProperty(row, k, {
+                        value:
+                          typeof v === "string" || typeof v === "number" || v === null
+                            ? v
+                            : v instanceof Uint8Array
+                              ? v.slice().buffer
+                              : null,
+                        enumerable: true,
+                        writable: true,
+                        configurable: true,
+                      });
+                    }
+                  }
+                  return row;
+                });
+                return { toArray: () => rows };
+              }
+              stmt.run(...args);
+              return { toArray: () => [] };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+        },
+      },
+      {},
+    );
+    const cpClient = new RemoteControlPlaneClient({
+      fetch: (input, init) => cp.fetch(new Request(input, init)),
+    });
+    await cpClient.put(minted.record);
+    const workerFn = createWorkerFetch();
+    const fakeEnv = {
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => cp.fetch(new Request(input, init)),
+        }),
+      },
+      REPO_HUB: {
+        getByName: () => ({
+          fetch: async () => new Response("unexpected", { status: 500 }),
+        }),
+      },
+    };
+    const badUpgrade400 = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/connect?repo=bad", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${minted.token}`,
+          Upgrade: "websocket",
+        },
+      }),
+      fakeEnv,
+    );
+    expect(badUpgrade400.status).toBe(400);
+    expect(badUpgrade400.headers.get("Cache-Control")).toBe("no-store");
+
+    const badUpgrade403 = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/connect?repo=other/secret", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${minted.token}`,
+          Upgrade: "websocket",
+        },
+      }),
+      fakeEnv,
+    );
+    expect(badUpgrade403.status).toBe(403);
+    expect(badUpgrade403.headers.get("Cache-Control")).toBe("no-store");
+    cpDb.close();
+
+    const wh415 = await handler(
+      new Request("https://api.waitforgit.dev/webhooks/github", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: "{}",
+      }),
+    );
+    expect(wh415.status).toBe(415);
+    expect(wh415.headers.get("Cache-Control")).toBe("no-store");
+
+    const keys415 = await handler(
+      new Request("https://api.waitforgit.dev/v1/keys", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${minted.token}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: "label=bad",
+      }),
+    );
+    expect(keys415.status).toBe(415);
+    expect(keys415.headers.get("Cache-Control")).toBe("no-store");
+
+    const relay415 = await handler(
+      new Request("https://api.waitforgit.dev/v1/relay/verify", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${minted.token}` },
+        body: "{}",
+      }),
+    );
+    expect(relay415.status).toBe(415);
+    expect(relay415.headers.get("Cache-Control")).toBe("no-store");
   });
 });

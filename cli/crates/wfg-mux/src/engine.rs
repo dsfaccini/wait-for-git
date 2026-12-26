@@ -4,13 +4,14 @@ use std::io::{self, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wfg_proto::eval::{
-    build_digest_batch, evaluate_wait_event, event_matches_watch, is_urgent_event,
+    build_digest_batch, evaluate_wait_event, event_matches_watch, is_event_suppressed,
+    matching_urgent_triggers,
 };
 use wfg_proto::parse::{MAX_TIMEOUT_SECS, format_cursor, parse_cursor};
 use wfg_proto::{
@@ -115,6 +116,8 @@ struct WaiterState {
     collected_events: Vec<WfgEvent>,
     window_start_iso: String,
     urgent: bool,
+    urgent_triggers: Vec<String>,
+    suppressed_count: u64,
     streaming: bool,
 }
 
@@ -151,17 +154,21 @@ impl WaiterState {
             return None;
         }
         let events = std::mem::take(&mut self.collected_events);
+        let urgent_triggers = std::mem::take(&mut self.urgent_triggers);
+        let suppressed_count = self.suppressed_count;
+        self.suppressed_count = 0;
         let now_iso = current_rfc3339_secs();
         let start_cursor = self.batch_start_cursor.clone();
-        let batch = build_digest_batch(
+        let mut batch = build_digest_batch(
             self.subscription.repo(),
             start_cursor,
             &self.window_start_iso,
             &now_iso,
             events,
             self.urgent,
-            0,
+            suppressed_count,
         );
+        batch.urgent_triggers = urgent_triggers;
         self.batch_start_cursor = Some(batch.window_end_cursor.clone());
         self.window_start_iso = now_iso;
         self.urgent = false;
@@ -357,6 +364,8 @@ impl MuxEngine {
             collected_events: Vec::new(),
             window_start_iso: current_rfc3339_secs(),
             urgent: false,
+            urgent_triggers: Vec::new(),
+            suppressed_count: 0,
             streaming,
         });
 
@@ -796,15 +805,27 @@ impl MuxEngine {
                         }
                         SubscriptionSpec::Watch(spec) => {
                             if !event_matches_watch(spec, &evt) {
+                                if is_event_suppressed(spec, &evt) {
+                                    waiter.suppressed_count =
+                                        waiter.suppressed_count.saturating_add(1);
+                                }
                                 keep.push(waiter);
                                 continue;
                             }
-                            let urgent = is_urgent_event(spec, &evt);
+                            let triggers = matching_urgent_triggers(spec, &evt);
+                            let urgent = !triggers.is_empty();
                             if urgent {
                                 waiter.urgent = true;
+                                for trig in triggers {
+                                    if !waiter.urgent_triggers.iter().any(|t| t == &trig) {
+                                        waiter.urgent_triggers.push(trig);
+                                    }
+                                }
                             }
                             if waiter.collected_events.len() < self.config.max_buffered_events {
                                 waiter.collected_events.push(evt.clone());
+                            } else {
+                                waiter.suppressed_count = waiter.suppressed_count.saturating_add(1);
                             }
                             waiter.last_match_at = Some(Instant::now());
 
@@ -1109,7 +1130,13 @@ pub fn run_direct_subscription_with_callback<F: FnMut(MuxResponse)>(
     let shutdown = install_shutdown_handlers();
     let mut engine = MuxEngine::new(config, connector, "direct".to_owned());
     let (tx, rx) = mpsc::channel();
-    engine.add_waiter("direct-1".to_owned(), subscription, since, tx);
+    static NEXT_DIRECT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+    let waiter_id = format!(
+        "direct-{}-{}",
+        std::process::id(),
+        NEXT_DIRECT_WAITER_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    engine.add_waiter(waiter_id, subscription, since, tx);
 
     let mut last_exit: Option<ExitCode> = None;
 
@@ -1698,17 +1725,24 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
 
     match spec.target {
         WaitTarget::Pr(PrMode::Ready) => {
-            if spec.pr_numbers.len() != 1
-                || spec.allow_threads
-                || spec.head.is_some()
-                || matches!(spec.until, CiUntil::Complete)
-            {
+            if spec.pr_numbers.is_empty() {
                 return None;
             }
+            let pr_numbers = if spec.pr_numbers.len() > 1 {
+                Some(spec.pr_numbers.clone())
+            } else {
+                None
+            };
             Some(WireWaitTarget::PrReady {
                 pr_number: spec.pr_numbers[0],
+                pr_numbers,
                 allow_draft: Some(false),
                 require_mergeable: Some(true),
+                allow_threads: spec.allow_threads.then_some(true),
+                head_sha: spec.head.clone(),
+                follow_head: spec.follow_head.then_some(true),
+                until: matches!(spec.until, CiUntil::Complete).then(|| "complete".to_owned()),
+                fail_fast: spec.fail_fast.then_some(true),
                 startup_grace_ms: None,
                 cancel_grace_ms,
                 ignore,
@@ -1716,15 +1750,21 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             })
         }
         WaitTarget::Pr(PrMode::Ci) => {
-            if spec.pr_numbers.len() != 1
-                || spec.allow_threads
-                || spec.head.is_some()
-                || matches!(spec.until, CiUntil::Complete)
-            {
+            if spec.pr_numbers.is_empty() {
                 return None;
             }
+            let pr_numbers = if spec.pr_numbers.len() > 1 {
+                Some(spec.pr_numbers.clone())
+            } else {
+                None
+            };
             Some(WireWaitTarget::PrCi {
                 pr_number: spec.pr_numbers[0],
+                pr_numbers,
+                head_sha: spec.head.clone(),
+                follow_head: spec.follow_head.then_some(true),
+                until: matches!(spec.until, CiUntil::Complete).then(|| "complete".to_owned()),
+                fail_fast: spec.fail_fast.then_some(true),
                 startup_grace_ms: None,
                 cancel_grace_ms,
                 ignore,
@@ -1807,6 +1847,7 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
         }
         WaitTarget::Run => Some(WireWaitTarget::Run {
             run_id: spec.run_id,
+            run_attempt: spec.attempt,
             workflow_id: None,
             workflow_name: spec.workflow.clone(),
             branch: spec.branch.clone(),
@@ -1823,23 +1864,62 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
         }),
         WaitTarget::Issue(mode) => {
             let issue_number = spec.issue_number?;
-            let (mode_str, label, state) = match mode {
-                IssueEventMode::Comment => (Some("comment".to_owned()), None, None),
+            let (mode_str, label, labels, label_mode, assignee, state) = match mode {
+                IssueEventMode::Comment => {
+                    (Some("comment".to_owned()), None, None, None, None, None)
+                }
                 IssueEventMode::Label => {
-                    if !spec.removed.is_empty() {
+                    if !spec.added.is_empty() && !spec.removed.is_empty() {
                         return None;
                     }
-                    (Some("label".to_owned()), spec.added.first().cloned(), None)
+                    if let Some(first) = spec.added.first() {
+                        let extra = (spec.added.len() > 1).then(|| spec.added.clone());
+                        (
+                            Some("label".to_owned()),
+                            Some(first.clone()),
+                            extra,
+                            Some("present".to_owned()),
+                            None,
+                            None,
+                        )
+                    } else if let Some(first) = spec.removed.first() {
+                        let extra = (spec.removed.len() > 1).then(|| spec.removed.clone());
+                        (
+                            Some("label".to_owned()),
+                            Some(first.clone()),
+                            extra,
+                            Some("absent".to_owned()),
+                            None,
+                            None,
+                        )
+                    } else {
+                        (Some("label".to_owned()), None, None, None, None, None)
+                    }
                 }
-                IssueEventMode::Closed => {
-                    (Some("closed".to_owned()), None, Some("CLOSED".to_owned()))
-                }
-                IssueEventMode::Assigned => return None,
+                IssueEventMode::Closed => (
+                    Some("closed".to_owned()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("CLOSED".to_owned()),
+                ),
+                IssueEventMode::Assigned => (
+                    Some("assigned".to_owned()),
+                    None,
+                    None,
+                    None,
+                    spec.reviewer.clone(),
+                    None,
+                ),
             };
             Some(WireWaitTarget::Issue {
                 issue_number,
                 mode: mode_str,
                 label,
+                labels,
+                label_mode,
+                assignee,
                 state,
                 author: spec.reviewer.clone(),
                 exclude_author,
@@ -1856,7 +1936,7 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             since_seq,
         }),
         WaitTarget::Deploy => Some(WireWaitTarget::Deploy {
-            environment: spec.environment.clone()?,
+            environment: spec.environment.clone(),
             head_sha: spec.sha.clone(),
             git_ref: spec.branch.clone(),
             pr_number: spec.pr_numbers.first().copied(),
@@ -1934,7 +2014,16 @@ fn build_wire_interest(w: &WaiterState) -> WireInterest {
             quiet_hours: spec.quiet_hours.clone(),
             urgent_on: spec.urgent_on.clone(),
             urgent_bypass_quiet_hours: true,
-            ignore_self: None,
+            ignore_self: if spec.ignore_self {
+                Some(
+                    spec.ignore_self_login
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "__self__".to_owned()),
+                )
+            } else {
+                None
+            },
             ignore_bots: spec.ignore_bots,
             ignore_bot_patterns: Vec::new(),
             max_wakes_per_hour: spec.max_wakes_per_hour.unwrap_or(12),
@@ -2490,39 +2579,123 @@ mod tests {
         let issue_assigned = WaitSpec {
             target: WaitTarget::Issue(IssueEventMode::Assigned),
             issue_number: Some(7),
+            reviewer: Some("alice".to_owned()),
             ..WaitSpec::default()
         };
-        assert!(build_wire_wait_target(&issue_assigned).is_none());
+        match build_wire_wait_target(&issue_assigned) {
+            Some(WireWaitTarget::Issue { mode, assignee, .. }) => {
+                assert_eq!(mode.as_deref(), Some("assigned"));
+                assert_eq!(assignee.as_deref(), Some("alice"));
+            }
+            other => panic!("expected Issue assigned target, got {other:?}"),
+        }
 
         let issue_removed_label = WaitSpec {
             target: WaitTarget::Issue(IssueEventMode::Label),
             issue_number: Some(7),
-            removed: vec!["triage".to_owned()],
+            removed: vec!["triage".to_owned(), "wip".to_owned()],
             ..WaitSpec::default()
         };
-        assert!(build_wire_wait_target(&issue_removed_label).is_none());
+        match build_wire_wait_target(&issue_removed_label) {
+            Some(WireWaitTarget::Issue {
+                mode,
+                label,
+                labels,
+                label_mode,
+                ..
+            }) => {
+                assert_eq!(mode.as_deref(), Some("label"));
+                assert_eq!(label.as_deref(), Some("triage"));
+                assert_eq!(labels, Some(vec!["triage".to_owned(), "wip".to_owned()]));
+                assert_eq!(label_mode.as_deref(), Some("absent"));
+            }
+            other => panic!("expected Issue removed label target, got {other:?}"),
+        }
 
-        for spec in [
-            WaitSpec {
-                target: WaitTarget::Pr(PrMode::Ready),
-                pr_numbers: vec![42],
-                allow_threads: true,
-                ..WaitSpec::default()
-            },
-            WaitSpec {
-                target: WaitTarget::Pr(PrMode::Ci),
-                pr_numbers: vec![42],
-                head: Some("abc".to_owned()),
-                ..WaitSpec::default()
-            },
-            WaitSpec {
-                target: WaitTarget::Pr(PrMode::Ci),
-                pr_numbers: vec![42],
-                until: CiUntil::Complete,
-                ..WaitSpec::default()
-            },
-        ] {
-            assert!(build_wire_wait_target(&spec).is_none());
+        match build_wire_wait_target(&WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ready),
+            pr_numbers: vec![42, 43],
+            allow_threads: true,
+            head: Some("abc123".to_owned()),
+            follow_head: true,
+            until: CiUntil::Complete,
+            fail_fast: true,
+            ..WaitSpec::default()
+        }) {
+            Some(WireWaitTarget::PrReady {
+                pr_number,
+                pr_numbers,
+                allow_threads,
+                head_sha,
+                follow_head,
+                until,
+                fail_fast,
+                ..
+            }) => {
+                assert_eq!(pr_number, 42);
+                assert_eq!(pr_numbers, Some(vec![42, 43]));
+                assert_eq!(allow_threads, Some(true));
+                assert_eq!(head_sha.as_deref(), Some("abc123"));
+                assert_eq!(follow_head, Some(true));
+                assert_eq!(until.as_deref(), Some("complete"));
+                assert_eq!(fail_fast, Some(true));
+            }
+            other => panic!("expected extended PrReady target, got {other:?}"),
+        }
+
+        match build_wire_wait_target(&WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ci),
+            pr_numbers: vec![42],
+            head: Some("abc".to_owned()),
+            until: CiUntil::Complete,
+            fail_fast: true,
+            ..WaitSpec::default()
+        }) {
+            Some(WireWaitTarget::PrCi {
+                head_sha,
+                until,
+                fail_fast,
+                ..
+            }) => {
+                assert_eq!(head_sha.as_deref(), Some("abc"));
+                assert_eq!(until.as_deref(), Some("complete"));
+                assert_eq!(fail_fast, Some(true));
+            }
+            other => panic!("expected extended PrCi target, got {other:?}"),
+        }
+
+        match build_wire_wait_target(&WaitSpec {
+            target: WaitTarget::Run,
+            run_id: Some(99),
+            attempt: Some(2),
+            ..WaitSpec::default()
+        }) {
+            Some(WireWaitTarget::Run {
+                run_id,
+                run_attempt,
+                ..
+            }) => {
+                assert_eq!(run_id, Some(99));
+                assert_eq!(run_attempt, Some(2));
+            }
+            other => panic!("expected Run target with run_attempt, got {other:?}"),
+        }
+
+        match build_wire_wait_target(&WaitSpec {
+            target: WaitTarget::Deploy,
+            environment: None,
+            sha: Some("deadbeef".to_owned()),
+            ..WaitSpec::default()
+        }) {
+            Some(WireWaitTarget::Deploy {
+                environment,
+                head_sha,
+                ..
+            }) => {
+                assert_eq!(environment, None);
+                assert_eq!(head_sha.as_deref(), Some("deadbeef"));
+            }
+            other => panic!("expected Deploy target without environment, got {other:?}"),
         }
     }
 
