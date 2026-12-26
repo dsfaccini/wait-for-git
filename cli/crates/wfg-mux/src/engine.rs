@@ -1,0 +1,1856 @@
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::io::{self, BufReader};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wfg_proto::eval::{
+    build_digest_batch, evaluate_wait_event, event_matches_watch, is_urgent_event,
+};
+use wfg_proto::parse::{MAX_TIMEOUT_SECS, format_cursor, parse_cursor};
+use wfg_proto::{
+    ExitCode, GatewayClientFrame, GatewayServerFrame, InterestEntry, MAX_IPC_FRAME_BYTES,
+    MuxRequest, MuxResponse, SubscriptionSpec, Verdict, VerdictOutput, WfgEvent, read_ipc_frame,
+    write_ipc_frame,
+};
+
+use crate::MuxError;
+use crate::security::{
+    SocketLockGuard, install_shutdown_handlers, prepare_bind_socket, set_socket_permissions_0600,
+    shutdown_requested, socket_identity, unlink_if_same_socket, verify_peer_uid, verify_secure_dir,
+    verify_socket_file,
+};
+use crate::transport::{UpstreamConnection, UpstreamConnector, UpstreamError};
+
+pub const DEFAULT_ROTATE_SECS: u64 = 3000;
+pub const SILENT_PEER_DROP_SECS: u64 = 75;
+pub const DEFAULT_DEDUP_CAPACITY: usize = 4096;
+pub const DEFAULT_MAX_WAITERS: usize = 256;
+pub const DEFAULT_MAX_BUFFERED_EVENTS: usize = 4096;
+const ROTATION_OVERLAP_MS: u64 = 150;
+
+#[derive(Debug, Clone)]
+pub struct MuxConfig {
+    pub rotate_after: Duration,
+    pub silent_peer_drop: Duration,
+    pub dedup_capacity: usize,
+    pub heartbeat_interval: Duration,
+    pub poll_interval: Duration,
+    pub max_reconnect_attempts: u32,
+    pub reconnect_backoff_base: Duration,
+    pub reconnect_backoff_max: Duration,
+    pub max_waiters: usize,
+    pub max_buffered_events: usize,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            rotate_after: Duration::from_secs(DEFAULT_ROTATE_SECS),
+            silent_peer_drop: Duration::from_secs(SILENT_PEER_DROP_SECS),
+            dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+            heartbeat_interval: Duration::from_secs(25),
+            poll_interval: Duration::from_millis(20),
+            max_reconnect_attempts: 5,
+            reconnect_backoff_base: Duration::from_millis(200),
+            reconnect_backoff_max: Duration::from_secs(10),
+            max_waiters: DEFAULT_MAX_WAITERS,
+            max_buffered_events: DEFAULT_MAX_BUFFERED_EVENTS,
+        }
+    }
+}
+
+/// Bounded FIFO deduplication set preventing duplicate `deliveryId` dispatch
+/// across make-before-break connection rotations without unbounded memory growth.
+pub struct BoundedDedup {
+    capacity: usize,
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl BoundedDedup {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    /// Returns `true` if `id` was newly inserted, `false` if already seen.
+    pub fn insert(&mut self, id: &str) -> bool {
+        if self.set.contains(id) {
+            return false;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        let owned = id.to_owned();
+        self.order.push_back(owned.clone());
+        self.set.insert(owned);
+        true
+    }
+}
+
+struct WaiterState {
+    id: String,
+    subscription: SubscriptionSpec,
+    batch_start_cursor: Option<String>,
+    latest_seq: Option<u64>,
+    dedup: BoundedDedup,
+    tx: Sender<MuxResponse>,
+    deadline: Option<Instant>,
+    settle_duration: Option<Duration>,
+    window_duration: Option<Duration>,
+    window_deadline: Option<Instant>,
+    last_match_at: Option<Instant>,
+    collected_events: Vec<WfgEvent>,
+    window_start_iso: String,
+    urgent: bool,
+    streaming: bool,
+}
+
+impl WaiterState {
+    fn is_watch(&self) -> bool {
+        matches!(self.subscription, SubscriptionSpec::Watch(_))
+    }
+
+    fn current_cursor(&self) -> Option<String> {
+        self.latest_seq
+            .map(format_cursor)
+            .or_else(|| self.batch_start_cursor.clone())
+    }
+
+    fn advance_cursor(&mut self, seq: u64) {
+        let should_advance = match self.latest_seq {
+            Some(prev) => seq > prev,
+            None => true,
+        };
+        if should_advance {
+            self.latest_seq = Some(seq);
+        }
+    }
+
+    fn target_label(&self) -> String {
+        match &self.subscription {
+            SubscriptionSpec::Wait(w) => w.target_label(),
+            SubscriptionSpec::Watch(_) => "watch".to_owned(),
+        }
+    }
+
+    fn flush_collected_events(&mut self) -> Option<MuxResponse> {
+        if self.collected_events.is_empty() {
+            return None;
+        }
+        let events = std::mem::take(&mut self.collected_events);
+        let now_iso = current_rfc3339_secs();
+        let start_cursor = self.batch_start_cursor.clone();
+        let batch = build_digest_batch(
+            self.subscription.repo(),
+            start_cursor,
+            &self.window_start_iso,
+            &now_iso,
+            events,
+            self.urgent,
+            0,
+        );
+        self.batch_start_cursor = Some(batch.next_cursor.clone());
+        self.window_start_iso = now_iso;
+        self.urgent = false;
+        self.last_match_at = None;
+        if let Some(win) = self.window_duration {
+            self.window_deadline = Instant::now().checked_add(win);
+        }
+        Some(MuxResponse::Digest(Box::new(batch)))
+    }
+}
+
+enum EngineCommand {
+    Subscribe {
+        waiter_id: String,
+        subscription: SubscriptionSpec,
+        since: Option<String>,
+        reply: Sender<MuxResponse>,
+    },
+    Unsubscribe {
+        waiter_id: String,
+    },
+    Status {
+        reply: Sender<MuxResponse>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxStats {
+    pub uptime_secs: u64,
+    pub active_waiters: usize,
+    pub primary_connected: bool,
+    pub rotation_count: u64,
+    pub reconnect_count: u64,
+}
+
+struct MuxEngine {
+    config: MuxConfig,
+    connector: Arc<dyn UpstreamConnector>,
+    started_at: Instant,
+    primary: Option<Box<dyn UpstreamConnection>>,
+    primary_opened_at: Option<Instant>,
+    last_primary_activity: Option<Instant>,
+    last_heartbeat_at: Option<Instant>,
+    next_reconnect_at: Option<Instant>,
+    next_rotate_retry_at: Option<Instant>,
+    rotation_count: u64,
+    reconnect_count: u64,
+    consecutive_connect_failures: u32,
+    waiters: Vec<WaiterState>,
+    socket_path: String,
+}
+
+impl MuxEngine {
+    fn new(config: MuxConfig, connector: Arc<dyn UpstreamConnector>, socket_path: String) -> Self {
+        Self {
+            config,
+            connector,
+            started_at: Instant::now(),
+            primary: None,
+            primary_opened_at: None,
+            last_primary_activity: None,
+            last_heartbeat_at: None,
+            next_reconnect_at: None,
+            next_rotate_retry_at: None,
+            rotation_count: 0,
+            reconnect_count: 0,
+            consecutive_connect_failures: 0,
+            waiters: Vec::new(),
+            socket_path,
+        }
+    }
+
+    fn stats(&self) -> MuxStats {
+        MuxStats {
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            active_waiters: self.waiters.len(),
+            primary_connected: self.primary.is_some(),
+            rotation_count: self.rotation_count,
+            reconnect_count: self.reconnect_count,
+        }
+    }
+
+    fn interest_entries(&self) -> Vec<InterestEntry> {
+        self.waiters
+            .iter()
+            .map(|w| InterestEntry {
+                waiter_id: w.id.clone(),
+                repo: w.subscription.repo().to_owned(),
+                cursor: w.current_cursor(),
+                subscription: w.subscription.clone(),
+            })
+            .collect()
+    }
+
+    fn backoff_delay(&self, attempts: u32) -> Duration {
+        let shift = attempts.saturating_sub(1).min(10);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.config
+            .reconnect_backoff_base
+            .saturating_mul(mult)
+            .min(self.config.reconnect_backoff_max)
+    }
+
+    fn add_waiter(
+        &mut self,
+        id: String,
+        subscription: SubscriptionSpec,
+        since: Option<String>,
+        tx: Sender<MuxResponse>,
+    ) {
+        if self.waiters.len() >= self.config.max_waiters {
+            let _ = tx.send(MuxResponse::Error {
+                code: ExitCode::Unavailable.as_u8(),
+                message: "multiplexer reached maximum concurrent waiter limit".to_owned(),
+            });
+            return;
+        }
+        if let Some(secs) = subscription.timeout_secs()
+            && (secs == 0 || secs > MAX_TIMEOUT_SECS)
+        {
+            let _ = tx.send(MuxResponse::Error {
+                code: ExitCode::UsageError.as_u8(),
+                message: format!(
+                    "timeout {secs}s out of range (expected 1s..={MAX_TIMEOUT_SECS}s)"
+                ),
+            });
+            return;
+        }
+
+        let initial_cursor = since.or_else(|| subscription.since().map(str::to_owned));
+        let latest_seq = initial_cursor.as_deref().and_then(|c| parse_cursor(c).ok());
+        let now = Instant::now();
+        let deadline = subscription
+            .timeout_secs()
+            .and_then(|secs| now.checked_add(Duration::from_secs(secs)));
+        let (settle_duration, window_duration, window_deadline, streaming) = match &subscription {
+            SubscriptionSpec::Watch(w) if w.realtime => (
+                Some(Duration::from_secs(w.settle_secs)),
+                None,
+                None,
+                !w.exit_on_batch,
+            ),
+            SubscriptionSpec::Watch(w) => {
+                let win = Duration::from_secs(w.window_secs.max(1));
+                (None, Some(win), now.checked_add(win), !w.exit_on_batch)
+            }
+            SubscriptionSpec::Wait(_) => (None, None, None, false),
+        };
+
+        self.waiters.push(WaiterState {
+            id,
+            subscription,
+            batch_start_cursor: initial_cursor,
+            latest_seq,
+            dedup: BoundedDedup::new(self.config.dedup_capacity),
+            tx,
+            deadline,
+            settle_duration,
+            window_duration,
+            window_deadline,
+            last_match_at: None,
+            collected_events: Vec::new(),
+            window_start_iso: current_rfc3339_secs(),
+            urgent: false,
+            streaming,
+        });
+
+        self.sync_interests_on_primary();
+    }
+
+    fn remove_waiter(&mut self, waiter_id: &str) {
+        let before = self.waiters.len();
+        self.waiters.retain(|w| w.id != waiter_id);
+        if self.waiters.len() != before {
+            self.on_waiter_count_shrunk();
+        }
+    }
+
+    fn on_waiter_count_shrunk(&mut self) {
+        if self.waiters.is_empty() {
+            self.drop_primary();
+            self.next_reconnect_at = None;
+            self.next_rotate_retry_at = None;
+        } else {
+            self.sync_interests_on_primary();
+        }
+    }
+
+    fn sync_interests_on_primary(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let entries = self.interest_entries();
+        if let Some(conn) = &mut self.primary
+            && conn
+                .send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
+                .is_err()
+        {
+            self.drop_primary();
+        }
+    }
+
+    fn drop_primary(&mut self) {
+        if let Some(mut old) = self.primary.take() {
+            old.close();
+        }
+        self.primary_opened_at = None;
+        self.last_primary_activity = None;
+        self.last_heartbeat_at = None;
+    }
+
+    fn min_waiter_remaining(&self) -> Duration {
+        let now = Instant::now();
+        self.waiters
+            .iter()
+            .filter_map(|w| w.deadline.map(|dl| dl.saturating_duration_since(now)))
+            .min()
+            .unwrap_or(Duration::from_secs(10))
+    }
+
+    fn ensure_primary(&mut self) -> Result<(), UpstreamError> {
+        if self.primary.is_some() || self.waiters.is_empty() {
+            return Ok(());
+        }
+        if let Some(retry_at) = self.next_reconnect_at
+            && Instant::now() < retry_at
+        {
+            return Ok(());
+        }
+        let timeout = self.min_waiter_remaining().min(Duration::from_secs(10));
+        let mut conn = match self.connector.connect_with_timeout(timeout) {
+            Ok(c) => c,
+            Err(err) => {
+                self.consecutive_connect_failures =
+                    self.consecutive_connect_failures.saturating_add(1);
+                let delay = self.backoff_delay(self.consecutive_connect_failures);
+                self.next_reconnect_at = Instant::now().checked_add(delay);
+                return Err(err);
+            }
+        };
+        let entries = self.interest_entries();
+        if let Err(err) = conn.send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
+        {
+            conn.close();
+            self.consecutive_connect_failures = self.consecutive_connect_failures.saturating_add(1);
+            let delay = self.backoff_delay(self.consecutive_connect_failures);
+            self.next_reconnect_at = Instant::now().checked_add(delay);
+            return Err(err);
+        }
+        let now = Instant::now();
+        self.primary = Some(conn);
+        self.primary_opened_at = Some(now);
+        self.last_primary_activity = Some(now);
+        self.last_heartbeat_at = Some(now);
+        self.next_reconnect_at = None;
+        self.next_rotate_retry_at = None;
+        self.consecutive_connect_failures = 0;
+        Ok(())
+    }
+
+    /// Perform make-before-break rotation: open replacement, sync interests,
+    /// drain trailing frames from old primary within a bounded overlap window
+    /// (deduping `deliveryId`), promote replacement, and close old primary cleanly.
+    ///
+    /// On failure, the still-healthy `self.primary` is left intact!
+    fn rotate_make_before_break(&mut self) -> Result<(), UpstreamError> {
+        let timeout = self.min_waiter_remaining().min(Duration::from_secs(10));
+        let mut replacement = self.connector.connect_with_timeout(timeout)?;
+        let entries = self.interest_entries();
+        if let Err(err) =
+            replacement.send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
+        {
+            replacement.close();
+            return Err(err);
+        }
+
+        if let Some(mut old) = self.primary.take() {
+            let drain_deadline = Instant::now() + Duration::from_millis(ROTATION_OVERLAP_MS);
+            while Instant::now() < drain_deadline {
+                let left = drain_deadline.saturating_duration_since(Instant::now());
+                match old.recv_frame(left.min(Duration::from_millis(10))) {
+                    Ok(Some(frame)) => {
+                        let _ = self.handle_server_frame(frame);
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            old.close();
+        }
+
+        let now = Instant::now();
+        self.primary = Some(replacement);
+        self.primary_opened_at = Some(now);
+        self.last_primary_activity = Some(now);
+        self.last_heartbeat_at = Some(now);
+        self.next_rotate_retry_at = None;
+        self.rotation_count += 1;
+        Ok(())
+    }
+
+    fn handle_disconnect_for_waiters(&mut self, err: &UpstreamError) {
+        self.drop_primary();
+
+        let mut keep = Vec::new();
+        let fatal_no_retry = matches!(err, UpstreamError::AuthFailed(_))
+            || self.consecutive_connect_failures >= self.config.max_reconnect_attempts;
+
+        for mut waiter in self.waiters.drain(..) {
+            if !waiter.collected_events.is_empty() {
+                if let Some(resp) = waiter.flush_collected_events() {
+                    let _ = waiter.tx.send(resp);
+                }
+                if waiter.streaming && !fatal_no_retry {
+                    keep.push(waiter);
+                }
+                continue;
+            }
+            if fatal_no_retry {
+                let target = waiter.target_label();
+                let out = VerdictOutput::simple(
+                    Verdict::Unavailable,
+                    waiter.subscription.repo(),
+                    target,
+                    Some(err.to_string()),
+                );
+                let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
+            } else {
+                keep.push(waiter);
+            }
+        }
+        self.waiters = keep;
+        if !self.waiters.is_empty() {
+            self.reconnect_count += 1;
+            if self.next_reconnect_at.is_none() {
+                let delay = self.backoff_delay(self.reconnect_count.min(10) as u32);
+                self.next_reconnect_at = Instant::now().checked_add(delay);
+            }
+        }
+    }
+
+    /// Returns `true` if the server asked us to rotate (`Rotate` frame / close code 4001).
+    fn handle_server_frame(&mut self, frame: GatewayServerFrame) -> bool {
+        self.last_primary_activity = Some(Instant::now());
+        match frame {
+            GatewayServerFrame::HeartbeatAck { .. } | GatewayServerFrame::Pong => false,
+            GatewayServerFrame::Rotate { .. } => true,
+            GatewayServerFrame::Error {
+                waiter_id,
+                code,
+                message,
+            } => {
+                let before = self.waiters.len();
+                let mut keep = Vec::new();
+                for mut waiter in self.waiters.drain(..) {
+                    let targeted = waiter_id.as_deref().is_none_or(|id| id == waiter.id);
+                    if targeted {
+                        if !waiter.collected_events.is_empty()
+                            && let Some(resp) = waiter.flush_collected_events()
+                        {
+                            let _ = waiter.tx.send(resp);
+                        } else {
+                            let _ = waiter.tx.send(MuxResponse::Error {
+                                code,
+                                message: message.clone(),
+                            });
+                        }
+                    } else {
+                        keep.push(waiter);
+                    }
+                }
+                self.waiters = keep;
+                if self.waiters.len() != before {
+                    self.on_waiter_count_shrunk();
+                }
+                false
+            }
+            GatewayServerFrame::Verdict { waiter_id, verdict } => {
+                let before = self.waiters.len();
+                let mut keep = Vec::new();
+                for waiter in self.waiters.drain(..) {
+                    let matches = match waiter_id.as_deref() {
+                        Some(id) => id == waiter.id,
+                        None => {
+                            waiter
+                                .subscription
+                                .repo()
+                                .eq_ignore_ascii_case(&verdict.repo)
+                                && waiter.target_label() == verdict.target
+                        }
+                    };
+                    if matches {
+                        let _ = waiter.tx.send(MuxResponse::Verdict(verdict.clone()));
+                    } else {
+                        keep.push(waiter);
+                    }
+                }
+                self.waiters = keep;
+                if self.waiters.len() != before {
+                    self.on_waiter_count_shrunk();
+                }
+                false
+            }
+            GatewayServerFrame::Digest { waiter_id, batch } => {
+                let before = self.waiters.len();
+                let mut keep = Vec::new();
+                for mut waiter in self.waiters.drain(..) {
+                    let matches = match waiter_id.as_deref() {
+                        Some(id) => id == waiter.id,
+                        None => {
+                            waiter.is_watch()
+                                && waiter.subscription.repo().eq_ignore_ascii_case(&batch.repo)
+                        }
+                    };
+                    if matches {
+                        if let Ok(seq) = parse_cursor(&batch.next_cursor) {
+                            waiter.advance_cursor(seq);
+                        }
+                        waiter.batch_start_cursor = Some(batch.next_cursor.clone());
+                        let _ = waiter.tx.send(MuxResponse::Digest(batch.clone()));
+                        if waiter.streaming {
+                            keep.push(waiter);
+                        }
+                    } else {
+                        keep.push(waiter);
+                    }
+                }
+                self.waiters = keep;
+                if self.waiters.len() != before {
+                    self.on_waiter_count_shrunk();
+                }
+                false
+            }
+            GatewayServerFrame::Event { event } => {
+                let evt = *event;
+                let before = self.waiters.len();
+                let mut keep = Vec::new();
+                for mut waiter in self.waiters.drain(..) {
+                    // Isolate repos BEFORE touching dedup set or sequence cursor.
+                    if !evt.repo.eq_ignore_ascii_case(waiter.subscription.repo()) {
+                        keep.push(waiter);
+                        continue;
+                    }
+                    if !waiter.dedup.insert(&evt.delivery_id) {
+                        keep.push(waiter);
+                        continue;
+                    }
+                    waiter.advance_cursor(evt.seq);
+
+                    match &waiter.subscription {
+                        SubscriptionSpec::Wait(spec) => {
+                            if let Some(verdict) = evaluate_wait_event(spec, &evt) {
+                                let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(verdict)));
+                            } else {
+                                keep.push(waiter);
+                            }
+                        }
+                        SubscriptionSpec::Watch(spec) => {
+                            if !event_matches_watch(spec, &evt) {
+                                keep.push(waiter);
+                                continue;
+                            }
+                            let urgent = is_urgent_event(spec, &evt);
+                            if urgent {
+                                waiter.urgent = true;
+                            }
+                            if waiter.collected_events.len() < self.config.max_buffered_events {
+                                waiter.collected_events.push(evt.clone());
+                            }
+                            waiter.last_match_at = Some(Instant::now());
+
+                            let immediate = urgent
+                                || waiter.settle_duration.is_some_and(|d| d == Duration::ZERO);
+                            if immediate {
+                                if let Some(resp) = waiter.flush_collected_events() {
+                                    let _ = waiter.tx.send(resp);
+                                }
+                                if waiter.streaming {
+                                    keep.push(waiter);
+                                }
+                            } else {
+                                keep.push(waiter);
+                            }
+                        }
+                    }
+                }
+                self.waiters = keep;
+                if self.waiters.len() != before {
+                    self.on_waiter_count_shrunk();
+                }
+                false
+            }
+        }
+    }
+
+    fn tick_timers(&mut self) {
+        let now = Instant::now();
+        let before = self.waiters.len();
+        let mut keep = Vec::new();
+        for mut waiter in self.waiters.drain(..) {
+            // Real-time settle timer expiration.
+            if let (Some(settle), Some(last_match)) = (waiter.settle_duration, waiter.last_match_at)
+                && !waiter.collected_events.is_empty()
+                && now.duration_since(last_match) >= settle
+            {
+                if let Some(resp) = waiter.flush_collected_events() {
+                    let _ = waiter.tx.send(resp);
+                }
+                if waiter.streaming {
+                    keep.push(waiter);
+                }
+                continue;
+            }
+
+            // Digest window timer expiration for non-realtime watch.
+            if let Some(win_dl) = waiter.window_deadline
+                && now >= win_dl
+            {
+                if !waiter.collected_events.is_empty() {
+                    if let Some(resp) = waiter.flush_collected_events() {
+                        let _ = waiter.tx.send(resp);
+                    }
+                    if waiter.streaming {
+                        keep.push(waiter);
+                    }
+                    continue;
+                } else if let Some(win) = waiter.window_duration {
+                    waiter.window_deadline = now.checked_add(win);
+                }
+            }
+
+            // Waiter timeout deadline.
+            if let Some(deadline) = waiter.deadline
+                && now >= deadline
+            {
+                if !waiter.collected_events.is_empty() {
+                    if let Some(resp) = waiter.flush_collected_events() {
+                        let _ = waiter.tx.send(resp);
+                    }
+                } else {
+                    let target = waiter.target_label();
+                    let out = VerdictOutput::simple(
+                        Verdict::Timeout,
+                        waiter.subscription.repo(),
+                        target,
+                        Some("deadline reached".to_owned()),
+                    );
+                    let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
+                }
+                continue;
+            }
+
+            keep.push(waiter);
+        }
+        self.waiters = keep;
+        if self.waiters.len() != before {
+            self.on_waiter_count_shrunk();
+        }
+
+        if self.waiters.is_empty() {
+            return;
+        }
+
+        // Silent peer detection.
+        if self.primary.is_some()
+            && let Some(last_act) = self.last_primary_activity
+            && now.duration_since(last_act) >= self.config.silent_peer_drop
+        {
+            self.handle_disconnect_for_waiters(&UpstreamError::Disconnected(
+                "silent upstream peer timeout".to_owned(),
+            ));
+        }
+
+        // Make-before-break scheduled rotation (keep healthy primary alive on failure!).
+        let rotate_ready = self
+            .next_rotate_retry_at
+            .is_none_or(|retry_at| now >= retry_at);
+        if rotate_ready
+            && self.primary.is_some()
+            && let Some(opened_at) = self.primary_opened_at
+            && now.duration_since(opened_at) >= self.config.rotate_after
+            && let Err(_err) = self.rotate_make_before_break()
+        {
+            self.next_rotate_retry_at = now.checked_add(self.backoff_delay(1));
+        }
+
+        // Periodic heartbeat.
+        if let Some(conn) = &mut self.primary
+            && let Some(last_hb) = self.last_heartbeat_at
+            && now.duration_since(last_hb) >= self.config.heartbeat_interval
+        {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if conn
+                .send_frame(&GatewayClientFrame::Heartbeat { client_time_ms: ms })
+                .is_ok()
+            {
+                self.last_heartbeat_at = Some(now);
+            } else {
+                self.handle_disconnect_for_waiters(&UpstreamError::Disconnected(
+                    "heartbeat send failed".to_owned(),
+                ));
+            }
+        }
+    }
+
+    fn step_io(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        if let Err(err) = self.ensure_primary() {
+            self.handle_disconnect_for_waiters(&err);
+            return;
+        }
+        let poll_res = if let Some(conn) = &mut self.primary {
+            conn.recv_frame(self.config.poll_interval)
+        } else {
+            return;
+        };
+        match poll_res {
+            Ok(Some(frame)) => {
+                let should_rotate = self.handle_server_frame(frame);
+                if should_rotate && !self.waiters.is_empty() {
+                    // Server-initiated rotate (4001): if replacement fails, drop and reconnect.
+                    if let Err(err) = self.rotate_make_before_break() {
+                        self.handle_disconnect_for_waiters(&err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.handle_disconnect_for_waiters(&err);
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.drop_primary();
+        for mut waiter in self.waiters.drain(..) {
+            if !waiter.collected_events.is_empty() {
+                if let Some(resp) = waiter.flush_collected_events() {
+                    let _ = waiter.tx.send(resp);
+                }
+            } else {
+                let _ = waiter.tx.send(MuxResponse::ShuttingDown);
+            }
+        }
+    }
+}
+
+/// Run a single subscription directly in-process without a Local Multiplexer daemon.
+/// Calls `on_response` for each emitted response (`Digest` batches during `--stream`,
+/// or the single terminal `Verdict`/`Digest`/`Error`).
+pub fn run_direct_subscription_with_callback<F: FnMut(MuxResponse)>(
+    subscription: SubscriptionSpec,
+    since: Option<String>,
+    connector: Arc<dyn UpstreamConnector>,
+    config: MuxConfig,
+    mut on_response: F,
+) -> Option<ExitCode> {
+    let shutdown = install_shutdown_handlers();
+    let mut engine = MuxEngine::new(config, connector, "direct".to_owned());
+    let (tx, rx) = mpsc::channel();
+    engine.add_waiter("direct-1".to_owned(), subscription, since, tx);
+
+    let mut last_exit: Option<ExitCode> = None;
+
+    while !engine.waiters.is_empty() {
+        if shutdown.load(Ordering::SeqCst) || shutdown_requested() {
+            engine.shutdown();
+            break;
+        }
+        engine.step_io();
+        engine.tick_timers();
+        while let Ok(resp) = rx.try_recv() {
+            let code = response_exit_code(&resp);
+            let terminal = !matches!(resp, MuxResponse::Digest(_)) || engine.waiters.is_empty();
+            last_exit = Some(code);
+            on_response(resp);
+            if terminal && engine.waiters.is_empty() {
+                engine.shutdown();
+                return last_exit;
+            }
+        }
+    }
+
+    while let Ok(resp) = rx.try_recv() {
+        last_exit = Some(response_exit_code(&resp));
+        on_response(resp);
+    }
+    last_exit
+}
+
+/// Run a single one-shot subscription directly in-process without a Local Multiplexer daemon.
+pub fn run_direct_subscription(
+    subscription: SubscriptionSpec,
+    since: Option<String>,
+    connector: Arc<dyn UpstreamConnector>,
+    config: MuxConfig,
+) -> MuxResponse {
+    let mut last = None;
+    let _ = run_direct_subscription_with_callback(subscription, since, connector, config, |resp| {
+        last = Some(resp);
+    });
+    last.unwrap_or_else(|| MuxResponse::Error {
+        code: ExitCode::Unavailable.as_u8(),
+        message: "wait terminated without verdict".to_owned(),
+    })
+}
+
+fn response_exit_code(resp: &MuxResponse) -> ExitCode {
+    match resp {
+        MuxResponse::Verdict(v) => ExitCode::try_from(v.exit_code).unwrap_or(ExitCode::Unavailable),
+        MuxResponse::Digest(_) => ExitCode::Match,
+        MuxResponse::Error { code, .. } => {
+            ExitCode::try_from(*code).unwrap_or(ExitCode::Unavailable)
+        }
+        MuxResponse::ShuttingDown => ExitCode::Match,
+        _ => ExitCode::Match,
+    }
+}
+
+/// Running Local Multiplexer daemon handle (for tests and graceful shutdown).
+pub struct MuxDaemon {
+    socket_path: PathBuf,
+    sock_dev: u64,
+    sock_ino: u64,
+    _lock_guard: SocketLockGuard,
+    shutdown_flag: Arc<AtomicBool>,
+    engine_handle: Option<thread::JoinHandle<MuxStats>>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MuxDaemon {
+    pub fn start(
+        socket_path: PathBuf,
+        connector: Arc<dyn UpstreamConnector>,
+        config: MuxConfig,
+        external_shutdown: Option<&'static AtomicBool>,
+    ) -> Result<Self, MuxError> {
+        let lock_guard = prepare_bind_socket(&socket_path)?;
+        let listener = UnixListener::bind(&socket_path)
+            .map_err(|e| MuxError::Io(format!("bind {}: {e}", socket_path.display())))?;
+        if let Err(err) = set_socket_permissions_0600(&socket_path) {
+            let _ = fs::remove_file(&socket_path);
+            return Err(err);
+        }
+        let (sock_dev, sock_ino) = match socket_identity(&socket_path) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(err);
+            }
+        };
+        if let Err(e) = listener.set_nonblocking(true) {
+            unlink_if_same_socket(&socket_path, sock_dev, sock_ino);
+            return Err(MuxError::Io(format!("set_nonblocking: {e}")));
+        }
+
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx): (Sender<EngineCommand>, Receiver<EngineCommand>) = mpsc::channel();
+
+        let eng_shutdown = Arc::clone(&shutdown_flag);
+        let eng_sock_str = socket_path.display().to_string();
+        let engine_handle = thread::spawn(move || {
+            let mut engine = MuxEngine::new(config, connector, eng_sock_str);
+            loop {
+                if eng_shutdown.load(Ordering::SeqCst)
+                    || external_shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    break;
+                }
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        EngineCommand::Subscribe {
+                            waiter_id,
+                            subscription,
+                            since,
+                            reply,
+                        } => {
+                            engine.add_waiter(waiter_id, subscription, since, reply);
+                        }
+                        EngineCommand::Unsubscribe { waiter_id } => {
+                            engine.remove_waiter(&waiter_id);
+                        }
+                        EngineCommand::Status { reply } => {
+                            let s = engine.stats();
+                            let _ = reply.send(MuxResponse::Status {
+                                pid: std::process::id(),
+                                uptime_secs: s.uptime_secs,
+                                active_waiters: s.active_waiters,
+                                primary_connected: s.primary_connected,
+                                rotation_count: s.rotation_count,
+                                reconnect_count: s.reconnect_count,
+                                socket_path: engine.socket_path.clone(),
+                            });
+                        }
+                        EngineCommand::Shutdown => {
+                            eng_shutdown.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                if eng_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                engine.step_io();
+                engine.tick_timers();
+                if engine.waiters.is_empty() {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            engine.shutdown();
+            engine.stats()
+        });
+
+        let acc_shutdown = Arc::clone(&shutdown_flag);
+        let acc_started = Instant::now();
+        let max_clients = DEFAULT_MAX_WAITERS.saturating_mul(2);
+        let accept_handle = thread::spawn(move || {
+            let mut client_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+            let mut next_id: u64 = 1;
+            while !acc_shutdown.load(Ordering::SeqCst)
+                && !external_shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                client_handles.retain(|h| !h.is_finished());
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if verify_peer_uid(&stream).is_err() {
+                            continue;
+                        }
+                        if client_handles.len() >= max_clients {
+                            continue;
+                        }
+                        let waiter_id = format!("w{next_id}");
+                        next_id += 1;
+                        let tx = cmd_tx.clone();
+                        let sf = Arc::clone(&acc_shutdown);
+                        client_handles.push(thread::spawn(move || {
+                            handle_client_connection(waiter_id, stream, tx, sf, acc_started);
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in client_handles {
+                let _ = h.join();
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            sock_dev,
+            sock_ino,
+            _lock_guard: lock_guard,
+            shutdown_flag,
+            engine_handle: Some(engine_handle),
+            accept_handle: Some(accept_handle),
+        })
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn stop(mut self) -> Option<MuxStats> {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let stats = self.engine_handle.take().and_then(|h| h.join().ok());
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+        unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
+        stats
+    }
+
+    pub fn wait(mut self) -> Option<MuxStats> {
+        let stats = self.engine_handle.take().and_then(|h| h.join().ok());
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+        unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
+        stats
+    }
+}
+
+impl Drop for MuxDaemon {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.engine_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+        unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
+    }
+}
+
+fn handle_client_connection(
+    waiter_id: String,
+    mut stream: UnixStream,
+    cmd_tx: Sender<EngineCommand>,
+    shutdown_flag: Arc<AtomicBool>,
+    started_at: Instant,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let reader_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let req = match read_ipc_frame::<MuxRequest, _>(&mut reader, MAX_IPC_FRAME_BYTES) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(err) => {
+            let _ = write_ipc_frame(
+                &mut stream,
+                &MuxResponse::Error {
+                    code: ExitCode::UsageError.as_u8(),
+                    message: err.to_string(),
+                },
+                MAX_IPC_FRAME_BYTES,
+            );
+            return;
+        }
+    };
+
+    match req {
+        MuxRequest::Ping => {
+            let _ = write_ipc_frame(
+                &mut stream,
+                &MuxResponse::Pong {
+                    pid: std::process::id(),
+                    uptime_secs: started_at.elapsed().as_secs(),
+                },
+                MAX_IPC_FRAME_BYTES,
+            );
+        }
+        MuxRequest::Status => {
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx.send(EngineCommand::Status { reply: tx }).is_ok()
+                && let Ok(resp) = rx.recv_timeout(Duration::from_secs(2))
+            {
+                let _ = write_ipc_frame(&mut stream, &resp, MAX_IPC_FRAME_BYTES);
+            }
+        }
+        MuxRequest::Shutdown => {
+            shutdown_flag.store(true, Ordering::SeqCst);
+            let _ = cmd_tx.send(EngineCommand::Shutdown);
+            let _ = write_ipc_frame(&mut stream, &MuxResponse::ShuttingDown, MAX_IPC_FRAME_BYTES);
+        }
+        MuxRequest::Subscribe {
+            subscription,
+            since,
+        } => {
+            let is_streaming = matches!(
+                &subscription,
+                SubscriptionSpec::Watch(w) if !w.exit_on_batch
+            );
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx
+                .send(EngineCommand::Subscribe {
+                    waiter_id: waiter_id.clone(),
+                    subscription,
+                    since,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                let _ = write_ipc_frame(
+                    &mut stream,
+                    &MuxResponse::Error {
+                        code: ExitCode::Unavailable.as_u8(),
+                        message: "multiplexer shutting down".to_owned(),
+                    },
+                    MAX_IPC_FRAME_BYTES,
+                );
+                return;
+            }
+
+            // Use a non-blocking clone to detect client EOF/disconnect immediately.
+            let peer_check = stream.try_clone().ok();
+            if let Some(ref ps) = peer_check {
+                let _ = ps.set_nonblocking(true);
+            }
+
+            loop {
+                if shutdown_flag.load(Ordering::SeqCst) {
+                    let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(resp) => {
+                        let keep_open = is_streaming && matches!(resp, MuxResponse::Digest(_));
+                        if write_ipc_frame(&mut stream, &resp, MAX_IPC_FRAME_BYTES).is_err() {
+                            let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
+                            break;
+                        }
+                        if !keep_open {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(ref ps) = peer_check
+                            && peer_disconnected(ps)
+                        {
+                            let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+    }
+}
+
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    let mut buf = [0u8; 1];
+    let rc = unsafe {
+        libc::recv(
+            std::os::fd::AsRawFd::as_raw_fd(stream),
+            buf.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return !matches!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+    false
+}
+
+/// Send one request to a running Local Multiplexer daemon after verifying strict socket security.
+pub fn send_mux_request(
+    path: &Path,
+    req: &MuxRequest,
+    read_timeout: Option<Duration>,
+) -> Result<MuxResponse, MuxError> {
+    if let Some(parent) = path.parent() {
+        verify_secure_dir(parent)?;
+    }
+    verify_socket_file(path, true)?;
+    let mut stream = UnixStream::connect(path)
+        .map_err(|e| MuxError::IoKind(e.kind(), format!("connect {}: {e}", path.display())))?;
+    let _ = stream.set_read_timeout(read_timeout);
+    write_ipc_frame(&mut stream, req, MAX_IPC_FRAME_BYTES).map_err(|e| match e {
+        wfg_proto::ProtoError::Io(msg) => MuxError::Io(msg),
+        other => MuxError::Protocol(other.to_string()),
+    })?;
+    let mut reader = BufReader::new(stream);
+    match read_ipc_frame::<MuxResponse, _>(&mut reader, MAX_IPC_FRAME_BYTES) {
+        Ok(Some(resp)) => Ok(resp),
+        Ok(None) => Err(MuxError::Io(
+            "daemon closed connection without response".to_owned(),
+        )),
+        Err(wfg_proto::ProtoError::Io(msg)) => {
+            if msg.contains("timed out") || msg.contains("Resource temporarily unavailable") {
+                Err(MuxError::IoKind(io::ErrorKind::TimedOut, msg))
+            } else {
+                Err(MuxError::Io(msg))
+            }
+        }
+        Err(other) => Err(MuxError::Protocol(other.to_string())),
+    }
+}
+
+/// Subscribe via the Local Multiplexer daemon if running and valid (and `!no_mux`),
+/// invoking `on_response` for every emitted response (`Digest` batches during `--stream`,
+/// or the single terminal verdict/batch). Falls back cleanly to direct upstream on
+/// missing/stale sockets or broken IPC connections.
+pub fn subscribe_with_fallback_streaming<F: FnMut(MuxResponse)>(
+    socket_path: &Path,
+    subscription: SubscriptionSpec,
+    since: Option<String>,
+    no_mux: bool,
+    fallback_connector: Arc<dyn UpstreamConnector>,
+    config: MuxConfig,
+    mut on_response: F,
+) -> Option<ExitCode> {
+    let repo = subscription.repo().to_owned();
+    let target = match &subscription {
+        SubscriptionSpec::Wait(w) => w.target_label(),
+        SubscriptionSpec::Watch(_) => "watch".to_owned(),
+    };
+
+    if !no_mux && fs::symlink_metadata(socket_path).is_ok() {
+        let mut saw_any = false;
+        let is_streaming = matches!(
+            &subscription,
+            SubscriptionSpec::Watch(w) if !w.exit_on_batch
+        );
+        let setup_res = (|| -> Result<UnixStream, MuxError> {
+            if let Some(parent) = socket_path.parent() {
+                verify_secure_dir(parent)?;
+            }
+            verify_socket_file(socket_path, true)?;
+            let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+                MuxError::IoKind(e.kind(), format!("connect {}: {e}", socket_path.display()))
+            })?;
+            let read_timeout = subscription
+                .timeout_secs()
+                .map(|s| Duration::from_secs(s.saturating_add(1)));
+            let _ = stream.set_read_timeout(read_timeout);
+            let req = MuxRequest::Subscribe {
+                subscription: subscription.clone(),
+                since: since.clone(),
+            };
+            write_ipc_frame(&mut stream, &req, MAX_IPC_FRAME_BYTES).map_err(|e| match e {
+                wfg_proto::ProtoError::Io(msg) => MuxError::Io(msg),
+                other => MuxError::Protocol(other.to_string()),
+            })?;
+            Ok(stream)
+        })();
+
+        match setup_res {
+            Ok(stream) => {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    match read_ipc_frame::<MuxResponse, _>(&mut reader, MAX_IPC_FRAME_BYTES) {
+                        Ok(Some(resp)) => {
+                            saw_any = true;
+                            let code = response_exit_code(&resp);
+                            let keep = is_streaming && matches!(resp, MuxResponse::Digest(_));
+                            on_response(resp);
+                            if !keep {
+                                return Some(code);
+                            }
+                        }
+                        Ok(None) => {
+                            if saw_any {
+                                return Some(ExitCode::Match);
+                            }
+                            break; // fall back to direct
+                        }
+                        Err(wfg_proto::ProtoError::Io(msg))
+                            if msg.contains("timed out")
+                                || msg.contains("Resource temporarily unavailable") =>
+                        {
+                            let v = VerdictOutput::simple(
+                                Verdict::Timeout,
+                                repo,
+                                target,
+                                Some("deadline reached".to_owned()),
+                            );
+                            on_response(MuxResponse::Verdict(Box::new(v)));
+                            return Some(ExitCode::Timeout);
+                        }
+                        Err(wfg_proto::ProtoError::Io(_)) if !saw_any => {
+                            break; // broken pipe/reset before any frame -> fall back
+                        }
+                        Err(err) => {
+                            let v = VerdictOutput::simple(
+                                Verdict::Unavailable,
+                                repo,
+                                target,
+                                Some(err.to_string()),
+                            );
+                            on_response(MuxResponse::Verdict(Box::new(v)));
+                            return Some(ExitCode::Unavailable);
+                        }
+                    }
+                }
+            }
+            Err(MuxError::Io(_)) | Err(MuxError::IoKind(_, _)) => {
+                // Daemon not running or stale socket — fall back cleanly.
+            }
+            Err(err) => {
+                let v = VerdictOutput::simple(
+                    Verdict::Unavailable,
+                    repo,
+                    target,
+                    Some(err.to_string()),
+                );
+                on_response(MuxResponse::Verdict(Box::new(v)));
+                return Some(ExitCode::Unavailable);
+            }
+        }
+    }
+
+    run_direct_subscription_with_callback(
+        subscription,
+        since,
+        fallback_connector,
+        config,
+        on_response,
+    )
+}
+
+/// Subscribe via the Local Multiplexer daemon if running and valid (and `!no_mux`),
+/// or cleanly fall back to a direct single-process upstream connection.
+pub fn subscribe_with_fallback(
+    socket_path: &Path,
+    subscription: SubscriptionSpec,
+    since: Option<String>,
+    no_mux: bool,
+    fallback_connector: Arc<dyn UpstreamConnector>,
+    config: MuxConfig,
+) -> MuxResponse {
+    let mut last = None;
+    let _ = subscribe_with_fallback_streaming(
+        socket_path,
+        subscription,
+        since,
+        no_mux,
+        fallback_connector,
+        config,
+        |resp| last = Some(resp),
+    );
+    last.unwrap_or_else(|| MuxResponse::Error {
+        code: ExitCode::Unavailable.as_u8(),
+        message: "wait terminated without verdict".to_owned(),
+    })
+}
+
+fn current_rfc3339_secs() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86_400;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{MockAction, MockUpstreamConnector};
+    use wfg_proto::{PrMode, WaitSpec, WaitTarget, WatchSpec};
+
+    fn make_check_event(seq: u64, delivery_id: &str, conclusion: &str) -> WfgEvent {
+        WfgEvent {
+            seq,
+            delivery_id: delivery_id.to_owned(),
+            repo: "owner/repo".to_owned(),
+            event: "check_run".to_owned(),
+            action: Some("completed".to_owned()),
+            received_at: "2026-12-26T00:00:00Z".to_owned(),
+            pr_numbers: vec![42],
+            head_sha: Some("abc1234".to_owned()),
+            run_id: Some(1),
+            run_attempt: Some(1),
+            actor: Some("bot".to_owned()),
+            actor_is_bot: false,
+            state: Some("completed".to_owned()),
+            conclusion: Some(conclusion.to_owned()),
+            context: Some("ci/test".to_owned()),
+            label: None,
+            marker: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn bounded_dedup_evicts_oldest_entries() {
+        let mut d = BoundedDedup::new(2);
+        assert!(d.insert("a"));
+        assert!(!d.insert("a"));
+        assert!(d.insert("b"));
+        assert!(d.insert("c"));
+        assert!(!d.insert("b"));
+        assert!(d.insert("a"));
+    }
+
+    #[test]
+    fn multiplexes_concurrent_waiters_over_single_upstream() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![
+            MockAction::Sleep(Duration::from_millis(50)),
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(1, "d-1", "success")),
+            }),
+        ]);
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            mock.clone(),
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let s = sock.clone();
+            handles.push(thread::spawn(move || {
+                let spec = SubscriptionSpec::Wait(Box::new(WaitSpec {
+                    target: WaitTarget::Pr(PrMode::Ci),
+                    repo: "owner/repo".to_owned(),
+                    pr_numbers: vec![42],
+                    timeout_secs: 5,
+                    ..WaitSpec::default()
+                }));
+                send_mux_request(
+                    &s,
+                    &MuxRequest::Subscribe {
+                        subscription: spec,
+                        since: None,
+                    },
+                    Some(Duration::from_secs(5)),
+                )
+            }));
+        }
+
+        for h in handles {
+            let resp = h.join().expect("thread").expect("ipc ok");
+            match resp {
+                MuxResponse::Verdict(v) => assert_eq!(v.verdict, Verdict::Green),
+                other => panic!("expected Verdict::Green, got {other:?}"),
+            }
+        }
+
+        assert_eq!(mock.total_connections(), 1);
+        let _ = daemon.stop();
+    }
+
+    #[test]
+    fn make_before_break_rotation_syncs_and_dedupes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(1, "d-dup", "neutral")),
+            }),
+            MockAction::Sleep(Duration::from_millis(100)),
+        ]);
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(1, "d-dup", "neutral")),
+            }),
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(2, "d-2", "success")),
+            }),
+        ]);
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            mock.clone(),
+            MuxConfig {
+                rotate_after: Duration::from_millis(60),
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            realtime: true,
+            settle_secs: 1,
+            exit_on_batch: true,
+            timeout_secs: Some(5),
+            ..WatchSpec::default()
+        }));
+
+        let resp = send_mux_request(
+            &sock,
+            &MuxRequest::Subscribe {
+                subscription: spec,
+                since: None,
+            },
+            Some(Duration::from_secs(5)),
+        )
+        .expect("subscribe");
+
+        match resp {
+            MuxResponse::Digest(batch) => {
+                let ids: Vec<&str> = batch
+                    .events
+                    .iter()
+                    .map(|e| e.delivery_id.as_str())
+                    .collect();
+                assert_eq!(ids, vec!["d-dup", "d-2"]);
+                assert_eq!(batch.cursor, None);
+                assert_eq!(batch.next_cursor, "seq_2");
+            }
+            other => panic!("expected Digest, got {other:?}"),
+        }
+
+        assert!(mock.total_connections() >= 2);
+        assert!(!mock.sent_frames_for(1).is_empty());
+        let stats = daemon.stop().expect("stats");
+        assert!(stats.rotation_count >= 1);
+    }
+
+    #[test]
+    fn scheduled_rotation_failure_keeps_healthy_primary_alive() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        // Connection 0 succeeds; next connect (rotation attempt) fails; conn 0 then emits match.
+        mock.push_connect_outcomes(vec![false, true]);
+        mock.push_connection_script(vec![
+            MockAction::Sleep(Duration::from_millis(80)),
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(5, "d-5", "success")),
+            }),
+        ]);
+
+        let spec = SubscriptionSpec::Wait(Box::new(WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ci),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            timeout_secs: 5,
+            ..WaitSpec::default()
+        }));
+
+        let resp = run_direct_subscription(
+            spec,
+            None,
+            mock.clone(),
+            MuxConfig {
+                rotate_after: Duration::from_millis(40),
+                poll_interval: Duration::from_millis(10),
+                reconnect_backoff_base: Duration::from_secs(5),
+                ..MuxConfig::default()
+            },
+        );
+        match resp {
+            MuxResponse::Verdict(v) => assert_eq!(v.verdict, Verdict::Green),
+            other => panic!("expected Green on surviving primary, got {other:?}"),
+        }
+        assert_eq!(mock.total_connections(), 1, "primary should stay alive");
+    }
+
+    #[test]
+    fn cross_repo_events_do_not_advance_cursor_or_pollute_dedup() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        let mut other = make_check_event(999, "shared-id", "success");
+        other.repo = "other/repo".to_owned();
+        let target = make_check_event(7, "shared-id", "success");
+
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(other),
+            }),
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(target),
+            }),
+        ]);
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            since: Some("seq_5".to_owned()),
+            realtime: true,
+            settle_secs: 0,
+            exit_on_batch: true,
+            timeout_secs: Some(5),
+            ..WatchSpec::default()
+        }));
+
+        match run_direct_subscription(spec, Some("seq_5".to_owned()), mock, MuxConfig::default()) {
+            MuxResponse::Digest(batch) => {
+                assert_eq!(batch.event_count, 1);
+                assert_eq!(batch.cursor.as_deref(), Some("seq_5"));
+                assert_eq!(batch.next_cursor, "seq_7");
+                assert_eq!(batch.events[0].repo, "owner/repo");
+            }
+            other => panic!("expected Digest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_watch_emits_multiple_batches_and_advances_cursors() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(10, "d-10", "success")),
+            }),
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(11, "d-11", "success")),
+            }),
+        ]);
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            realtime: true,
+            settle_secs: 0,
+            exit_on_batch: false,
+            timeout_secs: Some(1),
+            ..WatchSpec::default()
+        }));
+
+        let mut batches = Vec::new();
+        let exit = run_direct_subscription_with_callback(
+            spec,
+            Some("seq_9".to_owned()),
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            |resp| {
+                if let MuxResponse::Digest(b) = resp {
+                    batches.push(b);
+                }
+            },
+        );
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].cursor.as_deref(), Some("seq_9"));
+        assert_eq!(batches[0].next_cursor, "seq_10");
+        assert_eq!(batches[1].cursor.as_deref(), Some("seq_10"));
+        assert_eq!(batches[1].next_cursor, "seq_11");
+        assert_eq!(exit, Some(ExitCode::Timeout));
+    }
+
+    #[test]
+    fn non_realtime_watch_flushes_when_window_elapses() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            event: Box::new(make_check_event(3, "d-3", "success")),
+        })]);
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            window_secs: 1,
+            realtime: false,
+            settle_secs: 0,
+            exit_on_batch: true,
+            timeout_secs: Some(5),
+            ..WatchSpec::default()
+        }));
+
+        match run_direct_subscription(
+            spec,
+            None,
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+        ) {
+            MuxResponse::Digest(batch) => {
+                assert_eq!(batch.event_count, 1);
+                assert_eq!(batch.next_cursor, "seq_3");
+            }
+            other => panic!("expected Digest on window flush, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disconnect_during_settle_window_still_flushes_collected_events() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                event: Box::new(make_check_event(10, "d-10", "success")),
+            }),
+            MockAction::Disconnect,
+        ]);
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            realtime: true,
+            settle_secs: 5,
+            exit_on_batch: true,
+            timeout_secs: Some(10),
+            ..WatchSpec::default()
+        }));
+
+        let resp = run_direct_subscription(
+            spec,
+            None,
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+        );
+
+        match resp {
+            MuxResponse::Digest(batch) => {
+                assert_eq!(batch.event_count, 1);
+                assert_eq!(batch.events[0].delivery_id, "d-10");
+                assert_eq!(batch.next_cursor, "seq_10");
+            }
+            other => panic!("expected flushed DigestBatch on settle disconnect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn silent_peer_triggers_reconnect_and_resync() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![MockAction::Sleep(Duration::from_millis(200))]);
+        mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            event: Box::new(make_check_event(20, "d-20", "success")),
+        })]);
+
+        let spec = SubscriptionSpec::Wait(Box::new(WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ci),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            timeout_secs: 5,
+            ..WaitSpec::default()
+        }));
+
+        let resp = run_direct_subscription(
+            spec,
+            None,
+            mock.clone(),
+            MuxConfig {
+                silent_peer_drop: Duration::from_millis(50),
+                poll_interval: Duration::from_millis(10),
+                reconnect_backoff_base: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+        );
+
+        match resp {
+            MuxResponse::Verdict(v) => assert_eq!(v.verdict, Verdict::Green),
+            other => panic!("expected Green after reconnect, got {other:?}"),
+        }
+        assert!(mock.total_connections() >= 2);
+    }
+
+    #[test]
+    fn refuses_second_daemon_on_live_socket_and_rejects_dangling_symlink() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let mock = Arc::new(MockUpstreamConnector::new());
+
+        let d1 = MuxDaemon::start(sock.clone(), mock.clone(), MuxConfig::default(), None)
+            .expect("first daemon");
+        let err = MuxDaemon::start(sock.clone(), mock.clone(), MuxConfig::default(), None)
+            .err()
+            .expect("second daemon must fail");
+        assert!(matches!(err, MuxError::AlreadyRunning(_)));
+        let _ = d1.stop();
+
+        let dangling = dir.path().join("run").join("dangling.sock");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent"), &dangling).expect("symlink");
+        let resp = subscribe_with_fallback(
+            &dangling,
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                repo: "owner/repo".to_owned(),
+                timeout_secs: 1,
+                ..WaitSpec::default()
+            })),
+            None,
+            false,
+            mock,
+            MuxConfig::default(),
+        );
+        match resp {
+            MuxResponse::Verdict(v) => {
+                assert_eq!(v.verdict, Verdict::Unavailable);
+                assert!(v.reason.unwrap_or_default().contains("symlink"));
+            }
+            other => panic!("expected Unavailable for dangling symlink, got {other:?}"),
+        }
+    }
+}
