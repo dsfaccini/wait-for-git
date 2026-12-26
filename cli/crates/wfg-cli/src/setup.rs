@@ -152,7 +152,7 @@ pub fn run_device_flow_exchange<
         .exchange_token(&validated_url, ghu_token.as_str(), Some("wfg-cli"))
         .map_err(|e| format!("token exchange failed: {e}"))?;
     drop(ghu_token);
-    validate_machine_key(&response.api_key).map_err(|e| format!("invalid exchanged key: {e}"))?;
+    validate_machine_key(&response.token).map_err(|e| format!("invalid exchanged key: {e}"))?;
     Ok(response)
 }
 
@@ -209,7 +209,8 @@ mod tests {
             *self.saw_ghu.borrow_mut() = github_access_token.starts_with("ghu_");
             if self.exchange_ok {
                 Ok(AuthExchangeResponse {
-                    api_key: "wfg_test_machine_key_value".to_owned(),
+                    token: "wfg_test_machine_key_value".to_owned(),
+                    key: None,
                     key_id: Some("k1".to_owned()),
                     login: Some("octocat".to_owned()),
                     expires_at: None,
@@ -269,7 +270,7 @@ mod tests {
         assert_eq!(shown_code.as_deref(), Some("ABCD-1234"));
         assert_eq!(sleeps, vec![1, 1, 7]);
         assert!(*client.saw_ghu.borrow());
-        assert_eq!(res.api_key, "wfg_test_machine_key_value");
+        assert_eq!(res.token, "wfg_test_machine_key_value");
     }
 
     #[test]

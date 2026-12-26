@@ -751,7 +751,11 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
             },
             default_sleep,
         ) {
-            Ok(resp) => (Zeroizing::new(resp.api_key), resp.key_id, resp.login),
+            Ok(resp) => {
+                let key_id = resp.effective_key_id();
+                let login = resp.effective_login();
+                (Zeroizing::new(resp.token), key_id, login)
+            }
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return ProcessExitCode::from(ExitCode::Unavailable.as_u8());

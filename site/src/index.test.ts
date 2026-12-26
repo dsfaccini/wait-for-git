@@ -25,7 +25,7 @@ import {
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(CURRENT_DIR, "..", "public");
-const PROTOCOL_INDEX_PATH = join(CURRENT_DIR, "..", "..", "protocol", "src", "index.ts");
+const PROTOCOL_INDEX_PATH = join(CURRENT_DIR, "..", "..", "protocol", "src", "core.ts");
 
 function readPublic(relativePath: string): string {
   return readFileSync(join(PUBLIC_DIR, relativePath), "utf8");
@@ -178,7 +178,7 @@ describe("@wfg/site verification", () => {
     const exitCodes = parseProtocolExitCodes(protocolSource);
     const verdicts = parseProtocolVerdicts(protocolSource);
     expect(exitCodes.length).toBe(7);
-    expect(verdicts.length).toBe(20);
+    expect(verdicts.length).toBe(21);
 
     for (const targetFile of ["index.html", "docs/cli/index.html", "docs/cli.md"]) {
       const content = readPublic(targetFile);

@@ -14,9 +14,9 @@ use wfg_proto::eval::{
 };
 use wfg_proto::parse::{MAX_TIMEOUT_SECS, format_cursor, parse_cursor};
 use wfg_proto::{
-    ExitCode, GatewayClientFrame, GatewayServerFrame, InterestEntry, MAX_IPC_FRAME_BYTES,
-    MuxRequest, MuxResponse, SubscriptionSpec, Verdict, VerdictOutput, WfgEvent, read_ipc_frame,
-    write_ipc_frame,
+    ExitCode, GatewayClientFrame, GatewayServerFrame, IssueEventMode, MAX_IPC_FRAME_BYTES,
+    MuxRequest, MuxResponse, PrMode, SubscriptionSpec, Verdict, VerdictOutput, WaitSpec,
+    WaitTarget, WfgEvent, WireInterest, WireWaitTarget, read_ipc_frame, write_ipc_frame,
 };
 
 use crate::MuxError;
@@ -162,7 +162,7 @@ impl WaiterState {
             self.urgent,
             0,
         );
-        self.batch_start_cursor = Some(batch.next_cursor.clone());
+        self.batch_start_cursor = Some(batch.window_end_cursor.clone());
         self.window_start_iso = now_iso;
         self.urgent = false;
         self.last_match_at = None;
@@ -245,16 +245,8 @@ impl MuxEngine {
         }
     }
 
-    fn interest_entries(&self) -> Vec<InterestEntry> {
-        self.waiters
-            .iter()
-            .map(|w| InterestEntry {
-                waiter_id: w.id.clone(),
-                repo: w.subscription.repo().to_owned(),
-                cursor: w.current_cursor(),
-                subscription: w.subscription.clone(),
-            })
-            .collect()
+    fn interest_entries(&self) -> Vec<WireInterest> {
+        self.waiters.iter().map(build_wire_interest).collect()
     }
 
     fn backoff_delay(&self, attempts: u32) -> Duration {
@@ -507,17 +499,19 @@ impl MuxEngine {
     fn handle_server_frame(&mut self, frame: GatewayServerFrame) -> bool {
         self.last_primary_activity = Some(Instant::now());
         match frame {
-            GatewayServerFrame::HeartbeatAck { .. } | GatewayServerFrame::Pong => false,
+            GatewayServerFrame::Armed { .. }
+            | GatewayServerFrame::HeartbeatAck { .. }
+            | GatewayServerFrame::Pong => false,
             GatewayServerFrame::Rotate { .. } => true,
             GatewayServerFrame::Error {
-                waiter_id,
+                interest_id,
                 code,
                 message,
             } => {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
-                    let targeted = waiter_id.as_deref().is_none_or(|id| id == waiter.id);
+                    let targeted = interest_id.as_deref().is_none_or(|id| id == waiter.id);
                     if targeted {
                         if !waiter.collected_events.is_empty()
                             && let Some(resp) = waiter.flush_collected_events()
@@ -525,7 +519,7 @@ impl MuxEngine {
                             let _ = waiter.tx.send(resp);
                         } else {
                             let _ = waiter.tx.send(MuxResponse::Error {
-                                code,
+                                code: code.as_u8(),
                                 message: message.clone(),
                             });
                         }
@@ -539,11 +533,15 @@ impl MuxEngine {
                 }
                 false
             }
-            GatewayServerFrame::Verdict { waiter_id, verdict } => {
+            GatewayServerFrame::Verdict {
+                interest_id,
+                verdict,
+                ..
+            } => {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for waiter in self.waiters.drain(..) {
-                    let matches = match waiter_id.as_deref() {
+                    let matches = match interest_id.as_deref() {
                         Some(id) => id == waiter.id,
                         None => {
                             waiter
@@ -565,23 +563,30 @@ impl MuxEngine {
                 }
                 false
             }
-            GatewayServerFrame::Digest { waiter_id, batch } => {
+            GatewayServerFrame::Digest {
+                interest_id,
+                digest,
+                ..
+            } => {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
-                    let matches = match waiter_id.as_deref() {
+                    let matches = match interest_id.as_deref() {
                         Some(id) => id == waiter.id,
                         None => {
                             waiter.is_watch()
-                                && waiter.subscription.repo().eq_ignore_ascii_case(&batch.repo)
+                                && waiter
+                                    .subscription
+                                    .repo()
+                                    .eq_ignore_ascii_case(&digest.repo)
                         }
                     };
                     if matches {
-                        if let Ok(seq) = parse_cursor(&batch.next_cursor) {
+                        if let Ok(seq) = parse_cursor(&digest.window_end_cursor) {
                             waiter.advance_cursor(seq);
                         }
-                        waiter.batch_start_cursor = Some(batch.next_cursor.clone());
-                        let _ = waiter.tx.send(MuxResponse::Digest(batch.clone()));
+                        waiter.batch_start_cursor = Some(digest.window_end_cursor.clone());
+                        let _ = waiter.tx.send(MuxResponse::Digest(digest.clone()));
                         if waiter.streaming {
                             keep.push(waiter);
                         }
@@ -595,11 +600,19 @@ impl MuxEngine {
                 }
                 false
             }
-            GatewayServerFrame::Event { event } => {
+            GatewayServerFrame::Event {
+                interest_id, event, ..
+            } => {
                 let evt = *event;
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
+                    if let Some(ref target_id) = interest_id
+                        && target_id != &waiter.id
+                    {
+                        keep.push(waiter);
+                        continue;
+                    }
                     // Isolate repos BEFORE touching dedup set or sequence cursor.
                     if !evt.repo.eq_ignore_ascii_case(waiter.subscription.repo()) {
                         keep.push(waiter);
@@ -1387,6 +1400,244 @@ pub fn subscribe_with_fallback(
     })
 }
 
+fn map_digest_window_secs(window_secs: u64) -> String {
+    if window_secs <= 60 {
+        "1m".to_owned()
+    } else if window_secs <= 5 * 60 {
+        "5m".to_owned()
+    } else if window_secs <= 15 * 60 {
+        "15m".to_owned()
+    } else {
+        "30m".to_owned()
+    }
+}
+
+fn non_empty_vec(items: &[String]) -> Option<Vec<String>> {
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.to_vec())
+    }
+}
+
+fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
+    let cancel_grace_ms = Some(spec.cancel_grace_secs.saturating_mul(1000));
+    let ignore = non_empty_vec(&spec.ignore);
+    let await_check = non_empty_vec(&spec.await_check);
+    let exclude_author = non_empty_vec(&spec.exclude_author);
+    let since_seq = spec.since.as_deref().and_then(|c| parse_cursor(c).ok());
+
+    match spec.target {
+        WaitTarget::Pr(PrMode::Ready) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrReady {
+                pr_number: spec.pr_numbers[0],
+                allow_draft: Some(false),
+                require_mergeable: Some(true),
+                startup_grace_ms: None,
+                cancel_grace_ms,
+                ignore,
+                await_check,
+            })
+        }
+        WaitTarget::Pr(PrMode::Ci) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrCi {
+                pr_number: spec.pr_numbers[0],
+                startup_grace_ms: None,
+                cancel_grace_ms,
+                ignore,
+                await_check,
+            })
+        }
+        WaitTarget::Pr(PrMode::Review) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrReview {
+                pr_number: spec.pr_numbers[0],
+                require_approval: None,
+                state: None,
+                author: spec.reviewer.clone(),
+                exclude_author,
+                marker: spec.marker.clone(),
+                since: None,
+                since_seq,
+            })
+        }
+        WaitTarget::Pr(PrMode::Comment) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrComment {
+                pr_number: spec.pr_numbers[0],
+                author: spec.reviewer.clone(),
+                exclude_author,
+                marker: spec.marker.clone(),
+                since: None,
+                since_seq,
+            })
+        }
+        WaitTarget::Pr(PrMode::Label) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            let (label, mode) = if let Some(first) = spec.added.first() {
+                (first.clone(), Some("present".to_owned()))
+            } else {
+                let first = spec.removed.first()?;
+                (first.clone(), Some("absent".to_owned()))
+            };
+            Some(WireWaitTarget::PrLabel {
+                pr_number: spec.pr_numbers[0],
+                label,
+                labels: None,
+                mode,
+            })
+        }
+        WaitTarget::Pr(PrMode::Queue) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrQueue {
+                pr_number: spec.pr_numbers[0],
+            })
+        }
+        WaitTarget::Pr(PrMode::Closed) => {
+            if spec.pr_numbers.len() != 1 {
+                return None;
+            }
+            Some(WireWaitTarget::PrClosed {
+                pr_number: spec.pr_numbers[0],
+            })
+        }
+        WaitTarget::Run => Some(WireWaitTarget::Run {
+            run_id: spec.run_id,
+            workflow_id: None,
+            workflow_name: spec.workflow.clone(),
+            branch: spec.branch.clone(),
+            head_sha: spec.sha.clone(),
+            startup_grace_ms: None,
+            cancel_grace_ms,
+            ignore,
+            await_check,
+        }),
+        WaitTarget::Status => Some(WireWaitTarget::Status {
+            git_ref: spec.sha.clone().unwrap_or_else(|| "HEAD".to_owned()),
+            context: spec.context.clone()?,
+            head_sha: spec.sha.clone(),
+        }),
+        WaitTarget::Issue(mode) => {
+            let issue_number = spec.issue_number?;
+            let (mode_str, label, state) = match mode {
+                IssueEventMode::Comment => (Some("comment".to_owned()), None, None),
+                IssueEventMode::Label => (
+                    Some("label".to_owned()),
+                    spec.added.first().or_else(|| spec.removed.first()).cloned(),
+                    None,
+                ),
+                IssueEventMode::Closed => {
+                    (Some("closed".to_owned()), None, Some("CLOSED".to_owned()))
+                }
+                IssueEventMode::Assigned => (Some("state".to_owned()), None, None),
+            };
+            Some(WireWaitTarget::Issue {
+                issue_number,
+                mode: mode_str,
+                label,
+                state,
+                author: spec.reviewer.clone(),
+                exclude_author,
+                marker: spec.marker.clone(),
+                since: None,
+                since_seq,
+            })
+        }
+        WaitTarget::Release => Some(WireWaitTarget::Release {
+            tag_pattern: spec.tag.clone(),
+            include_prerelease: None,
+            include_draft: None,
+            since: None,
+            since_seq,
+        }),
+        WaitTarget::Deploy => Some(WireWaitTarget::Deploy {
+            environment: spec.environment.clone()?,
+            head_sha: spec.sha.clone(),
+            git_ref: spec.branch.clone(),
+            pr_number: spec.pr_numbers.first().copied(),
+            since: None,
+            since_seq,
+        }),
+        WaitTarget::Event => Some(WireWaitTarget::Event {
+            event_type: spec.event_key.clone()?,
+            action: None,
+            actor: spec.reviewer.clone(),
+            exclude_author,
+            marker: spec.marker.clone(),
+            pr_number: spec.pr_numbers.first().copied(),
+            since: None,
+            since_seq,
+        }),
+    }
+}
+
+fn build_wire_interest(w: &WaiterState) -> WireInterest {
+    match &w.subscription {
+        SubscriptionSpec::Wait(spec) => WireInterest {
+            id: w.id.clone(),
+            repo: spec.repo.clone(),
+            pr_numbers: if spec.pr_numbers.is_empty() {
+                None
+            } else {
+                Some(spec.pr_numbers.clone())
+            },
+            run_ids: spec.run_id.map(|id| vec![id]),
+            events: None,
+            since: w.current_cursor(),
+            mode: "realtime".to_owned(),
+            window: "5m".to_owned(),
+            quiet_hours: None,
+            urgent_on: Vec::new(),
+            urgent_bypass_quiet_hours: true,
+            ignore_self: None,
+            ignore_bots: false,
+            ignore_bot_patterns: Vec::new(),
+            max_wakes_per_hour: 12,
+            wait_target: build_wire_wait_target(spec),
+        },
+        SubscriptionSpec::Watch(spec) => WireInterest {
+            id: w.id.clone(),
+            repo: spec.repo.clone(),
+            pr_numbers: if spec.prs.is_empty() {
+                None
+            } else {
+                Some(spec.prs.clone())
+            },
+            run_ids: None,
+            events: None,
+            since: w.current_cursor(),
+            mode: if spec.realtime {
+                "realtime".to_owned()
+            } else {
+                "digest".to_owned()
+            },
+            window: map_digest_window_secs(spec.window_secs),
+            quiet_hours: spec.quiet_hours.clone(),
+            urgent_on: spec.urgent_on.clone(),
+            urgent_bypass_quiet_hours: true,
+            ignore_self: None,
+            ignore_bots: spec.ignore_bots,
+            ignore_bot_patterns: Vec::new(),
+            max_wakes_per_hour: spec.max_wakes_per_hour.unwrap_or(12),
+            wait_target: None,
+        },
+    }
+}
+
 fn current_rfc3339_secs() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1464,6 +1715,8 @@ mod tests {
         mock.push_connection_script(vec![
             MockAction::Sleep(Duration::from_millis(50)),
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(1, "d-1", "success")),
             }),
         ]);
@@ -1521,15 +1774,21 @@ mod tests {
         let mock = Arc::new(MockUpstreamConnector::new());
         mock.push_connection_script(vec![
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(1, "d-dup", "neutral")),
             }),
             MockAction::Sleep(Duration::from_millis(100)),
         ]);
         mock.push_connection_script(vec![
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(1, "d-dup", "neutral")),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(2, "d-2", "success")),
             }),
         ]);
@@ -1574,8 +1833,8 @@ mod tests {
                     .map(|e| e.delivery_id.as_str())
                     .collect();
                 assert_eq!(ids, vec!["d-dup", "d-2"]);
-                assert_eq!(batch.cursor, None);
-                assert_eq!(batch.next_cursor, "seq_2");
+                assert_eq!(batch.window_start_cursor, "seq_1");
+                assert_eq!(batch.window_end_cursor, "seq_2");
             }
             other => panic!("expected Digest, got {other:?}"),
         }
@@ -1594,6 +1853,8 @@ mod tests {
         mock.push_connection_script(vec![
             MockAction::Sleep(Duration::from_millis(80)),
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(5, "d-5", "success")),
             }),
         ]);
@@ -1633,9 +1894,13 @@ mod tests {
 
         mock.push_connection_script(vec![
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(other),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(target),
             }),
         ]);
@@ -1653,9 +1918,9 @@ mod tests {
 
         match run_direct_subscription(spec, Some("seq_5".to_owned()), mock, MuxConfig::default()) {
             MuxResponse::Digest(batch) => {
-                assert_eq!(batch.event_count, 1);
-                assert_eq!(batch.cursor.as_deref(), Some("seq_5"));
-                assert_eq!(batch.next_cursor, "seq_7");
+                assert_eq!(batch.events.len(), 1);
+                assert_eq!(batch.window_start_cursor, "seq_5");
+                assert_eq!(batch.window_end_cursor, "seq_7");
                 assert_eq!(batch.events[0].repo, "owner/repo");
             }
             other => panic!("expected Digest, got {other:?}"),
@@ -1667,9 +1932,13 @@ mod tests {
         let mock = Arc::new(MockUpstreamConnector::new());
         mock.push_connection_script(vec![
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(10, "d-10", "success")),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(11, "d-11", "success")),
             }),
         ]);
@@ -1700,10 +1969,10 @@ mod tests {
             },
         );
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].cursor.as_deref(), Some("seq_9"));
-        assert_eq!(batches[0].next_cursor, "seq_10");
-        assert_eq!(batches[1].cursor.as_deref(), Some("seq_10"));
-        assert_eq!(batches[1].next_cursor, "seq_11");
+        assert_eq!(batches[0].window_start_cursor, "seq_9");
+        assert_eq!(batches[0].window_end_cursor, "seq_10");
+        assert_eq!(batches[1].window_start_cursor, "seq_10");
+        assert_eq!(batches[1].window_end_cursor, "seq_11");
         assert_eq!(exit, Some(ExitCode::Timeout));
     }
 
@@ -1711,6 +1980,8 @@ mod tests {
     fn non_realtime_watch_flushes_when_window_elapses() {
         let mock = Arc::new(MockUpstreamConnector::new());
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            cursor: None,
+            interest_id: None,
             event: Box::new(make_check_event(3, "d-3", "success")),
         })]);
 
@@ -1735,8 +2006,8 @@ mod tests {
             },
         ) {
             MuxResponse::Digest(batch) => {
-                assert_eq!(batch.event_count, 1);
-                assert_eq!(batch.next_cursor, "seq_3");
+                assert_eq!(batch.events.len(), 1);
+                assert_eq!(batch.window_end_cursor, "seq_3");
             }
             other => panic!("expected Digest on window flush, got {other:?}"),
         }
@@ -1747,6 +2018,8 @@ mod tests {
         let mock = Arc::new(MockUpstreamConnector::new());
         mock.push_connection_script(vec![
             MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
                 event: Box::new(make_check_event(10, "d-10", "success")),
             }),
             MockAction::Disconnect,
@@ -1774,9 +2047,9 @@ mod tests {
 
         match resp {
             MuxResponse::Digest(batch) => {
-                assert_eq!(batch.event_count, 1);
+                assert_eq!(batch.events.len(), 1);
                 assert_eq!(batch.events[0].delivery_id, "d-10");
-                assert_eq!(batch.next_cursor, "seq_10");
+                assert_eq!(batch.window_end_cursor, "seq_10");
             }
             other => panic!("expected flushed DigestBatch on settle disconnect, got {other:?}"),
         }
@@ -1787,6 +2060,8 @@ mod tests {
         let mock = Arc::new(MockUpstreamConnector::new());
         mock.push_connection_script(vec![MockAction::Sleep(Duration::from_millis(200))]);
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            cursor: None,
+            interest_id: None,
             event: Box::new(make_check_event(20, "d-20", "success")),
         })]);
 

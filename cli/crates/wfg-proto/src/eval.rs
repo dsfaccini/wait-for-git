@@ -1,7 +1,7 @@
 use crate::parse::{format_cursor, glob_match, parse_cursor};
 use crate::{
-    CiUntil, DigestBatch, IssueEventMode, PrMode, Verdict, VerdictOutput, WaitSpec, WaitTarget,
-    WatchSpec, WfgEvent,
+    ChecksSummary, CiUntil, DigestBatch, IssueEventMode, PrMode, Verdict, VerdictOutput, WaitSpec,
+    WaitTarget, WatchSpec, WfgEvent,
 };
 
 fn matches_since(since: Option<&str>, event_seq: u64) -> bool {
@@ -540,25 +540,30 @@ pub fn is_urgent_event(spec: &WatchSpec, event: &WfgEvent) -> bool {
 pub fn build_digest_batch(
     repo: &str,
     cursor: Option<String>,
-    window_start: &str,
-    window_end: &str,
+    _window_start: &str,
+    _window_end: &str,
     events: Vec<WfgEvent>,
     urgent: bool,
     suppressed_count: u64,
 ) -> DigestBatch {
+    let min_seq = events.iter().map(|e| e.seq).min().unwrap_or(0);
     let max_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
-    let summary = format!("{} event(s) collected", events.len());
+    let latest_head_sha = events.iter().rev().find_map(|e| e.head_sha.clone());
+    let window_start_cursor = cursor.unwrap_or_else(|| format_cursor(min_seq));
+    let window_end_cursor = format_cursor(max_seq);
     DigestBatch {
         repo: repo.to_owned(),
-        cursor,
-        next_cursor: format_cursor(max_seq),
-        window_start: window_start.to_owned(),
-        window_end: window_end.to_owned(),
-        summary,
-        event_count: events.len(),
-        events,
+        window_start_cursor,
+        window_end_cursor,
+        latest_head_sha,
+        superseded_shas: Vec::new(),
         urgent,
-        suppressed_count,
+        urgent_triggers: Vec::new(),
+        morning_digest: false,
+        dropped_count: suppressed_count,
+        checks_summary: ChecksSummary::default(),
+        comment_summaries: Vec::new(),
+        events,
     }
 }
 

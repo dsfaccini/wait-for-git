@@ -1,0 +1,940 @@
+/// <reference types="node" />
+
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHmac } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
+import { z } from "zod";
+import {
+  InMemoryMachineKeyStore,
+  type GitHubAuthClient,
+} from "./auth/index.js";
+import type { HibernatableSocketLike, Interest, SocketAttachment } from "./do/index.js";
+import {
+  LocalGatewayHub,
+  RepoInstallationRegistry,
+  createGatewayHandler,
+} from "./hub-runtime.js";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const SKILL_MD_PATH = resolve(REPO_ROOT, "skills/wfg/SKILL.md");
+const WEBHOOK_SECRET = "seam-e2e-webhook-secret-9876543210";
+const SHA_1 = "1111111111111111111111111111111111111111";
+
+const AuthExchangeBodySchema = z.object({
+  token: z.string().min(1),
+  key: z.object({
+    id: z.string().min(1),
+    ownerLogin: z.string().min(1),
+    allowedRepos: z.array(z.string()),
+    allowedInstallations: z.array(z.number().int().positive()),
+  }),
+});
+
+const VerdictLineSchema = z.object({
+  verdict: z.string(),
+  exitCode: z.number().int(),
+  repo: z.string(),
+  target: z.string(),
+  headSha: z.string().optional(),
+});
+
+const DigestLineSchema = z.object({
+  repo: z.string(),
+  windowStartCursor: z.string().regex(/^seq_\d+$/),
+  windowEndCursor: z.string().regex(/^seq_\d+$/),
+  urgent: z.boolean(),
+  urgentTriggers: z.array(z.string()),
+  droppedCount: z.number().int().nonnegative(),
+  checksSummary: z.object({
+    passedCount: z.number().int().nonnegative(),
+  }),
+  commentSummaries: z.array(
+    z.object({
+      marker: z.string().optional(),
+      editCount: z.number().int().nonnegative(),
+    }),
+  ),
+});
+
+interface RunningProcess {
+  readonly child: ChildProcess;
+  readonly stdout: () => string;
+  readonly stderr: () => string;
+  readonly waitForExit: (timeoutMs?: number) => Promise<number | null>;
+  readonly exited: () => boolean;
+}
+
+interface ArmedWaiter {
+  readonly predicate: (interests: readonly Interest[]) => boolean;
+  readonly resolve: () => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+function locateWfgBinary(): string {
+  const debugPath = resolve(REPO_ROOT, "cli/target/debug/wfg");
+  const releasePath = resolve(REPO_ROOT, "cli/target/release/wfg");
+  if (existsSync(debugPath)) {
+    return debugPath;
+  }
+  if (existsSync(releasePath)) {
+    return releasePath;
+  }
+  execFileSync("cargo", ["build", "--manifest-path", resolve(REPO_ROOT, "cli/Cargo.toml")], {
+    stdio: "inherit",
+  });
+  if (!existsSync(debugPath)) {
+    throw new Error(`Expected compiled wfg binary at ${debugPath}`);
+  }
+  return debugPath;
+}
+
+function buildIsolatedEnv(rootDir: string): NodeJS.ProcessEnv {
+  const home = join(rootDir, "home");
+  const xdgConfig = join(rootDir, "xdg-config");
+  const xdgRuntime = join(rootDir, "xdg-runtime");
+  execFileSync("mkdir", ["-p", "-m", "700", home, xdgConfig, xdgRuntime]);
+  chmodSync(xdgRuntime, 0o700);
+
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === "HTTP_PROXY" ||
+      upper === "HTTPS_PROXY" ||
+      upper === "ALL_PROXY" ||
+      upper === "WFG_API_KEY" ||
+      upper === "WFG_GATEWAY_URL"
+    ) {
+      continue;
+    }
+    cleanEnv[key] = value;
+  }
+  cleanEnv["HOME"] = home;
+  cleanEnv["XDG_CONFIG_HOME"] = xdgConfig;
+  cleanEnv["XDG_RUNTIME_DIR"] = xdgRuntime;
+  cleanEnv["NO_PROXY"] = "127.0.0.1,localhost";
+  cleanEnv["no_proxy"] = "127.0.0.1,localhost";
+  return cleanEnv;
+}
+
+async function readNodeRequestBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    if (Buffer.isBuffer(chunk)) {
+      chunks.push(chunk);
+    } else if (typeof chunk === "string") {
+      chunks.push(Buffer.from(chunk, "utf8"));
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+function toWebHeaders(req: IncomingMessage): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (typeof value === "string") {
+      headers.set(key, value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    }
+  }
+  return headers;
+}
+
+function writeWebResponse(res: ServerResponse, webResp: Response): Promise<void> {
+  return webResp.arrayBuffer().then((buf) => {
+    res.statusCode = webResp.status;
+    webResp.headers.forEach((value, key) => {
+      res.setHeader(key, value);
+    });
+    res.end(Buffer.from(buf));
+  });
+}
+
+function wrapWsSocket(ws: WebSocket, log?: string[]): HibernatableSocketLike {
+  let attachment: unknown = null;
+  return {
+    send(message: string): void {
+      log?.push(`S->C: ${message}`);
+      if (ws.readyState === ws.OPEN) {
+        ws.send(message);
+      }
+    },
+    close(code?: number, reason?: string): void {
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+        ws.close(code, reason);
+      }
+    },
+    serializeAttachment(next: SocketAttachment): void {
+      attachment = next;
+    },
+    deserializeAttachment(): unknown {
+      return attachment;
+    },
+  };
+}
+
+function signWebhookPayload(secret: string, rawBody: string): string {
+  const digest = createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
+  return `sha256=${digest}`;
+}
+
+async function sendSignedWebhook(
+  baseUrl: string,
+  event: string,
+  deliveryId: string,
+  payload: unknown,
+): Promise<Response> {
+  const rawBody = JSON.stringify(payload);
+  const signature = signWebhookPayload(WEBHOOK_SECRET, rawBody);
+  return fetch(`${baseUrl}/webhooks/github`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-GitHub-Event": event,
+      "X-GitHub-Delivery": deliveryId,
+      "X-Hub-Signature-256": signature,
+    },
+    body: rawBody,
+  });
+}
+
+describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
+  let wfgBin = "";
+  let tempRoot = "";
+  let childEnv: NodeJS.ProcessEnv = {};
+  let server: Server | null = null;
+  let wss: WebSocketServer | null = null;
+  let baseUrl = "";
+  let activeWsClients = new Set<WebSocket>();
+  let spawnedProcesses: RunningProcess[] = [];
+  let armedWaiters: ArmedWaiter[] = [];
+  let armedHistory: (readonly Interest[])[] = [];
+  let muxStarted = false;
+  let nextSocketSeq = 1;
+  let hub: LocalGatewayHub;
+  let installationRegistry: RepoInstallationRegistry;
+  let keyStore: InMemoryMachineKeyStore;
+  let wsDebugLog: string[] = [];
+
+  function spawnWfg(args: readonly string[], stdinData?: string): RunningProcess {
+    const child = spawn(wfgBin, args, {
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let outBuf = "";
+    let errBuf = "";
+    let isExited = false;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      outBuf += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      errBuf += chunk;
+    });
+    const exitPromise = new Promise<number | null>((resolveExit) => {
+      child.once("exit", (code) => {
+        isExited = true;
+        resolveExit(code);
+      });
+      child.once("error", () => {
+        isExited = true;
+        resolveExit(null);
+      });
+    });
+
+    if (stdinData !== undefined) {
+      child.stdin.write(stdinData);
+      child.stdin.end();
+    } else {
+      child.stdin.end();
+    }
+
+    const handle: RunningProcess = {
+      child,
+      stdout: () => outBuf,
+      stderr: () => errBuf,
+      exited: () => isExited,
+      waitForExit: async (timeoutMs: number = 25_000) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<number | null>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `wfg ${args.join(" ")} timed out after ${String(timeoutMs)}ms (stderr=${errBuf})`,
+                ),
+              );
+            }, timeoutMs);
+          });
+          return await Promise.race([exitPromise, timeoutPromise]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+      },
+    };
+    spawnedProcesses.push(handle);
+    return handle;
+  }
+
+  function waitForArmed(
+    predicate: (interests: readonly Interest[]) => boolean,
+    timeoutMs: number = 15_000,
+  ): Promise<void> {
+    if (armedHistory.some((interests) => predicate(interests))) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        armedWaiters = armedWaiters.filter((entry) => entry.timer !== timer);
+        const procDiag = spawnedProcesses
+          .map((p) => `[out=${p.stdout().trim()} err=${p.stderr().trim()}]`)
+          .join(" ");
+        rejectWait(
+          new Error(
+            `Timed out waiting for WebSocket interest arming | wsLog=${wsDebugLog.join(" ; ")} | procs=${procDiag}`,
+          ),
+        );
+      }, timeoutMs);
+      armedWaiters.push({
+        predicate,
+        resolve: resolveWait,
+        reject: rejectWait,
+        timer,
+      });
+    });
+  }
+
+  async function terminateProcess(proc: RunningProcess): Promise<void> {
+    if (proc.exited()) {
+      return;
+    }
+    proc.child.kill("SIGTERM");
+    try {
+      await proc.waitForExit(2_000);
+    } catch {
+      if (!proc.exited()) {
+        proc.child.kill("SIGKILL");
+        await proc.waitForExit(2_000).catch(() => undefined);
+      }
+    }
+  }
+
+  beforeAll(async () => {
+    wfgBin = locateWfgBinary();
+    tempRoot = mkdtempSync(join(tmpdir(), "wfg-seam-e2e-"));
+    childEnv = buildIsolatedEnv(tempRoot);
+
+    keyStore = new InMemoryMachineKeyStore();
+    installationRegistry = new RepoInstallationRegistry();
+    hub = new LocalGatewayHub(installationRegistry, {
+      onInterestArmed: (_socketId, _ids, interests) => {
+        armedHistory.push(interests);
+        const remaining: ArmedWaiter[] = [];
+        for (const waiter of armedWaiters) {
+          if (waiter.predicate(interests)) {
+            clearTimeout(waiter.timer);
+            waiter.resolve();
+          } else {
+            remaining.push(waiter);
+          }
+        }
+        armedWaiters = remaining;
+      },
+    });
+
+    const github: GitHubAuthClient = {
+      getAuthenticatedUser: async (token) => {
+        if (token !== "ghu_seam_e2e_valid_token_001") {
+          throw new Error("unauthorized");
+        }
+        return { id: 1001, login: "octocat" };
+      },
+      listUserInstallations: async () => ({
+        total_count: 1,
+        installations: [{ id: 101, account: { login: "acme" } }],
+      }),
+      listInstallationRepositories: async (_token, installationId) => {
+        if (installationId !== 101) {
+          return { total_count: 0, repositories: [] };
+        }
+        return {
+          total_count: 1,
+          repositories: [{ id: 501, full_name: "acme/app" }],
+        };
+      },
+    };
+
+    const socketAuthByRequest = new WeakMap<
+      Request,
+      {
+        readonly ownerUserId: number;
+        readonly record: Parameters<LocalGatewayHub["attachSocket"]>[2];
+      }
+    >();
+
+    const gatewayHandler = createGatewayHandler({
+      webhookSecret: WEBHOOK_SECRET,
+      keyStore,
+      installationRegistry,
+      github,
+      dispatchWebhook: async (repo, record, nowMs) => {
+        const res = await hub.ingestWebhook(repo, record, nowMs);
+        return {
+          seq: res.outcome.appendResult.event.seq,
+          cursor: res.outcome.appendResult.cursor,
+          deduplicated: res.outcome.appendResult.deduplicated,
+        };
+      },
+      queryRepoState: async (repo, target, nowMs) => hub.queryState(repo, target, nowMs),
+      handleWebSocketUpgrade: async (request, record) => {
+        socketAuthByRequest.set(request, {
+          ownerUserId: record.ownerUserId,
+          record,
+        });
+        // Node undici forbids status 101 on Response; return 200 with upgrade marker header.
+        return new Response(null, {
+          status: 200,
+          headers: { "X-Wfg-Upgrade-Accepted": "1" },
+        });
+      },
+    });
+
+    wss = new WebSocketServer({ noServer: true });
+    server = createServer((req, res) => {
+      void (async () => {
+        const addr = server?.address();
+        const port = addr !== null && typeof addr === "object" ? addr.port : 0;
+        const fullUrl = `http://127.0.0.1:${String(port)}${req.url ?? "/"}`;
+        const method = req.method ?? "GET";
+        const body =
+          method === "GET" || method === "HEAD" ? undefined : await readNodeRequestBody(req);
+        const init: RequestInit = {
+          method,
+          headers: toWebHeaders(req),
+          ...(body !== undefined ? { body: new Uint8Array(body) } : {}),
+        };
+        const webResp = await gatewayHandler(new Request(fullUrl, init));
+        await writeWebResponse(res, webResp);
+      })().catch((err: unknown) => {
+        res.statusCode = 500;
+        res.end(err instanceof Error ? err.message : "internal error");
+      });
+    });
+
+    server.on("upgrade", (req, socket, head) => {
+      void (async () => {
+        const addr = server?.address();
+        const port = addr !== null && typeof addr === "object" ? addr.port : 0;
+        const fullUrl = `http://127.0.0.1:${String(port)}${req.url ?? "/"}`;
+        const webReq = new Request(fullUrl, {
+          method: "GET",
+          headers: toWebHeaders(req),
+        });
+        const checkResp = await gatewayHandler(webReq);
+        if (checkResp.headers.get("X-Wfg-Upgrade-Accepted") !== "1" && checkResp.status !== 101) {
+          socket.write(
+            `HTTP/1.1 ${String(checkResp.status)} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+          );
+          socket.destroy();
+          return;
+        }
+        const authInfo = socketAuthByRequest.get(webReq);
+        if (authInfo === undefined || wss === null) {
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          activeWsClients.add(ws);
+          const socketId = `sock_${String(nextSocketSeq)}`;
+          nextSocketSeq += 1;
+          const wrapped = wrapWsSocket(ws, wsDebugLog);
+          const attachPromise = hub.attachSocket(
+            wrapped,
+            {
+              socketId,
+              principalId: `user:${String(authInfo.ownerUserId)}`,
+            },
+            authInfo.record,
+          );
+          ws.on("message", (data) => {
+            void attachPromise.then(() => {
+              const raw =
+                typeof data === "string"
+                  ? data
+                  : Buffer.isBuffer(data)
+                    ? data.toString("utf8")
+                    : String(data);
+              wsDebugLog.push(`C->S: ${raw}`);
+              return hub.handleClientMessage(wrapped, raw);
+            });
+          });
+          ws.on("close", () => {
+            activeWsClients.delete(ws);
+            hub.detachSocket(wrapped, socketId);
+          });
+        });
+      })().catch((err: unknown) => {
+        wsDebugLog.push(`UPGRADE_ERR: ${err instanceof Error ? err.message : String(err)}`);
+        socket.destroy();
+      });
+    });
+
+    await new Promise<void>((resolveListen) => {
+      server?.listen(0, "127.0.0.1", () => resolveListen());
+    });
+    const addr = server.address();
+    if (addr === null || typeof addr !== "object") {
+      throw new Error("Failed to bind ephemeral loopback server");
+    }
+    const info: AddressInfo = addr;
+    baseUrl = `http://127.0.0.1:${String(info.port)}`;
+  }, 120_000);
+
+  afterEach(() => {
+    armedHistory = [];
+    for (const waiter of armedWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("test ended before interest armed"));
+    }
+    armedWaiters = [];
+  });
+
+  afterAll(async () => {
+    if (muxStarted) {
+      const stopProc = spawnWfg(["mux", "stop"]);
+      await stopProc.waitForExit(5_000).catch(() => undefined);
+    }
+    for (const proc of spawnedProcesses) {
+      await terminateProcess(proc);
+    }
+    spawnedProcesses = [];
+    for (const ws of activeWsClients) {
+      try {
+        ws.close();
+      } catch {
+        // already closed
+      }
+    }
+    activeWsClients.clear();
+    if (wss !== null) {
+      await new Promise<void>((resolveClose) => wss?.close(() => resolveClose()));
+      wss = null;
+    }
+    if (server !== null) {
+      await new Promise<void>((resolveClose) => server?.close(() => resolveClose()));
+      server = null;
+    }
+    if (tempRoot.length > 0) {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("exchanges GitHub token, runs wfg setup, waits across Startup Gap + Commit-Status Hold, coalesces digest watch, and isolates repo scope", async () => {
+    // 1. Auth exchange & wfg setup
+    const exchangeRes = await fetch(`${baseUrl}/v1/auth/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        githubAccessToken: "ghu_seam_e2e_valid_token_001",
+        label: "seam-e2e-cli",
+      }),
+    });
+    expect(exchangeRes.status).toBe(201);
+    const exchanged = AuthExchangeBodySchema.parse(await exchangeRes.json());
+    expect(exchanged.token.startsWith("wfg_")).toBe(true);
+    expect(exchanged.key.allowedRepos).toEqual(["acme/app"]);
+
+    const setupProc = spawnWfg(
+      [
+        "setup",
+        "--gateway-url",
+        baseUrl,
+        "--non-interactive",
+        "--api-key-stdin",
+        "--json",
+      ],
+      `${exchanged.token}\n`,
+    );
+    const setupCode = await setupProc.waitForExit(15_000);
+    expect(setupCode, `setup stderr=${setupProc.stderr()}`).toBe(0);
+
+    const xdgConfig = childEnv["XDG_CONFIG_HOME"] ?? "";
+    const homeDir = childEnv["HOME"] ?? "";
+    const credsDir = join(xdgConfig, "wfg");
+    const credsFile = join(credsDir, "credentials.json");
+    expect(statSync(credsDir).mode & 0o777).toBe(0o700);
+    expect(statSync(credsFile).mode & 0o777).toBe(0o600);
+
+    const expectedSkill = readFileSync(SKILL_MD_PATH, "utf8");
+    const agentsSkill = readFileSync(join(homeDir, ".agents/skills/wfg/SKILL.md"), "utf8");
+    const claudeSkill = readFileSync(join(homeDir, ".claude/skills/wfg/SKILL.md"), "utf8");
+    expect(agentsSkill).toBe(expectedSkill);
+    expect(claudeSkill).toBe(expectedSkill);
+
+    const keysRes = await fetch(`${baseUrl}/v1/keys`, {
+      headers: { Authorization: `Bearer ${exchanged.token}` },
+    });
+    expect(keysRes.status).toBe(200);
+    const keysText = await keysRes.text();
+    expect(keysText).not.toContain("tokenHash");
+
+    const allowedStateRes = await fetch(`${baseUrl}/v1/state?repo=acme/app`, {
+      headers: { Authorization: `Bearer ${exchanged.token}` },
+    });
+    expect(allowedStateRes.status).toBe(200);
+
+    const forbiddenStateRes = await fetch(`${baseUrl}/v1/state?repo=other/secret-repo`, {
+      headers: { Authorization: `Bearer ${exchanged.token}` },
+    });
+    expect(forbiddenStateRes.status).toBe(403);
+
+    // 2. Start local wfg-mux daemon and test one-shot wait across Startup Gap + Commit-Status Hold
+    const muxProc = spawnWfg(["mux", "start"]);
+    muxStarted = true;
+    const statusDeadline = Date.now() + 10_000;
+    let muxReady = false;
+    while (Date.now() < statusDeadline) {
+      const statusCheck = spawnWfg(["mux", "status", "--json"]);
+      const statusCode = await statusCheck.waitForExit(5_000);
+      if (statusCode === 0) {
+        muxReady = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(muxReady, `mux stderr=${muxProc.stderr()}`).toBe(true);
+
+    const prOpenRes = await sendSignedWebhook(baseUrl, "pull_request", "del-pr42-open", {
+      action: "opened",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "octocat", type: "User" },
+      pull_request: {
+        number: 42,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: true,
+        head: { sha: SHA_1, ref: "feat/seam" },
+        base: { ref: "main" },
+        labels: [],
+        updated_at: new Date().toISOString(),
+        html_url: "https://github.com/acme/app/pull/42",
+      },
+    });
+    expect(prOpenRes.status).toBe(202);
+
+    const prWaitProc = spawnWfg([
+      "pr",
+      "42",
+      "ready",
+      "--repo",
+      "acme/app",
+      "--timeout",
+      "30s",
+      "--json",
+    ]);
+    await waitForArmed((interests) =>
+      interests.some(
+        (item) => item.repo === "acme/app" && item.waitTarget?.kind === "pr_ready",
+      ),
+    );
+
+    // Send in_progress check_run + failing commit status -> must stay pending (Commit-Status Hold)
+    await sendSignedWebhook(baseUrl, "check_run", "del-ci-prog", {
+      action: "in_progress",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 7001,
+        name: "CI / test",
+        head_sha: SHA_1,
+        status: "in_progress",
+        conclusion: null,
+        updated_at: new Date().toISOString(),
+        pull_requests: [{ number: 42 }],
+      },
+    });
+    await sendSignedWebhook(baseUrl, "status", "del-st-fail", {
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "preview[bot]", type: "Bot" },
+      sha: SHA_1,
+      context: "deploy/preview",
+      state: "failure",
+      updated_at: new Date().toISOString(),
+    });
+
+    const holdTarget = encodeURIComponent(JSON.stringify({ kind: "pr_ready", prNumber: 42 }));
+    const holdStateRes = await fetch(
+      `${baseUrl}/v1/state?repo=acme/app&target=${holdTarget}`,
+      { headers: { Authorization: `Bearer ${exchanged.token}` } },
+    );
+    expect(holdStateRes.status).toBe(200);
+    const holdStateJson: unknown = await holdStateRes.json();
+    const holdEval = z
+      .object({
+        evaluation: z.object({
+          status: z.string(),
+          reason: z.string().optional(),
+        }),
+      })
+      .parse(holdStateJson);
+    expect(holdEval.evaluation.status).toBe("pending");
+    expect(prWaitProc.exited()).toBe(false);
+
+    // Resolve commit status to success while CI check is still in progress, then finish CI -> READY immediately
+    await sendSignedWebhook(baseUrl, "status", "del-st-ok", {
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "preview[bot]", type: "Bot" },
+      sha: SHA_1,
+      context: "deploy/preview",
+      state: "success",
+      updated_at: new Date().toISOString(),
+    });
+    expect(prWaitProc.exited()).toBe(false);
+    await sendSignedWebhook(baseUrl, "check_run", "del-ci-ok", {
+      action: "completed",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 7001,
+        name: "CI / test",
+        head_sha: SHA_1,
+        status: "completed",
+        conclusion: "success",
+        updated_at: new Date().toISOString(),
+        pull_requests: [{ number: 42 }],
+      },
+    });
+
+    const prExitCode = await prWaitProc.waitForExit(15_000);
+    expect(prExitCode, `pr wait stderr=${prWaitProc.stderr()}`).toBe(0);
+    const prLines = prWaitProc
+      .stdout()
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(prLines.length).toBe(1);
+    const verdict = VerdictLineSchema.parse(JSON.parse(prLines[0] ?? "{}"));
+    expect(verdict.verdict).toBe("READY");
+    expect(verdict.exitCode).toBe(0);
+    expect(verdict.repo).toBe("acme/app");
+    expect(verdict.target).toBe("pr#42");
+    expect(verdict.headSha).toBe(SHA_1);
+
+    // 3. Continuous coalesced digest watch
+    armedHistory = [];
+    const watchProc = spawnWfg([
+      "watch",
+      "--repo",
+      "acme/app",
+      "--urgent-on",
+      "pr.conflicting",
+      "--exit-on-batch",
+      "--timeout",
+      "30s",
+      "--json",
+    ]);
+    await waitForArmed((interests) =>
+      interests.some(
+        (item) =>
+          item.repo === "acme/app" &&
+          item.mode === "digest" &&
+          item.urgentOn.includes("pr.conflicting"),
+      ),
+    );
+
+    const nowIso = new Date().toISOString();
+    await sendSignedWebhook(baseUrl, "check_run", "del-linux-q", {
+      action: "queued",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 8001,
+        name: "matrix/linux",
+        head_sha: SHA_1,
+        status: "queued",
+        conclusion: null,
+        updated_at: nowIso,
+        pull_requests: [{ number: 42 }],
+      },
+    });
+    await sendSignedWebhook(baseUrl, "check_run", "del-linux-ip", {
+      action: "in_progress",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 8001,
+        name: "matrix/linux",
+        head_sha: SHA_1,
+        status: "in_progress",
+        conclusion: null,
+        updated_at: nowIso,
+        pull_requests: [{ number: 42 }],
+      },
+    });
+    await sendSignedWebhook(baseUrl, "check_run", "del-linux-ok", {
+      action: "completed",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 8001,
+        name: "matrix/linux",
+        head_sha: SHA_1,
+        status: "completed",
+        conclusion: "success",
+        updated_at: nowIso,
+        pull_requests: [{ number: 42 }],
+      },
+    });
+    await sendSignedWebhook(baseUrl, "check_run", "del-mac-ip", {
+      action: "in_progress",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 8002,
+        name: "matrix/macos",
+        head_sha: SHA_1,
+        status: "in_progress",
+        conclusion: null,
+        updated_at: nowIso,
+        pull_requests: [{ number: 42 }],
+      },
+    });
+    await sendSignedWebhook(baseUrl, "check_run", "del-mac-ok", {
+      action: "completed",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "github-actions[bot]", type: "Bot" },
+      check_run: {
+        id: 8002,
+        name: "matrix/macos",
+        head_sha: SHA_1,
+        status: "completed",
+        conclusion: "success",
+        updated_at: nowIso,
+        pull_requests: [{ number: 42 }],
+      },
+    });
+
+    const commentActions: readonly string[] = ["created", "edited", "edited"];
+    for (let i = 0; i < commentActions.length; i += 1) {
+      await sendSignedWebhook(baseUrl, "issue_comment", `del-cov-${String(i)}`, {
+        action: commentActions[i],
+        installation: { id: 101 },
+        repository: { full_name: "acme/app" },
+        sender: { login: "coverage[bot]", type: "Bot" },
+        issue: {
+          number: 42,
+          pull_request: { url: "https://api.github.com/repos/acme/app/pulls/42" },
+        },
+        comment: {
+          id: 99001,
+          user: { login: "coverage[bot]", type: "Bot" },
+          created_at: nowIso,
+          updated_at: nowIso,
+          body: "<!-- coverage-bot -->\nCoverage: 92%",
+          html_url: "https://github.com/acme/app/pull/42#issuecomment-99001",
+        },
+      });
+    }
+
+    expect(watchProc.exited()).toBe(false);
+
+    // Trigger urgent pr.conflicting flush
+    await sendSignedWebhook(baseUrl, "pull_request", "del-pr42-conflict", {
+      action: "edited",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "octocat", type: "User" },
+      pull_request: {
+        number: 42,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: false,
+        head: { sha: SHA_1, ref: "feat/seam" },
+        base: { ref: "main" },
+        labels: [],
+        updated_at: nowIso,
+        html_url: "https://github.com/acme/app/pull/42",
+      },
+    });
+
+    const watchExitCode = await watchProc.waitForExit(15_000);
+    expect(watchExitCode, `watch stderr=${watchProc.stderr()}`).toBe(0);
+    const watchLines = watchProc
+      .stdout()
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(watchLines.length).toBe(1);
+    const batch = DigestLineSchema.parse(JSON.parse(watchLines[0] ?? "{}"));
+    expect(batch.urgent).toBe(true);
+    expect(batch.urgentTriggers).toContain("pr.conflicting");
+    expect(batch.droppedCount).toBeGreaterThan(0);
+    expect(batch.checksSummary.passedCount).toBeGreaterThanOrEqual(2);
+    expect(
+      batch.commentSummaries.some(
+        (entry) => entry.marker === "coverage-bot" && entry.editCount >= 2,
+      ),
+    ).toBe(true);
+
+    // 4. Repo scope isolation
+    const isolatedProc = spawnWfg([
+      "pr",
+      "1",
+      "ready",
+      "--repo",
+      "other/secret-repo",
+      "--timeout",
+      "15s",
+      "--json",
+    ]);
+    const isolatedExitCode = await isolatedProc.waitForExit(15_000);
+    expect(isolatedExitCode, `isolated stderr=${isolatedProc.stderr()}`).toBe(6);
+    const isolatedLines = isolatedProc
+      .stdout()
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(isolatedLines.length).toBe(1);
+    const isolatedVerdict = VerdictLineSchema.parse(JSON.parse(isolatedLines[0] ?? "{}"));
+    expect(isolatedVerdict.verdict).toBe("UNAVAILABLE");
+    expect(isolatedVerdict.exitCode).toBe(6);
+  }, 120_000);
+});
