@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Self-Hosting — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="Self-host wait-for-git on Cloudflare Workers and RepoHub SQLite Durable Objects with Official App Relay or 2-click Sovereign App."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/docs/self-hosting/" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="alternate" type="text/markdown" href="/docs/self-hosting.md" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="meta-bar">
+        <span>Self-Hosting</span>
+        <a href="/docs/self-hosting.md">Markdown</a>
+      </div>
+      <nav class="doc-nav" aria-label="Documentation sections">
+        <a href="/docs/">Overview</a>
+        <a href="/docs/setup/">Setup</a>
+        <a href="/docs/cli/">CLI</a>
+        <a href="/docs/continuous-watch/">Continuous Watch</a>
+        <a href="/docs/self-hosting/" aria-current="page">Self-Hosting</a>
+        <a href="/docs/security/">Security</a>
+      </nav>
+
+      <h1>Self-Hosting</h1>
+      <p class="lead">
+        <code>wait-for-git</code> runs cleanly on your own Cloudflare account with
+        OpenTofu-managed infrastructure.
+      </p>
+
+      <h2>Hosted vs Self-Hosted Modes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mode</th>
+              <th>Webhook Ingress</th>
+              <th>Setup Command</th>
+              <th>Data Boundary</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Hosted (<code>waitforgit.dev</code>)</td>
+              <td>Managed Gateway and RepoHub</td>
+              <td><code>wfg setup</code></td>
+              <td>Operated by <code>waitforgit.dev</code></td>
+            </tr>
+            <tr>
+              <td>Official App Relay</td>
+              <td>Official GitHub App verifies signatures and statelessly forwards signed payloads to your domain-verified Gateway</td>
+              <td><code>wfg setup --self-hosted</code></td>
+              <td>Event history lives in your own RepoHub SQLite Durable Object</td>
+            </tr>
+            <tr>
+              <td>Sovereign App</td>
+              <td>Your private GitHub App sends webhooks directly from GitHub to your Gateway</td>
+              <td><code>wfg setup --self-hosted --own-app</code></td>
+              <td>Zero-transit sovereign isolation</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Official App Relay</h2>
+      <p>
+        With <strong>Official App Relay</strong>, you avoid registering and maintaining your own
+        GitHub App. The official GitHub App verifies incoming GitHub webhook signatures and
+        statelessly forwards the signed payload to your domain-verified self-hosted Gateway up to
+        the configured monthly delivery allowance. Hostname validation blocks loopback, private,
+        link-local, and metadata addresses to guard against SSRF.
+      </p>
+
+      <h2>2-Click Sovereign App</h2>
+      <pre><code>wfg setup --self-hosted --own-app</code></pre>
+      <p>
+        This uses GitHub's 2-click App Manifest flow to register a private
+        <strong>Sovereign App</strong> (<code>public: false</code>) pointing its webhook URL
+        directly to <code>https://&lt;your-gateway&gt;/webhooks/github</code>. The generated
+        manifest requests only read-only permissions and explicitly excludes
+        <code>contents</code> access and all write permissions.
+      </p>
+
+      <h2>Stack Overview</h2>
+      <ul>
+        <li>
+          <strong>Cloudflare Workers Gateway</strong>: Native V8 TypeScript entry point handling
+          webhook HMAC verification, <code>wfg_</code> Machine Key authentication, OAuth exchange,
+          and routing.
+        </li>
+        <li>
+          <strong>RepoHub SQLite Durable Objects (<code>RepoHubDO</code>)</strong>: Repository- or
+          installation-scoped Durable Objects storing a bounded 24-hour normalized event ring
+          buffer, evaluating wait predicates, coalescing Digest Windows, and pushing updates over
+          Hibernatable WebSockets.
+        </li>
+        <li>
+          <strong>OpenTofu WAF and Route Parity</strong>: Provisions Workers, Durable Objects,
+          disabled <code>workers_dev</code> and <code>preview_urls</code>, Cloudflare Access admin
+          protection, and Zone WAF allowlists derived from <code>gateway/src/routes.ts</code> so
+          unknown paths drop at the Cloudflare edge before invoking metered Workers.
+        </li>
+      </ul>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
