@@ -10,13 +10,17 @@
       {
         "name": "REPO_HUB",
         "class_name": "RepoHubDO"
+      },
+      {
+        "name": "CONTROL_PLANE",
+        "class_name": "ControlPlaneDO"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["RepoHubDO"]
+      "new_sqlite_classes": ["RepoHubDO", "ControlPlaneDO"]
     }
   ]
 }

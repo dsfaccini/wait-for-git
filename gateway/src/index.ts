@@ -2,6 +2,7 @@ import { PredicateEvaluationSchema, WaitTargetSchema } from "@wfg/protocol";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
+  sha256Hex,
   type MachineKeyRecord,
   type MachineKeyStore,
 } from "./auth/index.js";
@@ -31,7 +32,15 @@ import {
   type RepoStateQueryResult,
   type WebhookDispatchResult,
 } from "./hub-runtime.js";
+import {
+  ControlPlaneDO,
+  RemoteControlPlaneClient,
+  forwardOfficialAppRelay,
+} from "./registry/index.js";
+import type { SsrfGuardOptions } from "./relay/index.js";
 import type { NormalizedWebhookRecord } from "./webhooks/index.js";
+
+export { ControlPlaneDO };
 
 export interface RepoHubStub {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -43,7 +52,46 @@ export interface RepoHubBinding {
 
 export interface Env {
   readonly REPO_HUB: RepoHubBinding;
+  readonly CONTROL_PLANE?: RepoHubBinding;
   readonly GITHUB_WEBHOOK_SECRET?: string;
+  readonly RELAY_SIGNING_SECRET?: string;
+  readonly RELAY_DEFAULT_MONTHLY_LIMIT?: string;
+}
+
+export interface WorkerFetchOptions {
+  readonly relayFetchImpl?: typeof fetch;
+  readonly relaySsrfOptions?: SsrfGuardOptions;
+  readonly nowMs?: () => number;
+}
+
+const DEFAULT_RELAY_MONTHLY_LIMIT = 10_000;
+
+function parseMonthlyRelayLimit(raw: string | undefined): number {
+  if (raw === undefined) {
+    return DEFAULT_RELAY_MONTHLY_LIMIT;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return DEFAULT_RELAY_MONTHLY_LIMIT;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return DEFAULT_RELAY_MONTHLY_LIMIT;
+  }
+  return parsed;
+}
+
+export async function buildRelayTargetId(
+  ownerUserId: number,
+  host: string,
+  repo: string | undefined,
+  installationId: number | undefined,
+): Promise<string> {
+  const normalizedHost = host.trim().toLowerCase().replace(/\.+$/, "");
+  const digest = await sha256Hex(
+    JSON.stringify([ownerUserId, normalizedHost, repo ?? null, installationId ?? null]),
+  );
+  return `relay_${digest}`;
 }
 
 const DoWebhookBodySchema = z.object({
@@ -355,16 +403,117 @@ export class RepoHubDO implements DurableObject {
   }
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+export function createWorkerFetch(
+  options: WorkerFetchOptions = {},
+): (request: Request, env: Env) => Promise<Response> {
+  const nowMsFn = options.nowMs ?? (() => Date.now());
+
+  return async (request: Request, env: Env): Promise<Response> => {
+    const controlPlane =
+      env.CONTROL_PLANE !== undefined
+        ? new RemoteControlPlaneClient(env.CONTROL_PLANE.getByName("global"))
+        : undefined;
+
     const handler = createGatewayHandler({
       ...(env.GITHUB_WEBHOOK_SECRET !== undefined
         ? { webhookSecret: env.GITHUB_WEBHOOK_SECRET }
         : {}),
-      keyStore: sharedKeyStore,
+      keyStore: controlPlane ?? sharedKeyStore,
       installationRegistry: sharedInstallationRegistry,
-      ...(sharedOAuthChallenges !== undefined ? { oauthChallenges: sharedOAuthChallenges } : {}),
-      ...(sharedRelayChallenges !== undefined ? { relayChallenges: sharedRelayChallenges } : {}),
+      ...(controlPlane !== undefined ? { installationStore: controlPlane } : {}),
+      ...(controlPlane !== undefined
+        ? { oauthChallenges: controlPlane }
+        : sharedOAuthChallenges !== undefined
+          ? { oauthChallenges: sharedOAuthChallenges }
+          : {}),
+      ...(controlPlane !== undefined
+        ? { relayChallenges: controlPlane }
+        : sharedRelayChallenges !== undefined
+          ? { relayChallenges: sharedRelayChallenges }
+          : {}),
+      ...(options.relayFetchImpl !== undefined ? { relayFetchImpl: options.relayFetchImpl } : {}),
+      ...(options.relaySsrfOptions !== undefined
+        ? { relaySsrfOptions: options.relaySsrfOptions }
+        : {}),
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      ...(controlPlane !== undefined
+        ? {
+            onRelayVerified: async (ctx) => {
+              const monthlyLimit = parseMonthlyRelayLimit(env.RELAY_DEFAULT_MONTHLY_LIMIT);
+              for (const scope of ctx.resolvedScopes) {
+                const targetId = await buildRelayTargetId(
+                  ctx.record.ownerUserId,
+                  ctx.host,
+                  scope.repo,
+                  scope.installationId,
+                );
+                await controlPlane.upsertRelayTarget({
+                  targetId,
+                  ownerUserId: ctx.record.ownerUserId,
+                  ...(scope.repo !== undefined ? { repo: scope.repo } : {}),
+                  ...(scope.installationId !== undefined
+                    ? { installationId: scope.installationId }
+                    : {}),
+                  targetUrl: ctx.targetUrl,
+                  verifiedHost: ctx.host,
+                  monthlyLimit,
+                  verifiedAt: ctx.nowIso,
+                  updatedAt: ctx.nowIso,
+                  enabled: true,
+                });
+              }
+            },
+            onWebhookRelay: async (ctx) => {
+              if (
+                env.RELAY_SIGNING_SECRET === undefined ||
+                env.RELAY_SIGNING_SECRET.length === 0
+              ) {
+                return;
+              }
+              try {
+                const targets = await controlPlane.lookupRelayTargets({
+                  repo: ctx.repo,
+                  ...(ctx.installationId !== undefined
+                    ? { installationId: ctx.installationId }
+                    : {}),
+                });
+                if (targets.length === 0) {
+                  return;
+                }
+                await forwardOfficialAppRelay(
+                  {
+                    targets,
+                    rawBody: ctx.rawBody,
+                    relaySecret: env.RELAY_SIGNING_SECRET,
+                    githubSignature256: ctx.signature256,
+                    githubEvent: ctx.event,
+                    githubDelivery: ctx.deliveryId,
+                    nowMs: nowMsFn(),
+                  },
+                  {
+                    checkRelayCircuit: (targetId, ts) =>
+                      controlPlane.checkRelayCircuit(targetId, ts),
+                    consumeRelayQuota: (targetId, limit, ts) =>
+                      controlPlane.consumeRelayQuota(targetId, limit, ts),
+                    recordRelaySuccess: (targetId) => controlPlane.recordRelaySuccess(targetId),
+                    recordRelayProbeSettled: (targetId) =>
+                      controlPlane.recordRelayProbeSettled(targetId),
+                    recordRelayFailure: (targetId, ts) =>
+                      controlPlane.recordRelayFailure(targetId, ts),
+                    ...(options.relayFetchImpl !== undefined
+                      ? { fetchImpl: options.relayFetchImpl }
+                      : {}),
+                    ...(options.relaySsrfOptions !== undefined
+                      ? { ssrfOptions: options.relaySsrfOptions }
+                      : {}),
+                  },
+                );
+              } catch {
+                // Keep webhook ingestion resilient to downstream relay faults.
+              }
+            },
+          }
+        : {}),
       dispatchWebhook: async (repo, record, nowMs, installationId) => {
         const stub = env.REPO_HUB.getByName(repo);
         const resp = await stub.fetch("https://repo-hub.internal/internal/webhook", {
@@ -427,16 +576,20 @@ export default {
       handleWebSocketUpgrade: async (_req, record) => {
         const hubName = record.allowedRepos[0] ?? `user:${String(record.ownerUserId)}`;
         const stub = env.REPO_HUB.getByName(hubName);
-        const repoInstallations: Record<string, readonly number[]> = {};
-        for (const repo of record.allowedRepos) {
-          const ids = sharedInstallationRegistry.getAll(repo);
-          if (ids.length > 0) {
-            Object.defineProperty(repoInstallations, repo, {
-              value: ids,
-              enumerable: true,
-              configurable: true,
-              writable: true,
-            });
+        let repoInstallations: Record<string, readonly number[]> = {};
+        if (controlPlane !== undefined) {
+          repoInstallations = await controlPlane.getBatch(record.allowedRepos);
+        } else {
+          for (const repo of record.allowedRepos) {
+            const ids = sharedInstallationRegistry.getAll(repo);
+            if (ids.length > 0) {
+              Object.defineProperty(repoInstallations, repo, {
+                value: ids,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
           }
         }
         return stub.fetch("https://repo-hub.internal/internal/connect", {
@@ -456,5 +609,9 @@ export default {
       },
     });
     return handler(request);
-  },
+  };
+}
+
+export default {
+  fetch: createWorkerFetch(),
 };
