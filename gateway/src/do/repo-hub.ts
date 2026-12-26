@@ -1,0 +1,1174 @@
+import { WfgEventSchema, type WfgEvent } from "@wfg/protocol";
+import { z } from "zod";
+import {
+  WakeBudgetTracker,
+  coalesceDigestEvents,
+  matchUrgentTriggers,
+  shouldIgnoreEvent,
+  type DigestBatch,
+} from "./digest-coalescer.js";
+import { isWithinQuietHours, nextActiveAt, parseQuietHours } from "./quiet-hours.js";
+import {
+  DEFAULT_RING_BUFFER_MAX_EVENTS,
+  DEFAULT_RING_BUFFER_TTL_MS,
+  EventRingBuffer,
+  formatSequenceCursor,
+  parseSequenceCursor,
+  type AppendEventResult,
+  type SqlStorageAdapter,
+} from "./ring-buffer.js";
+import {
+  ClientFrameSchema,
+  DEFAULT_MAX_INTERESTS_PER_SOCKET,
+  InterestSchema,
+  MAX_CLIENT_FRAME_BYTES,
+  WS_CLOSE_ROTATE,
+  WS_MAX_AGE_MS,
+  WS_ROTATE_HINT_MS,
+  parseSocketAttachment,
+  serializeSocketAttachment,
+  type Interest,
+  type ServerFrame,
+  type SocketAttachment,
+} from "./ws-protocol.js";
+
+export interface RepoSnapshot {
+  readonly repo: string;
+  readonly seededAtMs: number;
+  readonly headSha?: string;
+  readonly openPrNumbers: readonly number[];
+  readonly metadata?: Readonly<Record<string, string | number | boolean | null>>;
+}
+
+export interface SnapshotSeeder {
+  seed(repo: string): Promise<RepoSnapshot>;
+}
+
+export interface SnapshotSeedCoalescerOptions {
+  readonly cacheTtlMs?: number;
+  readonly nowMs?: () => number;
+}
+
+export class SnapshotSeedCoalescer {
+  private readonly seeder: SnapshotSeeder;
+  private readonly cacheTtlMs: number | null;
+  private readonly nowMs: () => number;
+  private readonly cache = new Map<string, RepoSnapshot>();
+  private readonly inFlight = new Map<string, Promise<RepoSnapshot>>();
+  private readonly generations = new Map<string, number>();
+
+  public constructor(seeder: SnapshotSeeder, options: SnapshotSeedCoalescerOptions = {}) {
+    this.seeder = seeder;
+    this.cacheTtlMs = options.cacheTtlMs ?? null;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  public getCached(repo: string, nowMs: number = this.nowMs()): RepoSnapshot | null {
+    const key = repo.toLowerCase();
+    const cached = this.cache.get(key);
+    if (!cached) {
+      return null;
+    }
+    if (this.cacheTtlMs !== null && nowMs - cached.seededAtMs >= this.cacheTtlMs) {
+      this.cache.delete(key);
+      return null;
+    }
+    return cached;
+  }
+
+  public invalidate(repo: string): void {
+    const key = repo.toLowerCase();
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+    this.cache.delete(key);
+  }
+
+  public seedOnce(repo: string, nowMs: number = this.nowMs()): Promise<RepoSnapshot> {
+    const key = repo.toLowerCase();
+    const cached = this.getCached(key, nowMs);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+
+    const existing = this.inFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const generation = this.generations.get(key) ?? 0;
+    const promise = this.seeder
+      .seed(repo)
+      .then((snapshot) => {
+        if ((this.generations.get(key) ?? 0) === generation) {
+          this.cache.set(key, snapshot);
+        }
+        return snapshot;
+      })
+      .finally(() => {
+        if (this.inFlight.get(key) === promise) {
+          this.inFlight.delete(key);
+        }
+      });
+
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+}
+
+export interface HibernatableSocketLike {
+  send(message: string): void;
+  close(code?: number, reason?: string): void;
+  serializeAttachment(attachment: SocketAttachment): void;
+  deserializeAttachment(): unknown;
+}
+
+export interface SocketRegistry {
+  getWebSockets(): readonly HibernatableSocketLike[];
+}
+
+export interface AlarmScheduler {
+  setAlarm(timestampMs: number): Promise<void>;
+  getAlarm(): Promise<number | null>;
+  deleteAlarm?(): Promise<void>;
+}
+
+export interface RepoHubCoreOptions {
+  readonly ttlMs?: number;
+  readonly maxEvents?: number;
+  readonly maxInterestsPerSocket?: number;
+  readonly seeder?: SnapshotSeeder;
+  readonly snapshotCacheTtlMs?: number;
+  readonly nowMs?: () => number;
+}
+
+export interface AttachSocketOptions {
+  readonly socketId: string;
+  readonly principalId?: string;
+  readonly nowMs?: number;
+}
+
+interface StoredSchedule {
+  readonly subscriptionKey: string;
+  readonly dueAtMs: number;
+  readonly morningDigest: boolean;
+  readonly interest: Interest;
+}
+
+const WakeTimestampsSchema = z.array(z.number().int().nonnegative());
+const utf8Encoder = new TextEncoder();
+
+function buildSubscriptionKey(principalId: string, interestId: string): string {
+  return `${encodeURIComponent(principalId)}::${encodeURIComponent(interestId)}`;
+}
+
+function parseSubscriptionKey(
+  subscriptionKey: string,
+): { readonly principalId: string; readonly interestId: string } | null {
+  const idx = subscriptionKey.indexOf("::");
+  if (idx === -1) {
+    return null;
+  }
+  try {
+    return {
+      principalId: decodeURIComponent(subscriptionKey.slice(0, idx)),
+      interestId: decodeURIComponent(subscriptionKey.slice(idx + 2)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function safeParseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function trySendFrame(socket: HibernatableSocketLike, frame: ServerFrame): boolean {
+  try {
+    socket.send(JSON.stringify(frame));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function deduplicateInterests(interests: readonly Interest[]): Interest[] {
+  const map = new Map<string, Interest>();
+  for (const interest of interests) {
+    map.set(interest.id, interest);
+  }
+  return Array.from(map.values());
+}
+
+function deduplicateEventsBySeq(events: readonly WfgEvent[]): WfgEvent[] {
+  const map = new Map<number, WfgEvent>();
+  for (const event of events) {
+    map.set(event.seq, event);
+  }
+  return Array.from(map.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function matchesInterest(event: WfgEvent, interest: Interest): boolean {
+  if (event.repo.toLowerCase() !== interest.repo.toLowerCase()) {
+    return false;
+  }
+  if (interest.events && interest.events.length > 0) {
+    const matched = interest.events.some(
+      (candidate) => candidate.toLowerCase() === event.event.toLowerCase(),
+    );
+    if (!matched) {
+      return false;
+    }
+  }
+  if (interest.prNumbers && interest.prNumbers.length > 0) {
+    const matched = event.prNumbers.some((pr) => interest.prNumbers?.includes(pr) ?? false);
+    if (!matched) {
+      return false;
+    }
+  }
+  if (interest.runIds && interest.runIds.length > 0) {
+    if (event.runId === undefined || !interest.runIds.includes(event.runId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function filterConfigFromInterest(interest: Interest): {
+  readonly selfActor?: string;
+  readonly ignoreBots: boolean;
+  readonly ignoreBotPatterns: readonly string[];
+} {
+  return {
+    ignoreBots: interest.ignoreBots,
+    ignoreBotPatterns: interest.ignoreBotPatterns,
+    ...(interest.ignoreSelf !== undefined ? { selfActor: interest.ignoreSelf } : {}),
+  };
+}
+
+export interface IngestOutcome {
+  readonly appendResult: AppendEventResult;
+  readonly deliveredRealtimeCount: number;
+  readonly deliveredUrgentCount: number;
+  readonly bufferedDigestCount: number;
+  readonly closedRotatedSockets: number;
+}
+
+export interface AlarmOutcome {
+  readonly closedRotatedSockets: number;
+  readonly flushedDigests: readonly {
+    readonly interestId: string;
+    readonly principalId: string;
+    readonly batch: DigestBatch;
+    readonly recipients: number;
+  }[];
+  readonly nextAlarmMs: number | null;
+}
+
+export class RepoHubCore {
+  public readonly ringBuffer: EventRingBuffer;
+  private readonly sql: SqlStorageAdapter;
+  private readonly sockets: SocketRegistry;
+  private readonly alarms: AlarmScheduler;
+  private readonly ttlMs: number;
+  private readonly maxInterestsPerSocket: number;
+  private readonly nowMs: () => number;
+  private readonly seedCoalescer: SnapshotSeedCoalescer | null;
+
+  public constructor(
+    sql: SqlStorageAdapter,
+    sockets: SocketRegistry,
+    alarms: AlarmScheduler,
+    options: RepoHubCoreOptions = {},
+  ) {
+    const maxInterestsPerSocket =
+      options.maxInterestsPerSocket ?? DEFAULT_MAX_INTERESTS_PER_SOCKET;
+    if (!Number.isSafeInteger(maxInterestsPerSocket) || maxInterestsPerSocket <= 0) {
+      throw new Error(
+        "RepoHubCore maxInterestsPerSocket must be a positive integer",
+      );
+    }
+    this.sql = sql;
+    this.sockets = sockets;
+    this.alarms = alarms;
+    this.ttlMs = options.ttlMs ?? DEFAULT_RING_BUFFER_TTL_MS;
+    this.maxInterestsPerSocket = maxInterestsPerSocket;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.ringBuffer = new EventRingBuffer(sql, {
+      ttlMs: this.ttlMs,
+      maxEvents: options.maxEvents ?? DEFAULT_RING_BUFFER_MAX_EVENTS,
+      nowMs: this.nowMs,
+    });
+    this.seedCoalescer = options.seeder
+      ? new SnapshotSeedCoalescer(options.seeder, {
+          nowMs: this.nowMs,
+          ...(options.snapshotCacheTtlMs !== undefined
+            ? { cacheTtlMs: options.snapshotCacheTtlMs }
+            : {}),
+        })
+      : null;
+  }
+
+  public async ensureSnapshotSeeded(
+    repo: string,
+    nowMs: number = this.nowMs(),
+  ): Promise<RepoSnapshot> {
+    if (!this.seedCoalescer) {
+      throw new Error("SnapshotSeeder is not configured on RepoHubCore");
+    }
+    return this.seedCoalescer.seedOnce(repo, nowMs);
+  }
+
+  public invalidateSnapshot(repo: string): void {
+    this.seedCoalescer?.invalidate(repo);
+  }
+
+  public async attachSocket(
+    socket: HibernatableSocketLike,
+    target: string | AttachSocketOptions,
+    nowMsArg?: number,
+  ): Promise<SocketAttachment> {
+    const socketId = typeof target === "string" ? target : target.socketId;
+    const principalId =
+      typeof target === "string" ? target : (target.principalId ?? target.socketId);
+    const nowMs =
+      nowMsArg ?? (typeof target === "string" ? this.nowMs() : (target.nowMs ?? this.nowMs()));
+
+    const attachment = serializeSocketAttachment({
+      socketId,
+      principalId,
+      connectedAtMs: nowMs,
+      rotateAtMs: nowMs + WS_ROTATE_HINT_MS,
+      maxAgeAtMs: nowMs + WS_MAX_AGE_MS,
+      lastCursor: this.ringBuffer.getLatestCursor(),
+    });
+    socket.serializeAttachment(attachment);
+    await this.scheduleNextAlarm(nowMs);
+    return attachment;
+  }
+
+  public async handleClientMessage(
+    socket: HibernatableSocketLike,
+    rawMessage: string,
+    nowMs: number = this.nowMs(),
+  ): Promise<void> {
+    try {
+      this.closeExpiredSockets(nowMs);
+
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment) {
+        trySendFrame(socket, {
+          type: "error",
+          code: "missing_attachment",
+          message: "Socket attachment state missing or invalid",
+        });
+        return;
+      }
+
+      if (nowMs >= attachment.maxAgeAtMs) {
+        socket.close(WS_CLOSE_ROTATE, "max_age_reached");
+        return;
+      }
+
+      if (utf8Encoder.encode(rawMessage).byteLength > MAX_CLIENT_FRAME_BYTES) {
+        trySendFrame(socket, {
+          type: "error",
+          code: "frame_too_large",
+          message: `Client frame exceeded ${String(MAX_CLIENT_FRAME_BYTES)} bytes`,
+        });
+        return;
+      }
+
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawMessage);
+      } catch {
+        trySendFrame(socket, {
+          type: "error",
+          code: "invalid_json",
+          message: "Client frame must be valid JSON",
+        });
+        return;
+      }
+
+      const parsedFrame = ClientFrameSchema.safeParse(decoded);
+      if (!parsedFrame.success) {
+        trySendFrame(socket, {
+          type: "error",
+          code: "invalid_frame",
+          message: "Client frame failed schema validation",
+        });
+        return;
+      }
+
+      const frame = parsedFrame.data;
+      const existingInterests = this.loadSocketInterests(attachment.socketId);
+      let nextInterests: Interest[];
+      let addedInterests: Interest[] = [];
+      let removedIds: string[] = [];
+
+      if (frame.type === "interest.sync") {
+        const deduped = deduplicateInterests(frame.interests);
+        const nextIds = new Set(deduped.map((item) => item.id));
+        removedIds = existingInterests
+          .filter((item) => !nextIds.has(item.id))
+          .map((item) => item.id);
+        nextInterests = deduped;
+        addedInterests = deduped;
+      } else if (frame.type === "interest.add") {
+        const dedupedIncoming = deduplicateInterests(frame.interests);
+        const merged = new Map<string, Interest>();
+        for (const existing of existingInterests) {
+          merged.set(existing.id, existing);
+        }
+        for (const incoming of dedupedIncoming) {
+          merged.set(incoming.id, incoming);
+        }
+        nextInterests = Array.from(merged.values());
+        addedInterests = dedupedIncoming;
+      } else {
+        const removeSet = new Set<string>(frame.interestIds);
+        removedIds = existingInterests
+          .filter((item) => removeSet.has(item.id))
+          .map((item) => item.id);
+        nextInterests = existingInterests.filter((item) => !removeSet.has(item.id));
+      }
+
+      if (nextInterests.length > this.maxInterestsPerSocket) {
+        trySendFrame(socket, {
+          type: "error",
+          code: "interest_limit_exceeded",
+          message: `Socket exceeded maximum interest limit of ${String(this.maxInterestsPerSocket)}`,
+        });
+        return;
+      }
+
+      for (const interest of addedInterests) {
+        if (interest.quietHours !== undefined) {
+          const parsedQh = parseQuietHours(interest.quietHours);
+          if (!parsedQh.ok) {
+            trySendFrame(socket, {
+              type: "error",
+              code: "invalid_quiet_hours",
+              message: parsedQh.error,
+              interestId: interest.id,
+            });
+            return;
+          }
+        }
+      }
+
+      this.replaceSocketInterests(
+        attachment.socketId,
+        attachment.principalId,
+        nextInterests,
+      );
+
+      for (const removedId of removedIds) {
+        const subKey = buildSubscriptionKey(attachment.principalId, removedId);
+        if (!this.hasLiveSocketForSubscription(attachment.principalId, removedId, nowMs)) {
+          this.clearPendingEvents(subKey);
+          this.removeSchedule(subKey);
+          this.removeWakeHistory(subKey);
+        }
+      }
+
+      let gapDetected = false;
+      const latestCursor = this.ringBuffer.getLatestCursor();
+      let lastCursor = attachment.lastCursor;
+
+      // Single replay pass starting from the minimum `since` cursor across added interests.
+      let minSinceSeq: number | null = null;
+      for (const interest of addedInterests) {
+        if (interest.since !== undefined) {
+          const seq = parseSequenceCursor(interest.since);
+          if (seq !== null && (minSinceSeq === null || seq < minSinceSeq)) {
+            minSinceSeq = seq;
+          }
+        }
+      }
+
+      if (minSinceSeq !== null) {
+        const replay = this.ringBuffer.replaySince(minSinceSeq, nowMs);
+        if (replay.gapDetected) {
+          gapDetected = true;
+        }
+
+        for (const interest of addedInterests) {
+          if (interest.since === undefined) {
+            continue;
+          }
+          const interestSinceSeq = parseSequenceCursor(interest.since);
+          if (interestSinceSeq === null) {
+            continue;
+          }
+          const matching = replay.events.filter(
+            (event) =>
+              event.seq > interestSinceSeq &&
+              matchesInterest(event, interest) &&
+              !shouldIgnoreEvent(event, filterConfigFromInterest(interest)),
+          );
+          if (matching.length === 0) {
+            continue;
+          }
+          const subKey = buildSubscriptionKey(attachment.principalId, interest.id);
+          if (interest.mode === "realtime") {
+            for (const event of matching) {
+              const cursor = formatSequenceCursor(event.seq);
+              lastCursor = cursor;
+              trySendFrame(socket, {
+                type: "event",
+                cursor,
+                interestId: interest.id,
+                event,
+              });
+            }
+          } else {
+            const parsedQh =
+              interest.quietHours !== undefined
+                ? parseQuietHours(interest.quietHours)
+                : null;
+            const inQuietHours =
+              parsedQh !== null &&
+              parsedQh.ok &&
+              isWithinQuietHours(parsedQh.spec, nowMs);
+            let hasUrgent = false;
+
+            for (const event of matching) {
+              const triggers = matchUrgentTriggers(event, interest.urgentOn);
+              if (
+                triggers.length > 0 &&
+                (!inQuietHours || interest.urgentBypassQuietHours)
+              ) {
+                hasUrgent = true;
+              }
+              this.bufferPendingEvent(subKey, interest, event, nowMs);
+            }
+
+            if (hasUrgent) {
+              const pending = this.loadPendingEvents(subKey, nowMs);
+              const batch = coalesceDigestEvents(pending, {
+                ...filterConfigFromInterest(interest),
+                urgentOn: interest.urgentOn,
+                morningDigest: false,
+              });
+              if (batch) {
+                this.clearPendingEvents(subKey);
+                this.removeSchedule(subKey);
+                this.recordWake(subKey, nowMs);
+                this.broadcastDigest(attachment.principalId, interest.id, batch, nowMs);
+                lastCursor = batch.windowEndCursor;
+              }
+            }
+          }
+        }
+      }
+
+      if (lastCursor !== attachment.lastCursor) {
+        socket.serializeAttachment(
+          serializeSocketAttachment({
+            ...attachment,
+            lastCursor,
+          }),
+        );
+      }
+
+      trySendFrame(socket, {
+        type: "armed",
+        socketId: attachment.socketId,
+        interestIds: nextInterests.map((item) => item.id),
+        latestCursor,
+        rotateAfterMs: Math.max(1, attachment.rotateAtMs - nowMs),
+        maxAgeMs: Math.max(1, attachment.maxAgeAtMs - nowMs),
+        gapDetected,
+      });
+    } finally {
+      await this.scheduleNextAlarm(nowMs);
+    }
+  }
+
+  public async ingestEvent(
+    rawEvent: unknown,
+    nowMs: number = this.nowMs(),
+  ): Promise<IngestOutcome> {
+    const appendResult = this.ringBuffer.append(rawEvent, nowMs);
+    if (appendResult.deduplicated) {
+      return {
+        appendResult,
+        deliveredRealtimeCount: 0,
+        deliveredUrgentCount: 0,
+        bufferedDigestCount: 0,
+        closedRotatedSockets: 0,
+      };
+    }
+
+    let deliveredRealtimeCount = 0;
+    let deliveredUrgentCount = 0;
+    let bufferedDigestCount = 0;
+    let closedRotatedSockets = 0;
+
+    try {
+      closedRotatedSockets = this.closeExpiredSockets(nowMs);
+      const event = appendResult.event;
+
+      const urgentSubscriptions = new Map<
+        string,
+        { readonly principalId: string; readonly interest: Interest }
+      >();
+      const bufferedSubscriptions = new Set<string>();
+
+      for (const socket of this.sockets.getWebSockets()) {
+        const attachment = parseSocketAttachment(socket.deserializeAttachment());
+        if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+          continue;
+        }
+
+        const interests = this.loadSocketInterests(attachment.socketId);
+        let cursorUpdated = attachment.lastCursor;
+
+        for (const interest of interests) {
+          if (!matchesInterest(event, interest)) {
+            continue;
+          }
+          if (shouldIgnoreEvent(event, filterConfigFromInterest(interest))) {
+            continue;
+          }
+
+          if (interest.mode === "realtime") {
+            const sent = trySendFrame(socket, {
+              type: "event",
+              cursor: appendResult.cursor,
+              interestId: interest.id,
+              event,
+            });
+            if (sent) {
+              cursorUpdated = appendResult.cursor;
+              deliveredRealtimeCount += 1;
+            }
+            continue;
+          }
+
+          const subKey = buildSubscriptionKey(attachment.principalId, interest.id);
+          const qhSpec =
+            interest.quietHours !== undefined
+              ? parseQuietHours(interest.quietHours)
+              : null;
+          const inQuietHours =
+            qhSpec !== null && qhSpec.ok && isWithinQuietHours(qhSpec.spec, nowMs);
+          const triggers = matchUrgentTriggers(event, interest.urgentOn);
+
+          if (triggers.length > 0 && (!inQuietHours || interest.urgentBypassQuietHours)) {
+            urgentSubscriptions.set(subKey, {
+              principalId: attachment.principalId,
+              interest,
+            });
+            continue;
+          }
+
+          if (!bufferedSubscriptions.has(subKey)) {
+            this.bufferPendingEvent(subKey, interest, event, nowMs);
+            bufferedSubscriptions.add(subKey);
+            bufferedDigestCount += 1;
+          }
+        }
+
+        if (cursorUpdated !== attachment.lastCursor) {
+          socket.serializeAttachment(
+            serializeSocketAttachment({
+              ...attachment,
+              lastCursor: cursorUpdated,
+            }),
+          );
+        }
+      }
+
+      for (const [subKey, target] of urgentSubscriptions.entries()) {
+        const pending = this.loadPendingEvents(subKey, nowMs);
+        const combined = deduplicateEventsBySeq([...pending, event]);
+        const batch = coalesceDigestEvents(combined, {
+          ...filterConfigFromInterest(target.interest),
+          urgentOn: target.interest.urgentOn,
+          morningDigest: false,
+        });
+        if (batch) {
+          this.clearPendingEvents(subKey);
+          this.removeSchedule(subKey);
+          this.recordWake(subKey, nowMs);
+          const recipients = this.broadcastDigest(
+            target.principalId,
+            target.interest.id,
+            batch,
+            nowMs,
+          );
+          deliveredUrgentCount += recipients;
+        }
+      }
+    } finally {
+      await this.scheduleNextAlarm(nowMs);
+    }
+
+    return {
+      appendResult,
+      deliveredRealtimeCount,
+      deliveredUrgentCount,
+      bufferedDigestCount,
+      closedRotatedSockets,
+    };
+  }
+
+  public async onAlarm(nowMs: number = this.nowMs()): Promise<AlarmOutcome> {
+    let closedRotatedSockets = 0;
+    const flushedDigests: {
+      readonly interestId: string;
+      readonly principalId: string;
+      readonly batch: DigestBatch;
+      readonly recipients: number;
+    }[] = [];
+
+    try {
+      closedRotatedSockets = this.closeExpiredSockets(nowMs);
+      const schedules = this.loadAllSchedules();
+
+      for (const schedule of schedules) {
+        if (schedule.dueAtMs > nowMs) {
+          continue;
+        }
+
+        const decodedKey = parseSubscriptionKey(schedule.subscriptionKey);
+        if (!decodedKey) {
+          this.clearPendingEvents(schedule.subscriptionKey);
+          this.removeSchedule(schedule.subscriptionKey);
+          continue;
+        }
+
+        const parsedQh =
+          schedule.interest.quietHours !== undefined
+            ? parseQuietHours(schedule.interest.quietHours)
+            : null;
+        if (
+          parsedQh !== null &&
+          parsedQh.ok &&
+          isWithinQuietHours(parsedQh.spec, nowMs)
+        ) {
+          const activeAt = nextActiveAt(parsedQh.spec, nowMs);
+          this.saveSchedule({
+            ...schedule,
+            dueAtMs: activeAt,
+            morningDigest: true,
+          });
+          continue;
+        }
+
+        const pendingEvents = this.loadPendingEvents(schedule.subscriptionKey, nowMs);
+        if (pendingEvents.length === 0) {
+          this.clearPendingEvents(schedule.subscriptionKey);
+          this.removeSchedule(schedule.subscriptionKey);
+          continue;
+        }
+
+        const hasLiveRecipient = this.hasLiveSocketForSubscription(
+          decodedKey.principalId,
+          decodedKey.interestId,
+          nowMs,
+        );
+        if (!hasLiveRecipient) {
+          // Retain buffered digest across 4001 rotations until recipient reconnects or 24h TTL expires.
+          this.removeSchedule(schedule.subscriptionKey);
+          this.saveSchedule({
+            ...schedule,
+            dueAtMs: nowMs + 60_000,
+          });
+          continue;
+        }
+
+        const batch = coalesceDigestEvents(pendingEvents, {
+          ...filterConfigFromInterest(schedule.interest),
+          urgentOn: schedule.interest.urgentOn,
+          morningDigest: schedule.morningDigest,
+        });
+
+        this.clearPendingEvents(schedule.subscriptionKey);
+        this.removeSchedule(schedule.subscriptionKey);
+
+        if (!batch) {
+          continue;
+        }
+
+        this.recordWake(schedule.subscriptionKey, nowMs);
+        const recipients = this.broadcastDigest(
+          decodedKey.principalId,
+          decodedKey.interestId,
+          batch,
+          nowMs,
+        );
+        flushedDigests.push({
+          interestId: decodedKey.interestId,
+          principalId: decodedKey.principalId,
+          batch,
+          recipients,
+        });
+      }
+    } finally {
+      // Re-arm next alarm even when a socket send throws.
+      const nextAlarmMs = await this.scheduleNextAlarm(nowMs);
+      void nextAlarmMs;
+    }
+
+    const nextAlarmMs = this.computeNextAlarmMs(nowMs);
+    return {
+      closedRotatedSockets,
+      flushedDigests,
+      nextAlarmMs,
+    };
+  }
+
+  private closeExpiredSockets(nowMs: number): number {
+    let closed = 0;
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (attachment && nowMs >= attachment.maxAgeAtMs) {
+        socket.close(WS_CLOSE_ROTATE, "max_age_reached");
+        this.sql.exec(
+          "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
+          attachment.socketId,
+        );
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  private hasLiveSocketForSubscription(
+    principalId: string,
+    interestId: string,
+    nowMs: number,
+  ): boolean {
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+        continue;
+      }
+      if (attachment.principalId !== principalId) {
+        continue;
+      }
+      const interests = this.loadSocketInterests(attachment.socketId);
+      if (interests.some((item) => item.id === interestId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private broadcastDigest(
+    principalId: string,
+    interestId: string,
+    batch: DigestBatch,
+    nowMs: number,
+  ): number {
+    let recipients = 0;
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+        continue;
+      }
+      if (attachment.principalId !== principalId) {
+        continue;
+      }
+      const interests = this.loadSocketInterests(attachment.socketId);
+      if (!interests.some((item) => item.id === interestId)) {
+        continue;
+      }
+      const sent = trySendFrame(socket, {
+        type: "digest",
+        cursor: batch.windowEndCursor,
+        interestId,
+        digest: batch,
+      });
+      if (sent) {
+        socket.serializeAttachment(
+          serializeSocketAttachment({
+            ...attachment,
+            lastCursor: batch.windowEndCursor,
+          }),
+        );
+        recipients += 1;
+      }
+    }
+    return recipients;
+  }
+
+  private loadSocketInterests(socketId: string): Interest[] {
+    const rows = this.sql.exec(
+      "SELECT interest_json FROM repo_hub_socket_interests WHERE socket_id = ?",
+      socketId,
+    );
+    const interests: Interest[] = [];
+    for (const row of rows) {
+      const raw = row["interest_json"];
+      if (typeof raw !== "string") {
+        continue;
+      }
+      const parsed = InterestSchema.safeParse(safeParseJson(raw));
+      if (parsed.success) {
+        interests.push(parsed.data);
+      }
+    }
+    return interests;
+  }
+
+  private replaceSocketInterests(
+    socketId: string,
+    principalId: string,
+    interests: readonly Interest[],
+  ): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
+      socketId,
+    );
+    for (const interest of interests) {
+      this.sql.exec(
+        "INSERT INTO repo_hub_socket_interests (socket_id, principal_id, interest_id, interest_json) VALUES (?, ?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET principal_id = excluded.principal_id, interest_json = excluded.interest_json",
+        socketId,
+        principalId,
+        interest.id,
+        JSON.stringify(interest),
+      );
+    }
+  }
+
+  private bufferPendingEvent(
+    subscriptionKey: string,
+    interest: Interest,
+    event: WfgEvent,
+    nowMs: number,
+  ): void {
+    this.sql.exec(
+      "INSERT INTO repo_hub_pending_digests (interest_id, seq, payload_json) VALUES (?, ?, ?) ON CONFLICT(interest_id, seq) DO UPDATE SET payload_json = excluded.payload_json",
+      subscriptionKey,
+      event.seq,
+      JSON.stringify(event),
+    );
+
+    const existing = this.loadSchedule(subscriptionKey);
+    if (existing !== null) {
+      return;
+    }
+
+    const parsedQh =
+      interest.quietHours !== undefined ? parseQuietHours(interest.quietHours) : null;
+    if (parsedQh !== null && parsedQh.ok && isWithinQuietHours(parsedQh.spec, nowMs)) {
+      const activeAt = nextActiveAt(parsedQh.spec, nowMs);
+      this.saveSchedule({
+        subscriptionKey,
+        dueAtMs: activeAt,
+        morningDigest: true,
+        interest,
+      });
+      return;
+    }
+
+    const tracker = this.getWakeTracker(subscriptionKey);
+    const effectiveMs = tracker.effectiveWindowMs(
+      interest.window,
+      interest.maxWakesPerHour,
+      nowMs,
+    );
+    const dueAtMs = nowMs + effectiveMs;
+
+    if (parsedQh !== null && parsedQh.ok && isWithinQuietHours(parsedQh.spec, dueAtMs)) {
+      const activeAt = nextActiveAt(parsedQh.spec, dueAtMs);
+      this.saveSchedule({
+        subscriptionKey,
+        dueAtMs: activeAt,
+        morningDigest: true,
+        interest,
+      });
+      return;
+    }
+
+    this.saveSchedule({
+      subscriptionKey,
+      dueAtMs,
+      morningDigest: false,
+      interest,
+    });
+  }
+
+  private loadPendingEvents(subscriptionKey: string, nowMs: number): WfgEvent[] {
+    const rows = this.sql.exec(
+      "SELECT payload_json FROM repo_hub_pending_digests WHERE interest_id = ? ORDER BY seq ASC",
+      subscriptionKey,
+    );
+    const cutoffMs = nowMs - this.ttlMs;
+    const events: WfgEvent[] = [];
+    for (const row of rows) {
+      const json = row["payload_json"];
+      if (typeof json !== "string") {
+        continue;
+      }
+      const parsed = WfgEventSchema.safeParse(safeParseJson(json));
+      if (!parsed.success) {
+        continue;
+      }
+      const eventTimeMs = Date.parse(parsed.data.receivedAt);
+      if (Number.isFinite(eventTimeMs) && eventTimeMs < cutoffMs) {
+        continue;
+      }
+      events.push(parsed.data);
+    }
+    return events;
+  }
+
+  private clearPendingEvents(subscriptionKey: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_pending_digests WHERE interest_id = ?",
+      subscriptionKey,
+    );
+  }
+
+  private loadSchedule(subscriptionKey: string): StoredSchedule | null {
+    const rows = this.sql.exec(
+      "SELECT subscription_key, due_at_ms, morning_digest, interest_json FROM repo_hub_schedules WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
+    const dueAtMs = row["due_at_ms"];
+    const morningDigest = row["morning_digest"];
+    const interestJson = row["interest_json"];
+    if (
+      typeof dueAtMs !== "number" ||
+      typeof morningDigest !== "number" ||
+      typeof interestJson !== "string"
+    ) {
+      return null;
+    }
+    const parsedInterest = InterestSchema.safeParse(safeParseJson(interestJson));
+    if (!parsedInterest.success) {
+      return null;
+    }
+    return {
+      subscriptionKey,
+      dueAtMs,
+      morningDigest: morningDigest !== 0,
+      interest: parsedInterest.data,
+    };
+  }
+
+  private loadAllSchedules(): StoredSchedule[] {
+    const rows = this.sql.exec(
+      "SELECT subscription_key, due_at_ms, morning_digest, interest_json FROM repo_hub_schedules",
+    );
+    const schedules: StoredSchedule[] = [];
+    for (const row of rows) {
+      const subscriptionKey = row["subscription_key"];
+      const dueAtMs = row["due_at_ms"];
+      const morningDigest = row["morning_digest"];
+      const interestJson = row["interest_json"];
+      if (
+        typeof subscriptionKey !== "string" ||
+        typeof dueAtMs !== "number" ||
+        typeof morningDigest !== "number" ||
+        typeof interestJson !== "string"
+      ) {
+        continue;
+      }
+      const parsedInterest = InterestSchema.safeParse(safeParseJson(interestJson));
+      if (!parsedInterest.success) {
+        continue;
+      }
+      schedules.push({
+        subscriptionKey,
+        dueAtMs,
+        morningDigest: morningDigest !== 0,
+        interest: parsedInterest.data,
+      });
+    }
+    return schedules;
+  }
+
+  private saveSchedule(schedule: StoredSchedule): void {
+    this.sql.exec(
+      "INSERT INTO repo_hub_schedules (subscription_key, due_at_ms, morning_digest, interest_json) VALUES (?, ?, ?, ?) ON CONFLICT(subscription_key) DO UPDATE SET due_at_ms = excluded.due_at_ms, morning_digest = excluded.morning_digest, interest_json = excluded.interest_json",
+      schedule.subscriptionKey,
+      schedule.dueAtMs,
+      schedule.morningDigest ? 1 : 0,
+      JSON.stringify(schedule.interest),
+    );
+  }
+
+  private removeSchedule(subscriptionKey: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_schedules WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+  }
+
+  private getWakeTracker(subscriptionKey: string): WakeBudgetTracker {
+    const rows = this.sql.exec(
+      "SELECT timestamps_json FROM repo_hub_wake_history WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+    const raw = rows[0]?.["timestamps_json"];
+    if (typeof raw !== "string") {
+      return new WakeBudgetTracker();
+    }
+    const parsed = WakeTimestampsSchema.safeParse(safeParseJson(raw));
+    return new WakeBudgetTracker(parsed.success ? parsed.data : []);
+  }
+
+  private recordWake(subscriptionKey: string, nowMs: number): void {
+    const tracker = this.getWakeTracker(subscriptionKey);
+    tracker.recordWake(nowMs);
+    this.sql.exec(
+      "INSERT INTO repo_hub_wake_history (subscription_key, timestamps_json) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET timestamps_json = excluded.timestamps_json",
+      subscriptionKey,
+      JSON.stringify(tracker.getTimestamps(nowMs)),
+    );
+  }
+
+  private removeWakeHistory(subscriptionKey: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_wake_history WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+  }
+
+  private computeNextAlarmMs(nowMs: number): number | null {
+    let earliest: number | null = null;
+
+    for (const schedule of this.loadAllSchedules()) {
+      if (earliest === null || schedule.dueAtMs < earliest) {
+        earliest = schedule.dueAtMs;
+      }
+    }
+
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment) {
+        continue;
+      }
+      if (attachment.maxAgeAtMs > nowMs) {
+        if (earliest === null || attachment.maxAgeAtMs < earliest) {
+          earliest = attachment.maxAgeAtMs;
+        }
+      }
+    }
+
+    return earliest;
+  }
+
+  private async scheduleNextAlarm(nowMs: number): Promise<number | null> {
+    const earliest = this.computeNextAlarmMs(nowMs);
+    if (earliest !== null) {
+      await this.alarms.setAlarm(earliest);
+    } else if (this.alarms.deleteAlarm) {
+      await this.alarms.deleteAlarm();
+    }
+    return earliest;
+  }
+}

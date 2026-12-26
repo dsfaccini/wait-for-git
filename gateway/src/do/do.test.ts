@@ -1,0 +1,1123 @@
+import type { WfgEvent } from "@wfg/protocol";
+import { describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_RING_BUFFER_TTL_MS,
+  EventRingBuffer,
+  InMemoryRepoHubSqlAdapter,
+  MAX_CLIENT_FRAME_BYTES,
+  RepoHubCore,
+  ServerFrameSchema,
+  SnapshotSeedCoalescer,
+  WS_CLOSE_ROTATE,
+  WS_MAX_AGE_MS,
+  WakeBudgetTracker,
+  coalesceDigestEvents,
+  formatSequenceCursor,
+  isWithinQuietHours,
+  matchGlob,
+  matchUrgentTriggers,
+  nextActiveAt,
+  nextQuietHoursTransition,
+  parseQuietHours,
+  parseSequenceCursor,
+  parseSocketAttachment,
+  serializeSocketAttachment,
+  type AlarmScheduler,
+  type HibernatableSocketLike,
+  type RepoSnapshot,
+  type ServerFrame,
+  type SocketAttachment,
+} from "./index.js";
+
+function makeIncomingEvent(
+  overrides: Partial<Omit<WfgEvent, "seq">> & { deliveryId: string; receivedAt: string },
+): Omit<WfgEvent, "seq"> {
+  return {
+    repo: "acme/widget",
+    event: "check_run",
+    action: "completed",
+    prNumbers: [42],
+    headSha: "aaa1111",
+    actor: "octocat",
+    actorIsBot: false,
+    state: "completed",
+    conclusion: "success",
+    context: "ci/test",
+    ...overrides,
+  };
+}
+
+function makeStoredEvent(
+  seq: number,
+  overrides: Partial<Omit<WfgEvent, "seq">> = {},
+): WfgEvent {
+  const eventType = overrides.event ?? "check_run";
+  const isComment =
+    eventType === "issue_comment" ||
+    eventType === "pull_request_review_comment" ||
+    eventType === "pull_request_review" ||
+    eventType === "discussion_comment";
+  const headSha =
+    overrides.headSha !== undefined
+      ? overrides.headSha
+      : isComment
+        ? undefined
+        : "sha-1";
+
+  return {
+    seq,
+    deliveryId: overrides.deliveryId ?? `del-${seq}`,
+    repo: overrides.repo ?? "acme/widget",
+    event: eventType,
+    action: overrides.action ?? "completed",
+    receivedAt:
+      overrides.receivedAt ?? new Date(Date.UTC(2026, 5, 1, 12, 0, seq)).toISOString(),
+    prNumbers: overrides.prNumbers ?? [42],
+    actorIsBot: overrides.actorIsBot ?? false,
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(overrides.actor !== undefined ? { actor: overrides.actor } : {}),
+    ...(overrides.state !== undefined ? { state: overrides.state } : {}),
+    ...(overrides.conclusion !== undefined ? { conclusion: overrides.conclusion } : {}),
+    ...(overrides.context !== undefined ? { context: overrides.context } : {}),
+    ...(overrides.label !== undefined ? { label: overrides.label } : {}),
+    ...(overrides.marker !== undefined ? { marker: overrides.marker } : {}),
+    ...(overrides.url !== undefined ? { url: overrides.url } : {}),
+    ...(overrides.runId !== undefined ? { runId: overrides.runId } : {}),
+    ...(overrides.runAttempt !== undefined ? { runAttempt: overrides.runAttempt } : {}),
+  };
+}
+
+class FakeSocket implements HibernatableSocketLike {
+  public readonly sent: string[] = [];
+  public readonly closed: { code?: number; reason?: string }[] = [];
+  public throwOnSend = false;
+  private attachment: unknown = null;
+
+  public send(message: string): void {
+    if (this.throwOnSend) {
+      throw new Error("socket send failed");
+    }
+    this.sent.push(message);
+  }
+
+  public close(code?: number, reason?: string): void {
+    this.closed.push({
+      ...(code !== undefined ? { code } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
+  }
+
+  public serializeAttachment(attachment: SocketAttachment): void {
+    this.attachment = JSON.parse(JSON.stringify(attachment));
+  }
+
+  public deserializeAttachment(): unknown {
+    return this.attachment;
+  }
+
+  public parsedFrames(): ServerFrame[] {
+    return this.sent.map((raw) => ServerFrameSchema.parse(JSON.parse(raw)));
+  }
+
+  public rawAttachmentBytes(): number {
+    return new TextEncoder().encode(JSON.stringify(this.attachment)).byteLength;
+  }
+}
+
+class FakeAlarmScheduler implements AlarmScheduler {
+  public scheduledAt: number | null = null;
+  public deletedCount = 0;
+
+  public async setAlarm(timestampMs: number): Promise<void> {
+    this.scheduledAt = timestampMs;
+  }
+
+  public async getAlarm(): Promise<number | null> {
+    return this.scheduledAt;
+  }
+
+  public async deleteAlarm(): Promise<void> {
+    this.scheduledAt = null;
+    this.deletedCount += 1;
+  }
+}
+
+describe("EventRingBuffer", () => {
+  it("formats and parses monotonic Sequence Cursors strictly", () => {
+    expect(formatSequenceCursor(0)).toBe("seq_0");
+    expect(formatSequenceCursor(42)).toBe("seq_42");
+    expect(parseSequenceCursor("seq_0")).toBe(0);
+    expect(parseSequenceCursor("seq_123")).toBe(123);
+    expect(parseSequenceCursor("bad_1")).toBeNull();
+    expect(parseSequenceCursor("seq_-1")).toBeNull();
+    expect(parseSequenceCursor("seq_")).toBeNull();
+    expect(() => formatSequenceCursor(-1)).toThrow();
+  });
+
+  it("enforces deliveryId idempotency without advancing sequence counter", () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const ring = new EventRingBuffer(sql, { nowMs: () => baseMs });
+
+    const first = ring.append(
+      makeIncomingEvent({
+        deliveryId: "dup-1",
+        receivedAt: new Date(baseMs).toISOString(),
+      }),
+      baseMs,
+    );
+    const redelivery = ring.append(
+      makeIncomingEvent({
+        deliveryId: "dup-1",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+      }),
+      baseMs + 1000,
+    );
+    const second = ring.append(
+      makeIncomingEvent({
+        deliveryId: "dup-2",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+      }),
+      baseMs + 2000,
+    );
+
+    expect(first.deduplicated).toBe(false);
+    expect(first.cursor).toBe("seq_1");
+    expect(redelivery.deduplicated).toBe(true);
+    expect(redelivery.cursor).toBe("seq_1");
+    expect(redelivery.event.seq).toBe(1);
+    expect(second.cursor).toBe("seq_2");
+    expect(ring.getCount()).toBe(2);
+  });
+
+  it("evicts on 24h TTL and maxEvents while preserving monotonic cursors across restart", () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const ring1 = new EventRingBuffer(sql, {
+      ttlMs: DEFAULT_RING_BUFFER_TTL_MS,
+      maxEvents: 3,
+      nowMs: () => baseMs,
+    });
+
+    for (let i = 1; i <= 5; i += 1) {
+      ring1.append(
+        makeIncomingEvent({
+          deliveryId: `ev-${i}`,
+          receivedAt: new Date(baseMs + i * 1000).toISOString(),
+        }),
+        baseMs + i * 1000,
+      );
+    }
+    expect(ring1.getCount()).toBe(3);
+    expect(ring1.getOldestSeq()).toBe(3);
+    expect(ring1.getLatestSeq()).toBe(5);
+
+    const gapReplay = ring1.replaySince("seq_1", baseMs + 5000);
+    expect(gapReplay.gapDetected).toBe(true);
+    expect(gapReplay.events.map((ev) => ev.seq)).toEqual([3, 4, 5]);
+
+    const cleanReplay = ring1.replaySince("seq_2", baseMs + 5000);
+    expect(cleanReplay.gapDetected).toBe(false);
+    expect(cleanReplay.events.map((ev) => ev.seq)).toEqual([3, 4, 5]);
+
+    const futureReplay = ring1.replaySince("seq_99", baseMs + 5000);
+    expect(futureReplay.gapDetected).toBe(true);
+    expect(futureReplay.events).toEqual([]);
+
+    const afterTtlMs = baseMs + DEFAULT_RING_BUFFER_TTL_MS + 60_000;
+    // Simulate Durable Object crash/restart with fresh instance over same SQLite state.
+    const ring2 = new EventRingBuffer(sql, {
+      ttlMs: DEFAULT_RING_BUFFER_TTL_MS,
+      maxEvents: 3,
+      nowMs: () => afterTtlMs,
+    });
+    const emptyReplay = ring2.replaySince("seq_2", afterTtlMs);
+    expect(emptyReplay.events).toEqual([]);
+    expect(emptyReplay.gapDetected).toBe(true);
+    expect(emptyReplay.latestSeq).toBe(5);
+    expect(ring2.getCount()).toBe(0);
+
+    const postEviction = ring2.append(
+      makeIncomingEvent({
+        deliveryId: "ev-after-restart",
+        receivedAt: new Date(afterTtlMs).toISOString(),
+      }),
+      afterTtlMs,
+    );
+    expect(postEviction.event.seq).toBe(6);
+    expect(postEviction.cursor).toBe("seq_6");
+  });
+
+  it("uses monotonic ingest timestamps for TTL so stale receivedAt cannot escape retention or create holes", () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const ring = new EventRingBuffer(sql, { ttlMs: 60_000, nowMs: () => baseMs });
+
+    const stale = ring.append(
+      makeIncomingEvent({
+        deliveryId: "stale-ts",
+        receivedAt: new Date(baseMs - 10 * 60_000).toISOString(),
+      }),
+      baseMs,
+    );
+    expect(stale.cursor).toBe("seq_1");
+    expect(ring.getCount()).toBe(1);
+    expect(ring.replaySince("seq_0", baseMs + 30_000).events).toHaveLength(1);
+    expect(ring.replaySince("seq_0", baseMs + 61_000).events).toHaveLength(0);
+  });
+
+  it("rejects forbidden nested fields, snake_case keys, secret tokens, percent-encoded tokens, CRLF, and non-https URLs", () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const ring = new EventRingBuffer(sql, { nowMs: () => baseMs });
+
+    expect(() =>
+      ring.append(
+        {
+          ...makeIncomingEvent({
+            deliveryId: "bad-diff",
+            receivedAt: new Date(baseMs).toISOString(),
+          }),
+          diff: "diff --git a/file.ts b/file.ts",
+        },
+        baseMs,
+      ),
+    ).toThrow(/Forbidden/);
+
+    expect(() =>
+      ring.append(
+        {
+          ...makeIncomingEvent({
+            deliveryId: "bad-nested",
+            receivedAt: new Date(baseMs).toISOString(),
+          }),
+          meta: { raw_payload: "x" },
+        },
+        baseMs,
+      ),
+    ).toThrow(/Forbidden/);
+
+    for (const secretSample of [
+      "ghu_1234567890abcdef",
+      "prefix-ghp_1234567890abcdef",
+      "gho_1234567890abcdef",
+      "ghs_1234567890abcdef",
+      "ghr_1234567890abcdef",
+      "github_pat_1234567890abcdef",
+      "wfg_1234567890abcdef",
+      "https://example.test/?t=ghu_%31%32%33%34%35%36%37%38",
+    ]) {
+      expect(() =>
+        ring.append(
+          makeIncomingEvent({
+            deliveryId: "bad-token",
+            receivedAt: new Date(baseMs).toISOString(),
+            marker: secretSample,
+          }),
+          baseMs,
+        ),
+      ).toThrow(/token/i);
+    }
+
+    expect(() =>
+      ring.append(
+        makeIncomingEvent({
+          deliveryId: "bad\r\nid",
+          receivedAt: new Date(baseMs).toISOString(),
+        }),
+        baseMs,
+      ),
+    ).toThrow();
+
+    expect(() =>
+      ring.append(
+        makeIncomingEvent({
+          deliveryId: "bad-scheme",
+          receivedAt: new Date(baseMs).toISOString(),
+          url: "http://example.test/check",
+        }),
+        baseMs,
+      ),
+    ).toThrow();
+
+    expect(() =>
+      ring.append(
+        {
+          ...makeIncomingEvent({
+            deliveryId: "bad-unknown",
+            receivedAt: new Date(baseMs).toISOString(),
+          }),
+          extraUnexpectedField: "nope",
+        },
+        baseMs,
+      ),
+    ).toThrow();
+  });
+});
+
+describe("Quiet Hours & DST transitions", () => {
+  it("parses valid schedules and rejects invalid formats or identical bounds", () => {
+    const ok = parseQuietHours("22:00-07:00 America/New_York");
+    expect(ok.ok).toBe(true);
+    expect(parseQuietHours("13:00-15:00 Europe/Berlin").ok).toBe(true);
+    expect(parseQuietHours("09:00-09:00 UTC").ok).toBe(false);
+    expect(parseQuietHours("25:00-07:00 UTC").ok).toBe(false);
+    expect(parseQuietHours("22:00-07:00 Mars/Olympus").ok).toBe(false);
+    expect(parseQuietHours("invalid").ok).toBe(false);
+  });
+
+  it("handles same-day, short, and overnight quiet hours", () => {
+    const sameDay = parseQuietHours("13:00-15:00 UTC");
+    expect(sameDay.ok).toBe(true);
+    if (sameDay.ok) {
+      expect(isWithinQuietHours(sameDay.spec, Date.UTC(2026, 5, 1, 12, 59))).toBe(false);
+      expect(isWithinQuietHours(sameDay.spec, Date.UTC(2026, 5, 1, 13, 0))).toBe(true);
+      expect(isWithinQuietHours(sameDay.spec, Date.UTC(2026, 5, 1, 14, 59))).toBe(true);
+      expect(isWithinQuietHours(sameDay.spec, Date.UTC(2026, 5, 1, 15, 0))).toBe(false);
+    }
+
+    const shortWindow = parseQuietHours("13:00-13:05 UTC");
+    expect(shortWindow.ok).toBe(true);
+    if (shortWindow.ok) {
+      const start = nextQuietHoursTransition(shortWindow.spec, Date.UTC(2026, 5, 1, 12, 0));
+      expect(start).toBe(Date.UTC(2026, 5, 1, 13, 0));
+      const end = nextQuietHoursTransition(shortWindow.spec, start);
+      expect(end).toBe(Date.UTC(2026, 5, 1, 13, 5));
+    }
+
+    const overnight = parseQuietHours("22:00-07:00 UTC");
+    expect(overnight.ok).toBe(true);
+    if (overnight.ok) {
+      expect(isWithinQuietHours(overnight.spec, Date.UTC(2026, 5, 1, 21, 59))).toBe(false);
+      expect(isWithinQuietHours(overnight.spec, Date.UTC(2026, 5, 1, 22, 0))).toBe(true);
+      expect(isWithinQuietHours(overnight.spec, Date.UTC(2026, 5, 2, 6, 59))).toBe(true);
+      expect(isWithinQuietHours(overnight.spec, Date.UTC(2026, 5, 2, 7, 0))).toBe(false);
+    }
+  });
+
+  it("computes exact DST spring-forward, fall-back, and skipped-hour transitions for America/New_York", () => {
+    // 2026-03-08: spring forward 02:00 EST -> 03:00 EDT (07:00 UTC).
+    const springSpec = parseQuietHours("22:00-02:30 America/New_York");
+    expect(springSpec.ok).toBe(true);
+    if (springSpec.ok) {
+      const beforeJump = Date.UTC(2026, 2, 8, 6, 50, 0); // 01:50 EST
+      expect(isWithinQuietHours(springSpec.spec, beforeJump)).toBe(true);
+      const next = nextActiveAt(springSpec.spec, beforeJump);
+      expect(next).toBe(Date.UTC(2026, 2, 8, 7, 0, 0)); // 03:00 EDT
+    }
+
+    // Window fully inside skipped spring-forward hour resolves cleanly to next day.
+    const skippedSpec = parseQuietHours("02:15-02:45 America/New_York");
+    expect(skippedSpec.ok).toBe(true);
+    if (skippedSpec.ok) {
+      const beforeJump = Date.UTC(2026, 2, 8, 6, 0, 0); // 01:00 EST
+      const next = nextQuietHoursTransition(skippedSpec.spec, beforeJump);
+      expect(next).toBe(Date.UTC(2026, 2, 9, 6, 15, 0)); // 02:15 EDT next day
+    }
+
+    // 2026-11-01: fall back 02:00 EDT -> 01:00 EST (06:00 UTC); 02:00 EST is 07:00 UTC.
+    const fallSpec = parseQuietHours("22:00-02:00 America/New_York");
+    expect(fallSpec.ok).toBe(true);
+    if (fallSpec.ok) {
+      const beforeRepeat = Date.UTC(2026, 10, 1, 5, 30, 0); // 01:30 EDT
+      expect(isWithinQuietHours(fallSpec.spec, beforeRepeat)).toBe(true);
+      const transition = nextQuietHoursTransition(fallSpec.spec, beforeRepeat);
+      expect(transition).toBe(Date.UTC(2026, 10, 1, 7, 0, 0)); // 02:00 EST
+    }
+  });
+});
+
+describe("DigestCoalescer & WakeBudgetTracker", () => {
+  it("returns null (zero wakes) for empty or fully ignored batches", () => {
+    expect(coalesceDigestEvents([])).toBeNull();
+    const ignored = [
+      makeStoredEvent(1, { actor: "alice", actorIsBot: false }),
+      makeStoredEvent(2, { actor: "dependabot[bot]", actorIsBot: true }),
+    ];
+    expect(
+      coalesceDigestEvents(ignored, {
+        selfActor: "Alice",
+        ignoreBots: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("matches glob patterns iteratively without ReDoS", () => {
+    expect(matchGlob("*[bot]", "renovate[bot]")).toBe(true);
+    expect(matchGlob("ci-?", "ci-1")).toBe(true);
+    expect(matchGlob("ci-?", "ci-12")).toBe(false);
+    expect(matchGlob("a*a*a*a*b", `${"a".repeat(200)}c`)).toBe(false);
+  });
+
+  it("collapses 40 matrix check_run transitions into per-check terminal states", () => {
+    const events: WfgEvent[] = [];
+    let seq = 1;
+    for (let i = 1; i <= 10; i += 1) {
+      const name = `matrix/job-${i}`;
+      events.push(
+        makeStoredEvent(seq++, {
+          context: name,
+          state: "queued",
+          conclusion: null,
+        }),
+      );
+      events.push(
+        makeStoredEvent(seq++, {
+          context: name,
+          state: "in_progress",
+          conclusion: null,
+        }),
+      );
+      events.push(
+        makeStoredEvent(seq++, {
+          context: name,
+          state: "completed",
+          conclusion: i === 7 ? "failure" : "success",
+        }),
+      );
+      events.push(
+        makeStoredEvent(seq++, {
+          context: name,
+          state: "completed",
+          conclusion: i === 7 ? "failure" : "success",
+        }),
+      );
+    }
+
+    const batch = coalesceDigestEvents(events);
+    expect(batch).not.toBeNull();
+    expect(batch?.checksSummary.checks).toHaveLength(10);
+    expect(batch?.checksSummary.passedCount).toBe(9);
+    expect(batch?.checksSummary.failedChecks).toEqual(["matrix/job-7"]);
+    expect(batch?.checksSummary.pendingCount).toBe(0);
+    expect(batch?.droppedCount).toBe(30);
+    expect(batch?.windowStartCursor).toBe("seq_1");
+    expect(batch?.windowEndCursor).toBe("seq_40");
+  });
+
+  it("scopes comment coalescing and superseded SHAs per PR", () => {
+    const events = [
+      makeStoredEvent(1, {
+        event: "issue_comment",
+        action: "created",
+        marker: "summary-bot",
+        prNumbers: [1],
+        url: "https://example.test/pr/1/comment/1",
+      }),
+      makeStoredEvent(2, {
+        event: "issue_comment",
+        action: "edited",
+        marker: "summary-bot",
+        prNumbers: [1],
+        url: "https://example.test/pr/1/comment/1",
+      }),
+      makeStoredEvent(3, {
+        event: "issue_comment",
+        action: "created",
+        marker: "summary-bot",
+        prNumbers: [2],
+        url: "https://example.test/pr/2/comment/1",
+      }),
+      makeStoredEvent(4, {
+        event: "status",
+        context: "ci/legacy",
+        state: "failure",
+        headSha: "pr2-sha",
+        prNumbers: [2],
+      }),
+      makeStoredEvent(5, {
+        event: "pull_request",
+        action: "synchronize",
+        headSha: "pr1-new-sha",
+        prNumbers: [1],
+      }),
+      makeStoredEvent(6, {
+        event: "push",
+        headSha: "branch-sha",
+        prNumbers: [],
+      }),
+    ];
+
+    const morning = coalesceDigestEvents(events, { morningDigest: true });
+    expect(morning).not.toBeNull();
+    expect(morning?.commentSummaries).toHaveLength(2);
+    expect(
+      morning?.events.some(
+        (ev) => ev.event === "status" && ev.headSha === "pr2-sha" && ev.state === "failure",
+      ),
+    ).toBe(true);
+  });
+
+  it("drops superseded SHA chatter for the same PR when a newer head push arrives", () => {
+    const events = [
+      makeStoredEvent(1, { headSha: "old-sha", context: "ci/lint", state: "queued", conclusion: null }),
+      makeStoredEvent(2, { headSha: "old-sha", context: "ci/lint", state: "completed", conclusion: "success" }),
+      makeStoredEvent(3, { headSha: "old-sha", context: "ci/unit", state: "completed", conclusion: "failure" }),
+      makeStoredEvent(4, { event: "pull_request", action: "synchronize", headSha: "new-sha" }),
+      makeStoredEvent(5, { headSha: "new-sha", context: "ci/lint", state: "completed", conclusion: "success" }),
+    ];
+
+    const normal = coalesceDigestEvents(events);
+    expect(normal).not.toBeNull();
+    expect(normal?.latestHeadSha).toBe("new-sha");
+    expect(normal?.supersededShas).toEqual(["old-sha"]);
+    expect(normal?.checksSummary.checks.map((c) => `${c.headSha}:${c.name}`)).toEqual([
+      "old-sha:ci/unit",
+      "new-sha:ci/lint",
+    ]);
+
+    const morning = coalesceDigestEvents(events, { morningDigest: true });
+    expect(morning).not.toBeNull();
+    expect(morning?.morningDigest).toBe(true);
+    expect(morning?.checksSummary.failedChecks).toEqual([]);
+    expect(morning?.checksSummary.passedCount).toBe(1);
+  });
+
+  it("omits resolved overnight failures and resolved conflicts in Morning Digest", () => {
+    const events = [
+      makeStoredEvent(1, {
+        event: "check_run",
+        context: "ci/flaky",
+        headSha: "sha-a",
+        state: "completed",
+        conclusion: "failure",
+      }),
+      makeStoredEvent(2, {
+        event: "check_run",
+        context: "ci/flaky",
+        headSha: "sha-a",
+        state: "completed",
+        conclusion: "success",
+      }),
+      makeStoredEvent(3, {
+        event: "check_run",
+        context: "ci/broken",
+        headSha: "sha-a",
+        state: "completed",
+        conclusion: "failure",
+      }),
+      makeStoredEvent(4, {
+        event: "pull_request",
+        action: "conflicting",
+        state: "conflicting",
+        headSha: "sha-a",
+        prNumbers: [7],
+      }),
+      makeStoredEvent(5, {
+        event: "pull_request",
+        action: "rebased",
+        state: "clean",
+        headSha: "sha-a",
+        prNumbers: [7],
+      }),
+    ];
+
+    const morning = coalesceDigestEvents(events, { morningDigest: true });
+    expect(morning).not.toBeNull();
+    expect(morning?.checksSummary.passedCount).toBe(1);
+    expect(morning?.checksSummary.failedChecks).toEqual(["ci/broken"]);
+    expect(
+      morning?.events.some((ev) => ev.event === "pull_request" && ev.state === "conflicting"),
+    ).toBe(false);
+  });
+
+  it("flags --urgent-on predicates and excludes normal merge_group merges from queue.ejected", () => {
+    const normalMerge = makeStoredEvent(1, {
+      event: "merge_group",
+      action: "destroyed",
+      state: "merged",
+      conclusion: "merged",
+    });
+    expect(matchUrgentTriggers(normalMerge, ["queue.ejected"])).toEqual([]);
+
+    const urgent = [
+      makeStoredEvent(1, {
+        event: "merge_group",
+        action: "destroyed",
+        state: "ejected",
+      }),
+      makeStoredEvent(2, {
+        event: "pull_request",
+        action: "conflicting",
+        state: "conflicting",
+      }),
+      makeStoredEvent(3, {
+        event: "deployment_review",
+        action: "requested",
+        state: "pending",
+      }),
+    ];
+
+    const batch = coalesceDigestEvents(urgent, {
+      urgentOn: ["queue.ejected", "pr.conflicting", "deploy.approval_needed"],
+    });
+    expect(batch?.urgent).toBe(true);
+    expect(batch?.urgentTriggers).toEqual([
+      "queue.ejected",
+      "pr.conflicting",
+      "deploy.approval_needed",
+    ]);
+  });
+
+  it("keeps steady-state default 5m/12wph stable and widens cleanly under storm pressure", () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const steady = new WakeBudgetTracker();
+    steady.recordWake(baseMs);
+    // 11 remaining => 60m / (11 + 1) = 5m (no oscillation to 15m).
+    expect(steady.effectiveWindowMs("5m", 12, baseMs + 1)).toBe(5 * 60_000);
+
+    const tracker = new WakeBudgetTracker();
+    expect(tracker.effectiveWindowMs("1m", 6, baseMs)).toBe(60_000);
+
+    tracker.recordWake(baseMs);
+    tracker.recordWake(baseMs + 10_000);
+    tracker.recordWake(baseMs + 20_000);
+    // 3 remaining => ~60m / (3 + 1) = 15m step.
+    expect(tracker.effectiveWindowMs("1m", 6, baseMs + 30_000)).toBe(15 * 60_000);
+
+    tracker.recordWake(baseMs + 40_000);
+    tracker.recordWake(baseMs + 50_000);
+    tracker.recordWake(baseMs + 55_000);
+    expect(tracker.remainingBudget(6, baseMs + 60_000)).toBe(0);
+    expect(tracker.effectiveWindowMs("1m", 6, baseMs + 60_000)).toBe(59 * 60_000);
+  });
+});
+
+describe("SnapshotSeedCoalescer", () => {
+  it("coalesces 10 concurrent subscribers into 1 seed call, resets on error, and guards invalidation race", async () => {
+    let calls = 0;
+    let shouldFail = true;
+    const seeder = {
+      async seed(repo: string): Promise<RepoSnapshot> {
+        calls += 1;
+        await Promise.resolve();
+        if (shouldFail) {
+          throw new Error("transient upstream error");
+        }
+        return {
+          repo,
+          seededAtMs: 1000,
+          headSha: "abc123",
+          openPrNumbers: [42],
+        };
+      },
+    };
+
+    const coalescer = new SnapshotSeedCoalescer(seeder, { nowMs: () => 1000 });
+    const failedResults = await Promise.allSettled(
+      Array.from({ length: 10 }, () => coalescer.seedOnce("acme/widget")),
+    );
+    expect(calls).toBe(1);
+    expect(failedResults.every((res) => res.status === "rejected")).toBe(true);
+
+    shouldFail = false;
+    const okResults = await Promise.all(
+      Array.from({ length: 10 }, () => coalescer.seedOnce("acme/widget")),
+    );
+    expect(calls).toBe(2);
+    expect(okResults.every((snap) => snap.headSha === "abc123")).toBe(true);
+
+    let resolveSlow: ((snap: RepoSnapshot) => void) | undefined;
+    const slowSeeder = {
+      seed(): Promise<RepoSnapshot> {
+        return new Promise<RepoSnapshot>((resolve) => {
+          resolveSlow = resolve;
+        });
+      },
+    };
+    const raceCoalescer = new SnapshotSeedCoalescer(slowSeeder, { nowMs: () => 1000 });
+    const inFlight = raceCoalescer.seedOnce("acme/widget");
+    raceCoalescer.invalidate("acme/widget");
+    resolveSlow?.({ repo: "acme/widget", seededAtMs: 1000, headSha: "stale", openPrNumbers: [] });
+    await inFlight;
+    expect(raceCoalescer.getCached("acme/widget")).toBeNull();
+  });
+});
+
+describe("RepoHubCore hibernatable WebSocket protocol, isolation & alarms", () => {
+  it("keeps socket attachments well under 2 KiB, enforces frame byte cap, deduplicates IDs, and closes past 60m with 4001", async () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const socket = new FakeSocket();
+    const alarms = new FakeAlarmScheduler();
+    const hub = new RepoHubCore(
+      sql,
+      { getWebSockets: () => [socket] },
+      alarms,
+      { maxInterestsPerSocket: 2, nowMs: () => baseMs },
+    );
+
+    const attachment = await hub.attachSocket(
+      socket,
+      { socketId: "sock-1", principalId: "user-1", nowMs: baseMs },
+    );
+    expect(parseSocketAttachment(serializeSocketAttachment(attachment))?.principalId).toBe("user-1");
+    expect(socket.rawAttachmentBytes()).toBeLessThan(256);
+    expect(alarms.scheduledAt).toBe(baseMs + WS_MAX_AGE_MS);
+
+    // Reject oversized raw frame before JSON.parse.
+    await hub.handleClientMessage(socket, "x".repeat(MAX_CLIENT_FRAME_BYTES + 1), baseMs);
+    expect(socket.parsedFrames().at(-1)).toMatchObject({
+      type: "error",
+      code: "frame_too_large",
+    });
+
+    // Duplicate IDs deduplicate before cap enforcement.
+    await hub.handleClientMessage(
+      socket,
+      JSON.stringify({
+        type: "interest.add",
+        interests: [
+          { id: "i1", repo: "acme/widget", mode: "digest", window: "5m" },
+          { id: "i1", repo: "acme/widget", mode: "digest", window: "1m" },
+          { id: "i2", repo: "acme/widget", mode: "realtime" },
+        ],
+      }),
+      baseMs,
+    );
+    expect(socket.parsedFrames().at(-1)).toMatchObject({
+      type: "armed",
+      interestIds: ["i1", "i2"],
+    });
+
+    await hub.handleClientMessage(
+      socket,
+      JSON.stringify({
+        type: "interest.add",
+        interests: [{ id: "i3", repo: "acme/widget", mode: "realtime" }],
+      }),
+      baseMs,
+    );
+    expect(socket.parsedFrames().at(-1)).toMatchObject({
+      type: "error",
+      code: "interest_limit_exceeded",
+    });
+
+    await hub.handleClientMessage(
+      socket,
+      JSON.stringify({ type: "interest.remove", interestIds: ["i2"] }),
+      baseMs,
+    );
+    expect(socket.parsedFrames().at(-1)).toMatchObject({
+      type: "armed",
+      interestIds: ["i1"],
+    });
+    expect(socket.rawAttachmentBytes()).toBeLessThan(256);
+
+    const alarmOutcome = await hub.onAlarm(baseMs + WS_MAX_AGE_MS);
+    expect(alarmOutcome.closedRotatedSockets).toBe(1);
+    expect(socket.closed).toEqual([{ code: WS_CLOSE_ROTATE, reason: "max_age_reached" }]);
+    expect(alarms.deletedCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("isolates principals using identical interest IDs and survives a throwing socket during alarm flush", async () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const sockA = new FakeSocket();
+    const sockB = new FakeSocket();
+    const alarms = new FakeAlarmScheduler();
+
+    const hub = new RepoHubCore(sql, { getWebSockets: () => [sockA, sockB] }, alarms, {
+      nowMs: () => baseMs,
+    });
+    await hub.attachSocket(sockA, { socketId: "sa", principalId: "principal-a", nowMs: baseMs });
+    await hub.attachSocket(sockB, { socketId: "sb", principalId: "principal-b", nowMs: baseMs });
+
+    await hub.handleClientMessage(
+      sockA,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "shared", repo: "acme/widget", prNumbers: [1], mode: "digest", window: "5m" }],
+      }),
+      baseMs,
+    );
+    await hub.handleClientMessage(
+      sockB,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "shared", repo: "acme/widget", prNumbers: [2], mode: "digest", window: "5m" }],
+      }),
+      baseMs,
+    );
+
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "pr1-ev",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        prNumbers: [1],
+      }),
+      baseMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "pr2-ev",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+        prNumbers: [2],
+      }),
+      baseMs + 2000,
+    );
+
+    // Force sockA to throw on send; sockB must still receive its own digest.
+    sockA.throwOnSend = true;
+    const outcome = await hub.onAlarm(baseMs + 6 * 60_000);
+    expect(outcome.flushedDigests).toHaveLength(2);
+    const sockBFrames = sockB.parsedFrames().filter((f) => f.type === "digest");
+    expect(sockBFrames).toHaveLength(1);
+    if (sockBFrames[0]?.type === "digest") {
+      expect(sockBFrames[0].digest.events.every((ev) => ev.prNumbers.includes(2))).toBe(true);
+    }
+  });
+
+  it("flushes urgent events during digest-mode --since replay and handles Digest Window straddling Quiet Hours", async () => {
+    const beforeQuietMs = Date.UTC(2026, 5, 1, 21, 58, 0); // 2m before 22:00-07:00 UTC quiet hours
+    const activeOpenMs = Date.UTC(2026, 5, 2, 7, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const socket = new FakeSocket();
+    const alarms = new FakeAlarmScheduler();
+
+    const hub = new RepoHubCore(sql, { getWebSockets: () => [socket] }, alarms, {
+      nowMs: () => beforeQuietMs,
+    });
+
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "missed-urgent",
+        receivedAt: new Date(beforeQuietMs - 10_000).toISOString(),
+        event: "merge_group",
+        action: "destroyed",
+        state: "ejected",
+        conclusion: "ejected",
+      }),
+      beforeQuietMs - 10_000,
+    );
+
+    await hub.attachSocket(socket, { socketId: "sock-straddle", principalId: "user-s", nowMs: beforeQuietMs });
+    await hub.handleClientMessage(
+      socket,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "watch-s",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            since: "seq_0",
+            quietHours: "22:00-07:00 UTC",
+            urgentOn: ["queue.ejected"],
+          },
+        ],
+      }),
+      beforeQuietMs,
+    );
+
+    const urgentReplay = socket.parsedFrames().find((f) => f.type === "digest");
+    expect(urgentReplay?.type).toBe("digest");
+    if (urgentReplay?.type === "digest") {
+      expect(urgentReplay.digest.urgent).toBe(true);
+      expect(urgentReplay.digest.urgentTriggers).toEqual(["queue.ejected"]);
+    }
+
+    // Normal event at 21:58 with 5m window would expire at 22:03 (inside quiet hours) -> deferred to 07:00.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "straddle-ev",
+        receivedAt: new Date(beforeQuietMs).toISOString(),
+        context: "ci/straddle",
+        conclusion: "success",
+      }),
+      beforeQuietMs,
+    );
+    const alarmAtStraddle = await hub.onAlarm(beforeQuietMs + 5 * 60_000);
+    expect(alarmAtStraddle.flushedDigests).toHaveLength(0);
+
+    // Reconnect after 4001 rotation carrying same principalId receives deferred Morning Digest.
+    const rotated = new FakeSocket();
+    const liveSockets: FakeSocket[] = [rotated];
+    const hub2 = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => activeOpenMs - 60_000,
+    });
+    await hub2.attachSocket(rotated, { socketId: "sock-straddle-2", principalId: "user-s", nowMs: activeOpenMs - 60_000 });
+    await hub2.handleClientMessage(
+      rotated,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "watch-s",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            quietHours: "22:00-07:00 UTC",
+            urgentOn: ["queue.ejected"],
+          },
+        ],
+      }),
+      activeOpenMs - 60_000,
+    );
+    const morning = await hub2.onAlarm(activeOpenMs);
+    expect(morning.flushedDigests).toHaveLength(1);
+    expect(morning.flushedDigests[0]?.batch.morningDigest).toBe(true);
+  });
+
+  it("persists pending digests across DO hibernation reload and flushes urgent events immediately without duplicates", async () => {
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const socket = new FakeSocket();
+    const alarms = new FakeAlarmScheduler();
+
+    const hub1 = new RepoHubCore(sql, { getWebSockets: () => [socket] }, alarms, {
+      nowMs: () => baseMs,
+    });
+    await hub1.attachSocket(socket, "sock-digest", baseMs);
+    await hub1.handleClientMessage(
+      socket,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "watch-main",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            urgentOn: ["queue.ejected"],
+          },
+        ],
+      }),
+      baseMs,
+    );
+
+    const normalIngest = await hub1.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "d-1",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        context: "ci/build",
+        conclusion: "success",
+      }),
+      baseMs + 1000,
+    );
+    expect(normalIngest.bufferedDigestCount).toBe(1);
+    expect(normalIngest.deliveredUrgentCount).toBe(0);
+    expect(alarms.scheduledAt).toBe(baseMs + 1000 + 5 * 60_000);
+
+    const hub2 = new RepoHubCore(sql, { getWebSockets: () => [socket] }, alarms, {
+      nowMs: () => baseMs + 5 * 60_000 + 2000,
+    });
+    const flush = await hub2.onAlarm(baseMs + 5 * 60_000 + 2000);
+    expect(flush.flushedDigests).toHaveLength(1);
+    expect(flush.flushedDigests[0]?.interestId).toBe("watch-main");
+    expect(flush.flushedDigests[0]?.batch.checksSummary.passedCount).toBe(1);
+
+    const urgentIngest = await hub2.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "d-urgent",
+        receivedAt: new Date(baseMs + 6 * 60_000).toISOString(),
+        event: "merge_group",
+        action: "destroyed",
+        state: "ejected",
+        conclusion: "ejected",
+      }),
+      baseMs + 6 * 60_000,
+    );
+    expect(urgentIngest.deliveredUrgentCount).toBe(1);
+    const lastFrame = socket.parsedFrames().at(-1);
+    expect(lastFrame?.type).toBe("digest");
+    if (lastFrame?.type === "digest") {
+      expect(lastFrame.digest.urgent).toBe(true);
+      expect(lastFrame.digest.urgentTriggers).toEqual(["queue.ejected"]);
+      expect(lastFrame.digest.events).toHaveLength(1);
+    }
+  });
+
+  it("buffers non-urgent events during Quiet Hours and retains Morning Digest across 4001 rotation", async () => {
+    const quietStartMs = Date.UTC(2026, 5, 1, 23, 0, 0);
+    const activeOpenMs = Date.UTC(2026, 5, 2, 7, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const socket = new FakeSocket();
+    const alarms = new FakeAlarmScheduler();
+    const spy = vi.spyOn(socket, "send");
+
+    const liveSockets: FakeSocket[] = [socket];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => quietStartMs,
+    });
+    await hub.attachSocket(socket, { socketId: "sock-qh", principalId: "user-qh", nowMs: quietStartMs });
+    await hub.handleClientMessage(
+      socket,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "night-watch",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            quietHours: "22:00-07:00 UTC",
+          },
+        ],
+      }),
+      quietStartMs,
+    );
+    const sendsAfterArm = spy.mock.calls.length;
+
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "qh-1",
+        receivedAt: new Date(quietStartMs + 1000).toISOString(),
+        context: "ci/nightly",
+        conclusion: "failure",
+      }),
+      quietStartMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "qh-2",
+        receivedAt: new Date(quietStartMs + 2000).toISOString(),
+        context: "ci/nightly",
+        conclusion: "success",
+      }),
+      quietStartMs + 2000,
+    );
+    expect(spy.mock.calls.length).toBe(sendsAfterArm);
+    const socketMaxAgeMs = quietStartMs + WS_MAX_AGE_MS;
+    expect(alarms.scheduledAt).toBe(socketMaxAgeMs);
+
+    const rotateAlarm = await hub.onAlarm(socketMaxAgeMs);
+    expect(rotateAlarm.closedRotatedSockets).toBe(1);
+    expect(rotateAlarm.flushedDigests).toHaveLength(0);
+    expect(alarms.scheduledAt).toBe(activeOpenMs);
+
+    // If active opening fires while zero sockets are connected, digest is retained for reconnect.
+    liveSockets.splice(0, liveSockets.length);
+    const missedAlarm = await hub.onAlarm(activeOpenMs);
+    expect(missedAlarm.flushedDigests).toHaveLength(0);
+
+    const rotatedSocket = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, rotatedSocket);
+    await hub.attachSocket(rotatedSocket, { socketId: "sock-qh-2", principalId: "user-qh", nowMs: activeOpenMs + 10_000 });
+    await hub.handleClientMessage(
+      rotatedSocket,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "night-watch",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            quietHours: "22:00-07:00 UTC",
+          },
+        ],
+      }),
+      activeOpenMs + 10_000,
+    );
+
+    const morningFlush = await hub.onAlarm(activeOpenMs + 60_000);
+    expect(morningFlush.flushedDigests).toHaveLength(1);
+    const batch = morningFlush.flushedDigests[0]?.batch;
+    expect(batch?.morningDigest).toBe(true);
+    expect(batch?.checksSummary.failedChecks).toEqual([]);
+    expect(batch?.checksSummary.passedCount).toBe(1);
+    expect(rotatedSocket.parsedFrames().at(-1)?.type).toBe("digest");
+  });
+});
