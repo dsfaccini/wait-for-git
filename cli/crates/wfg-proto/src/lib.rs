@@ -309,10 +309,7 @@ fn is_safe_http_url(raw: &str) -> bool {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    true
+    !(authority.is_empty() || authority.contains('@'))
 }
 
 impl VerdictOutput {
