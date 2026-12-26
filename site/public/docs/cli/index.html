@@ -197,8 +197,9 @@ wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
       <p>
         When several local CLI processes wait concurrently, <code>wfg</code> can route them through
         the optional per-user <strong>Local Multiplexer</strong> at
-        <code>$XDG_RUNTIME_DIR/wfg.sock</code>. The multiplexer shares a single outbound WebSocket
-        connection to the Gateway and rotates connections with make-before-break handoff.
+        <code>$XDG_RUNTIME_DIR/wfg.sock</code>. The multiplexer shares one outbound WebSocket
+        connection per repository owner to the Gateway and rotates connections with
+        make-before-break handoff.
       </p>
     </main>
 

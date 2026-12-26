@@ -157,6 +157,7 @@ export interface RepoHubCoreOptions {
     interestIds: readonly string[],
     interests: readonly Interest[],
   ) => void;
+  readonly onSocketDetached?: (socketId: string) => void;
 }
 
 export interface AttachSocketOptions {
@@ -327,6 +328,7 @@ export class RepoHubCore {
         interests: readonly Interest[],
       ) => void)
     | undefined;
+  private readonly onSocketDetached: ((socketId: string) => void) | undefined;
   private readonly waitTargetCheckAtMs = new Map<string, number>();
 
   public constructor(
@@ -351,11 +353,31 @@ export class RepoHubCore {
     this.authorizeRepo = options.authorizeRepo;
     this.evaluateWaitTarget = options.evaluateWaitTarget;
     this.onInterestArmed = options.onInterestArmed;
+    this.onSocketDetached = options.onSocketDetached;
     this.ringBuffer = new EventRingBuffer(sql, {
       ttlMs: this.ttlMs,
       maxEvents: options.maxEvents ?? DEFAULT_RING_BUFFER_MAX_EVENTS,
       nowMs: this.nowMs,
     });
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_wait_checks (socket_id TEXT NOT NULL, interest_id TEXT NOT NULL, check_at_ms INTEGER NOT NULL, PRIMARY KEY (socket_id, interest_id))",
+    );
+    const savedWaitChecks = this.sql.exec(
+      "SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks",
+    );
+    for (const row of savedWaitChecks) {
+      const socketId = row["socket_id"];
+      const interestId = row["interest_id"];
+      const checkAtMs = row["check_at_ms"];
+      if (
+        typeof socketId === "string" &&
+        typeof interestId === "string" &&
+        typeof checkAtMs === "number" &&
+        Number.isFinite(checkAtMs)
+      ) {
+        this.waitTargetCheckAtMs.set(`${socketId}\0${interestId}`, checkAtMs);
+      }
+    }
     this.seedCoalescer = options.seeder
       ? new SnapshotSeedCoalescer(options.seeder, {
           nowMs: this.nowMs,
@@ -562,7 +584,7 @@ export class RepoHubCore {
       );
 
       for (const removed of removedInterests) {
-        this.waitTargetCheckAtMs.delete(`${attachment.socketId}\0${removed.id}`);
+        this.deleteWaitCheck(attachment.socketId, removed.id);
         const subKey = buildSubscriptionKey(attachment.principalId, removed.id, removed.repo);
         if (
           !this.hasLiveSocketForSubscription(
@@ -702,7 +724,6 @@ export class RepoHubCore {
           if (interest.waitTarget === undefined) {
             continue;
           }
-          const checkKey = `${attachment.socketId}\0${interest.id}`;
           const evaluation = this.evaluateWaitTarget(
             interest.repo,
             interest.waitTarget,
@@ -720,9 +741,9 @@ export class RepoHubCore {
               evalCursorUpdated = latestCursor;
             }
           } else if (evaluation.nextCheckAtMs !== undefined) {
-            this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+            this.setWaitCheck(attachment.socketId, interest.id, evaluation.nextCheckAtMs);
           } else {
-            this.waitTargetCheckAtMs.delete(checkKey);
+            this.deleteWaitCheck(attachment.socketId, interest.id);
           }
         }
         if (evalCursorUpdated !== lastCursor) {
@@ -781,6 +802,17 @@ export class RepoHubCore {
         let cursorUpdated = attachment.lastCursor;
 
         for (const interest of interests) {
+          if (
+            this.authorizeRepo !== undefined &&
+            !this.authorizeRepo(interest.repo, {
+              socketId: attachment.socketId,
+              principalId: attachment.principalId,
+            })
+          ) {
+            this.removeSocketInterest(attachment.socketId, interest.id);
+            continue;
+          }
+
           if (interest.waitTarget !== undefined) {
             if (
               event.repo.toLowerCase() !== interest.repo.toLowerCase() ||
@@ -788,7 +820,6 @@ export class RepoHubCore {
             ) {
               continue;
             }
-            const checkKey = `${attachment.socketId}\0${interest.id}`;
             const evaluation = this.evaluateWaitTarget(
               interest.repo,
               interest.waitTarget,
@@ -807,9 +838,9 @@ export class RepoHubCore {
                 deliveredRealtimeCount += 1;
               }
             } else if (evaluation.nextCheckAtMs !== undefined) {
-              this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+              this.setWaitCheck(attachment.socketId, interest.id, evaluation.nextCheckAtMs);
             } else {
-              this.waitTargetCheckAtMs.delete(checkKey);
+              this.deleteWaitCheck(attachment.socketId, interest.id);
             }
             continue;
           }
@@ -1015,17 +1046,42 @@ export class RepoHubCore {
     };
   }
 
-  public detachSocket(socketId: string): void {
+  private setWaitCheck(socketId: string, interestId: string, checkAtMs: number): void {
+    this.waitTargetCheckAtMs.set(`${socketId}\0${interestId}`, checkAtMs);
     this.sql.exec(
-      "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
+      "INSERT INTO repo_hub_wait_checks (socket_id, interest_id, check_at_ms) VALUES (?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET check_at_ms = excluded.check_at_ms",
       socketId,
+      interestId,
+      checkAtMs,
     );
+  }
+
+  private deleteWaitCheck(socketId: string, interestId: string): void {
+    this.waitTargetCheckAtMs.delete(`${socketId}\0${interestId}`);
+    this.sql.exec(
+      "DELETE FROM repo_hub_wait_checks WHERE socket_id = ? AND interest_id = ?",
+      socketId,
+      interestId,
+    );
+  }
+
+  private deleteAllWaitChecksForSocket(socketId: string): void {
     const prefix = `${socketId}\0`;
     for (const key of Array.from(this.waitTargetCheckAtMs.keys())) {
       if (key.startsWith(prefix)) {
         this.waitTargetCheckAtMs.delete(key);
       }
     }
+    this.sql.exec("DELETE FROM repo_hub_wait_checks WHERE socket_id = ?", socketId);
+  }
+
+  public detachSocket(socketId: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
+      socketId,
+    );
+    this.deleteAllWaitChecksForSocket(socketId);
+    this.onSocketDetached?.(socketId);
   }
 
   private removeSocketInterest(socketId: string, interestId: string): void {
@@ -1034,7 +1090,7 @@ export class RepoHubCore {
       socketId,
       interestId,
     );
-    this.waitTargetCheckAtMs.delete(`${socketId}\0${interestId}`);
+    this.deleteWaitCheck(socketId, interestId);
   }
 
   public evaluatePendingWaitTargets(nowMs: number = this.nowMs()): number {
@@ -1052,6 +1108,16 @@ export class RepoHubCore {
       let cursorUpdated = attachment.lastCursor;
       for (const interest of interests) {
         if (interest.waitTarget === undefined) {
+          continue;
+        }
+        if (
+          this.authorizeRepo !== undefined &&
+          !this.authorizeRepo(interest.repo, {
+            socketId: attachment.socketId,
+            principalId: attachment.principalId,
+          })
+        ) {
+          this.removeSocketInterest(attachment.socketId, interest.id);
           continue;
         }
         const checkKey = `${attachment.socketId}\0${interest.id}`;
@@ -1077,9 +1143,9 @@ export class RepoHubCore {
             verdictsSent += 1;
           }
         } else if (evaluation.nextCheckAtMs !== undefined) {
-          this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+          this.setWaitCheck(attachment.socketId, interest.id, evaluation.nextCheckAtMs);
         } else {
-          this.waitTargetCheckAtMs.delete(checkKey);
+          this.deleteWaitCheck(attachment.socketId, interest.id);
         }
       }
       if (cursorUpdated !== attachment.lastCursor) {
@@ -1219,6 +1285,13 @@ export class RepoHubCore {
     principalId: string,
     interests: readonly Interest[],
   ): void {
+    const keepIds = new Set(interests.map((item) => item.id));
+    const prefix = `${socketId}\0`;
+    for (const key of Array.from(this.waitTargetCheckAtMs.keys())) {
+      if (key.startsWith(prefix) && !keepIds.has(key.slice(prefix.length))) {
+        this.deleteWaitCheck(socketId, key.slice(prefix.length));
+      }
+    }
     this.sql.exec(
       "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
       socketId,

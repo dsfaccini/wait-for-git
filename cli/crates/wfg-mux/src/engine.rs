@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -198,19 +198,43 @@ pub struct MuxStats {
     pub reconnect_count: u64,
 }
 
+fn repo_owner(repo: &str) -> String {
+    repo.split_once('/')
+        .map(|(owner, _)| owner)
+        .unwrap_or(repo)
+        .to_ascii_lowercase()
+}
+
+#[derive(Default)]
+struct OwnerPrimary {
+    conn: Option<Box<dyn UpstreamConnection>>,
+    opened_at: Option<Instant>,
+    last_activity: Option<Instant>,
+    last_heartbeat_at: Option<Instant>,
+    next_reconnect_at: Option<Instant>,
+    next_rotate_retry_at: Option<Instant>,
+    consecutive_connect_failures: u32,
+    reconnect_count: u64,
+}
+
+impl OwnerPrimary {
+    fn drop_conn(&mut self) {
+        if let Some(mut old) = self.conn.take() {
+            old.close();
+        }
+        self.opened_at = None;
+        self.last_activity = None;
+        self.last_heartbeat_at = None;
+    }
+}
+
 struct MuxEngine {
     config: MuxConfig,
     connector: Arc<dyn UpstreamConnector>,
     started_at: Instant,
-    primary: Option<Box<dyn UpstreamConnection>>,
-    primary_opened_at: Option<Instant>,
-    last_primary_activity: Option<Instant>,
-    last_heartbeat_at: Option<Instant>,
-    next_reconnect_at: Option<Instant>,
-    next_rotate_retry_at: Option<Instant>,
+    primaries: BTreeMap<String, OwnerPrimary>,
     rotation_count: u64,
     reconnect_count: u64,
-    consecutive_connect_failures: u32,
     waiters: Vec<WaiterState>,
     socket_path: String,
 }
@@ -221,15 +245,9 @@ impl MuxEngine {
             config,
             connector,
             started_at: Instant::now(),
-            primary: None,
-            primary_opened_at: None,
-            last_primary_activity: None,
-            last_heartbeat_at: None,
-            next_reconnect_at: None,
-            next_rotate_retry_at: None,
+            primaries: BTreeMap::new(),
             rotation_count: 0,
             reconnect_count: 0,
-            consecutive_connect_failures: 0,
             waiters: Vec::new(),
             socket_path,
         }
@@ -239,14 +257,33 @@ impl MuxEngine {
         MuxStats {
             uptime_secs: self.started_at.elapsed().as_secs(),
             active_waiters: self.waiters.len(),
-            primary_connected: self.primary.is_some(),
+            primary_connected: self.primaries.values().any(|p| p.conn.is_some()),
             rotation_count: self.rotation_count,
             reconnect_count: self.reconnect_count,
         }
     }
 
-    fn interest_entries(&self) -> Vec<WireInterest> {
-        self.waiters.iter().map(build_wire_interest).collect()
+    fn active_owners(&self) -> Vec<String> {
+        let owners: BTreeSet<String> = self
+            .waiters
+            .iter()
+            .map(|w| repo_owner(w.subscription.repo()))
+            .collect();
+        owners.into_iter().collect()
+    }
+
+    fn has_waiters_for_owner(&self, owner: &str) -> bool {
+        self.waiters
+            .iter()
+            .any(|w| repo_owner(w.subscription.repo()) == owner)
+    }
+
+    fn interest_entries_for_owner(&self, owner: &str) -> Vec<WireInterest> {
+        self.waiters
+            .iter()
+            .filter(|w| repo_owner(w.subscription.repo()) == owner)
+            .map(build_wire_interest)
+            .collect()
     }
 
     fn backoff_delay(&self, attempts: u32) -> Duration {
@@ -284,6 +321,7 @@ impl MuxEngine {
             return;
         }
 
+        let owner = repo_owner(subscription.repo());
         let initial_cursor = since.or_else(|| subscription.since().map(str::to_owned));
         let latest_seq = initial_cursor.as_deref().and_then(|c| parse_cursor(c).ok());
         let now = Instant::now();
@@ -322,108 +360,147 @@ impl MuxEngine {
             streaming,
         });
 
-        self.sync_interests_on_primary();
+        self.sync_interests_for_owner(&owner);
     }
 
     fn remove_waiter(&mut self, waiter_id: &str) {
-        let before = self.waiters.len();
-        self.waiters.retain(|w| w.id != waiter_id);
-        if self.waiters.len() != before {
-            self.on_waiter_count_shrunk();
+        let mut affected = BTreeSet::new();
+        self.waiters.retain(|w| {
+            if w.id == waiter_id {
+                affected.insert(repo_owner(w.subscription.repo()));
+                false
+            } else {
+                true
+            }
+        });
+        self.sync_affected_owners(affected);
+    }
+
+    fn sync_affected_owners(&mut self, owners: BTreeSet<String>) {
+        for owner in owners {
+            self.sync_interests_for_owner(&owner);
         }
     }
 
-    fn on_waiter_count_shrunk(&mut self) {
-        if self.waiters.is_empty() {
-            self.drop_primary();
-            self.next_reconnect_at = None;
-            self.next_rotate_retry_at = None;
-        } else {
-            self.sync_interests_on_primary();
-        }
-    }
-
-    fn sync_interests_on_primary(&mut self) {
-        if self.waiters.is_empty() {
+    fn sync_interests_for_owner(&mut self, owner: &str) {
+        if !self.has_waiters_for_owner(owner) {
+            if let Some(mut primary) = self.primaries.remove(owner) {
+                primary.drop_conn();
+            }
             return;
         }
-        let entries = self.interest_entries();
-        if let Some(conn) = &mut self.primary
-            && conn
-                .send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
-                .is_err()
+        let entries = self.interest_entries_for_owner(owner);
+        let send_failed = if let Some(primary) = self.primaries.get_mut(owner)
+            && let Some(conn) = &mut primary.conn
         {
-            self.drop_primary();
+            conn.send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
+                .is_err()
+        } else {
+            false
+        };
+        if send_failed && let Some(primary) = self.primaries.get_mut(owner) {
+            primary.drop_conn();
         }
     }
 
-    fn drop_primary(&mut self) {
-        if let Some(mut old) = self.primary.take() {
-            old.close();
+    fn drop_all_primaries(&mut self) {
+        for mut primary in std::mem::take(&mut self.primaries).into_values() {
+            primary.drop_conn();
         }
-        self.primary_opened_at = None;
-        self.last_primary_activity = None;
-        self.last_heartbeat_at = None;
     }
 
-    fn min_waiter_remaining(&self) -> Duration {
+    fn min_waiter_remaining_for_owner(&self, owner: &str) -> Duration {
         let now = Instant::now();
         self.waiters
             .iter()
+            .filter(|w| repo_owner(w.subscription.repo()) == owner)
             .filter_map(|w| w.deadline.map(|dl| dl.saturating_duration_since(now)))
             .min()
             .unwrap_or(Duration::from_secs(10))
     }
 
-    fn ensure_primary(&mut self) -> Result<(), UpstreamError> {
-        if self.primary.is_some() || self.waiters.is_empty() {
+    fn ensure_primary_for_owner(&mut self, owner: &str) -> Result<(), UpstreamError> {
+        if !self.has_waiters_for_owner(owner) {
             return Ok(());
         }
-        if let Some(retry_at) = self.next_reconnect_at
-            && Instant::now() < retry_at
-        {
-            return Ok(());
+        if let Some(primary) = self.primaries.get(owner) {
+            if primary.conn.is_some() {
+                return Ok(());
+            }
+            if let Some(retry_at) = primary.next_reconnect_at
+                && Instant::now() < retry_at
+            {
+                return Ok(());
+            }
         }
-        let timeout = self.min_waiter_remaining().min(Duration::from_secs(10));
-        let mut conn = match self.connector.connect_with_timeout(timeout) {
+        let timeout = self
+            .min_waiter_remaining_for_owner(owner)
+            .min(Duration::from_secs(10));
+        let mut conn = match self.connector.connect_for_owner(Some(owner), timeout) {
             Ok(c) => c,
             Err(err) => {
-                self.consecutive_connect_failures =
-                    self.consecutive_connect_failures.saturating_add(1);
-                let delay = self.backoff_delay(self.consecutive_connect_failures);
-                self.next_reconnect_at = Instant::now().checked_add(delay);
+                let attempts = {
+                    let primary = self.primaries.entry(owner.to_owned()).or_default();
+                    primary.consecutive_connect_failures =
+                        primary.consecutive_connect_failures.saturating_add(1);
+                    primary.consecutive_connect_failures
+                };
+                let delay = self.backoff_delay(attempts);
+                self.primaries
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .next_reconnect_at = Instant::now().checked_add(delay);
                 return Err(err);
             }
         };
-        let entries = self.interest_entries();
+        let entries = self.interest_entries_for_owner(owner);
         if let Err(err) = conn.send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
         {
             conn.close();
-            self.consecutive_connect_failures = self.consecutive_connect_failures.saturating_add(1);
-            let delay = self.backoff_delay(self.consecutive_connect_failures);
-            self.next_reconnect_at = Instant::now().checked_add(delay);
+            let attempts = {
+                let primary = self.primaries.entry(owner.to_owned()).or_default();
+                primary.consecutive_connect_failures =
+                    primary.consecutive_connect_failures.saturating_add(1);
+                primary.consecutive_connect_failures
+            };
+            let delay = self.backoff_delay(attempts);
+            self.primaries
+                .entry(owner.to_owned())
+                .or_default()
+                .next_reconnect_at = Instant::now().checked_add(delay);
             return Err(err);
         }
         let now = Instant::now();
-        self.primary = Some(conn);
-        self.primary_opened_at = Some(now);
-        self.last_primary_activity = Some(now);
-        self.last_heartbeat_at = Some(now);
-        self.next_reconnect_at = None;
-        self.next_rotate_retry_at = None;
-        self.consecutive_connect_failures = 0;
+        let primary = self.primaries.entry(owner.to_owned()).or_default();
+        primary.conn = Some(conn);
+        primary.opened_at = Some(now);
+        primary.last_activity = Some(now);
+        primary.last_heartbeat_at = Some(now);
+        primary.next_reconnect_at = None;
+        primary.next_rotate_retry_at = None;
+        primary.consecutive_connect_failures = 0;
+        primary.reconnect_count = 0;
         Ok(())
     }
 
-    /// Perform make-before-break rotation: open replacement, sync interests,
-    /// drain trailing frames from old primary within a bounded overlap window
-    /// (deduping `deliveryId`), promote replacement, and close old primary cleanly.
+    /// Perform make-before-break rotation for a single owner shard: open replacement,
+    /// sync that owner's interests, drain trailing frames from old primary within a
+    /// bounded overlap window (deduping `deliveryId`), re-sync if waiters changed during
+    /// drain, promote replacement, and close old primary cleanly.
     ///
-    /// On failure, the still-healthy `self.primary` is left intact!
-    fn rotate_make_before_break(&mut self) -> Result<(), UpstreamError> {
-        let timeout = self.min_waiter_remaining().min(Duration::from_secs(10));
-        let mut replacement = self.connector.connect_with_timeout(timeout)?;
-        let entries = self.interest_entries();
+    /// On failure, the still-healthy owner primary is left intact!
+    fn rotate_make_before_break_for_owner(&mut self, owner: &str) -> Result<(), UpstreamError> {
+        let timeout = self
+            .min_waiter_remaining_for_owner(owner)
+            .min(Duration::from_secs(10));
+        let mut replacement = self.connector.connect_for_owner(Some(owner), timeout)?;
+        let entries = self.interest_entries_for_owner(owner);
+        let before_ids: BTreeSet<String> = self
+            .waiters
+            .iter()
+            .filter(|w| repo_owner(w.subscription.repo()) == owner)
+            .map(|w| w.id.clone())
+            .collect();
         if let Err(err) =
             replacement.send_frame(&GatewayClientFrame::SyncInterests { interests: entries })
         {
@@ -431,13 +508,20 @@ impl MuxEngine {
             return Err(err);
         }
 
-        if let Some(mut old) = self.primary.take() {
+        let old_conn = self.primaries.get_mut(owner).and_then(|p| {
+            let taken = p.conn.take();
+            p.opened_at = None;
+            p.last_activity = None;
+            p.last_heartbeat_at = None;
+            taken
+        });
+        if let Some(mut old) = old_conn {
             let drain_deadline = Instant::now() + Duration::from_millis(ROTATION_OVERLAP_MS);
             while Instant::now() < drain_deadline {
                 let left = drain_deadline.saturating_duration_since(Instant::now());
                 match old.recv_frame(left.min(Duration::from_millis(10))) {
                     Ok(Some(frame)) => {
-                        let _ = self.handle_server_frame(frame);
+                        let _ = self.handle_server_frame_for_owner(owner, frame);
                     }
                     Ok(None) | Err(_) => break,
                 }
@@ -445,30 +529,58 @@ impl MuxEngine {
             old.close();
         }
 
-        if self.waiters.is_empty() {
+        if !self.has_waiters_for_owner(owner) {
             replacement.close();
-            self.next_rotate_retry_at = None;
+            if let Some(mut primary) = self.primaries.remove(owner) {
+                primary.drop_conn();
+            }
             return Ok(());
         }
 
+        let after_ids: BTreeSet<String> = self
+            .waiters
+            .iter()
+            .filter(|w| repo_owner(w.subscription.repo()) == owner)
+            .map(|w| w.id.clone())
+            .collect();
+        if after_ids != before_ids {
+            let updated_entries = self.interest_entries_for_owner(owner);
+            if let Err(err) = replacement.send_frame(&GatewayClientFrame::SyncInterests {
+                interests: updated_entries,
+            }) {
+                replacement.close();
+                return Err(err);
+            }
+        }
+
         let now = Instant::now();
-        self.primary = Some(replacement);
-        self.primary_opened_at = Some(now);
-        self.last_primary_activity = Some(now);
-        self.last_heartbeat_at = Some(now);
-        self.next_rotate_retry_at = None;
+        let primary = self.primaries.entry(owner.to_owned()).or_default();
+        primary.conn = Some(replacement);
+        primary.opened_at = Some(now);
+        primary.last_activity = Some(now);
+        primary.last_heartbeat_at = Some(now);
+        primary.next_rotate_retry_at = None;
         self.rotation_count += 1;
         Ok(())
     }
 
-    fn handle_disconnect_for_waiters(&mut self, err: &UpstreamError) {
-        self.drop_primary();
+    fn handle_disconnect_for_owner(&mut self, owner: &str, err: &UpstreamError) {
+        let consecutive_failures = if let Some(primary) = self.primaries.get_mut(owner) {
+            primary.drop_conn();
+            primary.consecutive_connect_failures
+        } else {
+            0
+        };
 
         let mut keep = Vec::new();
         let fatal_no_retry = matches!(err, UpstreamError::AuthFailed(_))
-            || self.consecutive_connect_failures >= self.config.max_reconnect_attempts;
+            || consecutive_failures >= self.config.max_reconnect_attempts;
 
         for mut waiter in self.waiters.drain(..) {
+            if repo_owner(waiter.subscription.repo()) != owner {
+                keep.push(waiter);
+                continue;
+            }
             if !waiter.collected_events.is_empty() {
                 if let Some(resp) = waiter.flush_collected_events() {
                     let _ = waiter.tx.send(resp);
@@ -492,23 +604,43 @@ impl MuxEngine {
             }
         }
         self.waiters = keep;
-        if !self.waiters.is_empty() {
+        if self.has_waiters_for_owner(owner) {
             self.reconnect_count += 1;
-            if self.next_reconnect_at.is_none() {
-                let delay = self.backoff_delay(self.reconnect_count.min(10) as u32);
-                self.next_reconnect_at = Instant::now().checked_add(delay);
+            let (needs_retry, attempts) = {
+                let primary = self.primaries.entry(owner.to_owned()).or_default();
+                primary.reconnect_count += 1;
+                let attempts = if primary.consecutive_connect_failures > 0 {
+                    primary.consecutive_connect_failures
+                } else {
+                    primary.reconnect_count.min(10) as u32
+                };
+                (primary.next_reconnect_at.is_none(), attempts)
+            };
+            if needs_retry {
+                let delay = self.backoff_delay(attempts);
+                self.primaries
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .next_reconnect_at = Instant::now().checked_add(delay);
             }
+        } else if let Some(mut primary) = self.primaries.remove(owner) {
+            primary.drop_conn();
         }
     }
 
     /// Returns `true` if the server asked us to rotate (`Rotate` frame / close code 4001).
-    fn handle_server_frame(&mut self, frame: GatewayServerFrame) -> bool {
-        self.last_primary_activity = Some(Instant::now());
+    fn handle_server_frame_for_owner(&mut self, owner: &str, frame: GatewayServerFrame) -> bool {
+        if let Some(primary) = self.primaries.get_mut(owner) {
+            primary.last_activity = Some(Instant::now());
+        }
         match frame {
             GatewayServerFrame::Armed { latest_cursor, .. } => {
                 if let Ok(seq) = parse_cursor(&latest_cursor) {
                     for waiter in &mut self.waiters {
-                        if waiter.latest_seq.is_none() && waiter.batch_start_cursor.is_none() {
+                        if repo_owner(waiter.subscription.repo()) == owner
+                            && waiter.latest_seq.is_none()
+                            && waiter.batch_start_cursor.is_none()
+                        {
                             waiter.latest_seq = Some(seq);
                         }
                     }
@@ -525,6 +657,10 @@ impl MuxEngine {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
+                    if repo_owner(waiter.subscription.repo()) != owner {
+                        keep.push(waiter);
+                        continue;
+                    }
                     let targeted = interest_id.as_deref().is_none_or(|id| id == waiter.id);
                     if targeted {
                         if !waiter.collected_events.is_empty()
@@ -543,7 +679,7 @@ impl MuxEngine {
                 }
                 self.waiters = keep;
                 if self.waiters.len() != before {
-                    self.on_waiter_count_shrunk();
+                    self.sync_interests_for_owner(owner);
                 }
                 false
             }
@@ -555,6 +691,10 @@ impl MuxEngine {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for waiter in self.waiters.drain(..) {
+                    if repo_owner(waiter.subscription.repo()) != owner {
+                        keep.push(waiter);
+                        continue;
+                    }
                     let matches = match interest_id.as_deref() {
                         Some(id) => id == waiter.id,
                         None => {
@@ -573,7 +713,7 @@ impl MuxEngine {
                 }
                 self.waiters = keep;
                 if self.waiters.len() != before {
-                    self.on_waiter_count_shrunk();
+                    self.sync_interests_for_owner(owner);
                 }
                 false
             }
@@ -585,6 +725,10 @@ impl MuxEngine {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
+                    if repo_owner(waiter.subscription.repo()) != owner {
+                        keep.push(waiter);
+                        continue;
+                    }
                     let matches = match interest_id.as_deref() {
                         Some(id) => id == waiter.id,
                         None => {
@@ -610,7 +754,7 @@ impl MuxEngine {
                 }
                 self.waiters = keep;
                 if self.waiters.len() != before {
-                    self.on_waiter_count_shrunk();
+                    self.sync_interests_for_owner(owner);
                 }
                 false
             }
@@ -621,6 +765,10 @@ impl MuxEngine {
                 let before = self.waiters.len();
                 let mut keep = Vec::new();
                 for mut waiter in self.waiters.drain(..) {
+                    if repo_owner(waiter.subscription.repo()) != owner {
+                        keep.push(waiter);
+                        continue;
+                    }
                     if let Some(ref target_id) = interest_id
                         && target_id != &waiter.id
                     {
@@ -677,7 +825,7 @@ impl MuxEngine {
                 }
                 self.waiters = keep;
                 if self.waiters.len() != before {
-                    self.on_waiter_count_shrunk();
+                    self.sync_interests_for_owner(owner);
                 }
                 false
             }
@@ -686,9 +834,10 @@ impl MuxEngine {
 
     fn tick_timers(&mut self) {
         let now = Instant::now();
-        let before = self.waiters.len();
+        let mut affected = BTreeSet::new();
         let mut keep = Vec::new();
         for mut waiter in self.waiters.drain(..) {
+            let owner = repo_owner(waiter.subscription.repo());
             // Real-time settle timer expiration.
             if let (Some(settle), Some(last_match)) = (waiter.settle_duration, waiter.last_match_at)
                 && !waiter.collected_events.is_empty()
@@ -699,6 +848,8 @@ impl MuxEngine {
                 }
                 if waiter.streaming {
                     keep.push(waiter);
+                } else {
+                    affected.insert(owner);
                 }
                 continue;
             }
@@ -713,6 +864,8 @@ impl MuxEngine {
                     }
                     if waiter.streaming {
                         keep.push(waiter);
+                    } else {
+                        affected.insert(owner);
                     }
                     continue;
                 } else if let Some(win) = waiter.window_duration {
@@ -738,97 +891,199 @@ impl MuxEngine {
                     );
                     let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
                 }
+                affected.insert(owner);
                 continue;
             }
 
             keep.push(waiter);
         }
         self.waiters = keep;
-        if self.waiters.len() != before {
-            self.on_waiter_count_shrunk();
-        }
+        self.sync_affected_owners(affected);
 
-        if self.waiters.is_empty() {
-            return;
-        }
+        let owners = self.active_owners();
+        for owner in owners {
+            // Silent peer detection.
+            let silent = self.primaries.get(&owner).is_some_and(|p| {
+                p.conn.is_some()
+                    && p.last_activity.is_some_and(|last| {
+                        now.duration_since(last) >= self.config.silent_peer_drop
+                    })
+            });
+            if silent {
+                self.handle_disconnect_for_owner(
+                    &owner,
+                    &UpstreamError::Disconnected("silent upstream peer timeout".to_owned()),
+                );
+            }
 
-        // Silent peer detection.
-        if self.primary.is_some()
-            && let Some(last_act) = self.last_primary_activity
-            && now.duration_since(last_act) >= self.config.silent_peer_drop
-        {
-            self.handle_disconnect_for_waiters(&UpstreamError::Disconnected(
-                "silent upstream peer timeout".to_owned(),
-            ));
-        }
+            if !self.has_waiters_for_owner(&owner) {
+                continue;
+            }
 
-        // Make-before-break scheduled rotation (keep healthy primary alive on failure!).
-        let rotate_ready = self
-            .next_rotate_retry_at
-            .is_none_or(|retry_at| now >= retry_at);
-        if rotate_ready
-            && self.primary.is_some()
-            && let Some(opened_at) = self.primary_opened_at
-            && now.duration_since(opened_at) >= self.config.rotate_after
-            && let Err(_err) = self.rotate_make_before_break()
-        {
-            self.next_rotate_retry_at = now.checked_add(self.backoff_delay(1));
-        }
+            // Make-before-break scheduled rotation (keep healthy primary alive on failure!).
+            let should_rotate = self.primaries.get(&owner).is_some_and(|p| {
+                p.conn.is_some()
+                    && p.next_rotate_retry_at
+                        .is_none_or(|retry_at| now >= retry_at)
+                    && p.opened_at.is_some_and(|opened| {
+                        now.duration_since(opened) >= self.config.rotate_after
+                    })
+            });
+            if should_rotate && self.rotate_make_before_break_for_owner(&owner).is_err() {
+                let delay = self.backoff_delay(1);
+                if let Some(primary) = self.primaries.get_mut(&owner) {
+                    primary.next_rotate_retry_at = now.checked_add(delay);
+                }
+            }
 
-        // Periodic heartbeat.
-        if let Some(conn) = &mut self.primary
-            && let Some(last_hb) = self.last_heartbeat_at
-            && now.duration_since(last_hb) >= self.config.heartbeat_interval
-        {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            if conn
-                .send_frame(&GatewayClientFrame::Heartbeat { client_time_ms: ms })
-                .is_ok()
-            {
-                self.last_heartbeat_at = Some(now);
-            } else {
-                self.handle_disconnect_for_waiters(&UpstreamError::Disconnected(
-                    "heartbeat send failed".to_owned(),
-                ));
+            // Periodic heartbeat.
+            let hb_due = self.primaries.get(&owner).is_some_and(|p| {
+                p.conn.is_some()
+                    && p.last_heartbeat_at.is_some_and(|last| {
+                        now.duration_since(last) >= self.config.heartbeat_interval
+                    })
+            });
+            if hb_due {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let send_ok = if let Some(primary) = self.primaries.get_mut(&owner)
+                    && let Some(conn) = &mut primary.conn
+                {
+                    if conn
+                        .send_frame(&GatewayClientFrame::Heartbeat { client_time_ms: ms })
+                        .is_ok()
+                    {
+                        primary.last_heartbeat_at = Some(now);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if !send_ok {
+                    self.handle_disconnect_for_owner(
+                        &owner,
+                        &UpstreamError::Disconnected("heartbeat send failed".to_owned()),
+                    );
+                }
             }
         }
     }
 
     fn step_io(&mut self) {
-        if self.waiters.is_empty() {
+        let owners = self.active_owners();
+        if owners.is_empty() {
             return;
         }
-        if let Err(err) = self.ensure_primary() {
-            self.handle_disconnect_for_waiters(&err);
-            return;
-        }
-        let poll_res = if let Some(conn) = &mut self.primary {
-            conn.recv_frame(self.config.poll_interval)
+        let per_owner_poll = if owners.len() == 1 {
+            self.config.poll_interval
         } else {
-            return;
+            (self.config.poll_interval / (owners.len() as u32)).max(Duration::from_millis(1))
         };
-        match poll_res {
-            Ok(Some(frame)) => {
-                let should_rotate = self.handle_server_frame(frame);
-                if should_rotate && !self.waiters.is_empty() {
-                    // Server-initiated rotate (4001): if replacement fails, drop and reconnect.
-                    if let Err(err) = self.rotate_make_before_break() {
-                        self.handle_disconnect_for_waiters(&err);
+
+        let mut did_io = false;
+        for owner in owners {
+            let was_disconnected = self.primaries.get(&owner).is_none_or(|p| p.conn.is_none());
+            if let Err(err) = self.ensure_primary_for_owner(&owner) {
+                did_io = true;
+                self.handle_disconnect_for_owner(&owner, &err);
+                continue;
+            }
+            if was_disconnected && self.primaries.get(&owner).is_some_and(|p| p.conn.is_some()) {
+                did_io = true;
+            }
+            let poll_res = if let Some(primary) = self.primaries.get_mut(&owner)
+                && let Some(conn) = &mut primary.conn
+            {
+                did_io = true;
+                conn.recv_frame(per_owner_poll)
+            } else {
+                continue;
+            };
+            match poll_res {
+                Ok(Some(frame)) => {
+                    let should_rotate = self.handle_server_frame_for_owner(&owner, frame);
+                    if should_rotate
+                        && self.has_waiters_for_owner(&owner)
+                        && let Err(err) = self.rotate_make_before_break_for_owner(&owner)
+                    {
+                        self.handle_disconnect_for_owner(&owner, &err);
+                        continue;
+                    }
+                    // Bounded burst drain of up to 3 extra ready frames per owner.
+                    if !should_rotate && self.has_waiters_for_owner(&owner) {
+                        for _ in 0..3 {
+                            let next_res = if let Some(primary) = self.primaries.get_mut(&owner)
+                                && let Some(conn) = &mut primary.conn
+                            {
+                                conn.recv_frame(Duration::from_millis(1))
+                            } else {
+                                break;
+                            };
+                            match next_res {
+                                Ok(Some(extra)) => {
+                                    let rot = self.handle_server_frame_for_owner(&owner, extra);
+                                    if rot && self.has_waiters_for_owner(&owner) {
+                                        if let Err(err) =
+                                            self.rotate_make_before_break_for_owner(&owner)
+                                        {
+                                            self.handle_disconnect_for_owner(&owner, &err);
+                                        }
+                                        break;
+                                    }
+                                    if !self.has_waiters_for_owner(&owner) {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    self.handle_disconnect_for_owner(&owner, &err);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+                Ok(None) => {}
+                Err(err) => {
+                    self.handle_disconnect_for_owner(&owner, &err);
+                }
             }
-            Ok(None) => {}
-            Err(err) => {
-                self.handle_disconnect_for_waiters(&err);
+        }
+
+        if !did_io && !self.waiters.is_empty() {
+            let now = Instant::now();
+            let next_retry = self
+                .primaries
+                .values()
+                .filter_map(|p| {
+                    p.next_reconnect_at
+                        .map(|t| t.saturating_duration_since(now))
+                })
+                .min();
+            let next_deadline = self
+                .waiters
+                .iter()
+                .filter_map(|w| w.deadline.map(|t| t.saturating_duration_since(now)))
+                .min();
+            let mut sleep_dur = self.config.poll_interval;
+            if let Some(d) = next_retry {
+                sleep_dur = sleep_dur.min(d);
+            }
+            if let Some(d) = next_deadline {
+                sleep_dur = sleep_dur.min(d);
+            }
+            if !sleep_dur.is_zero() {
+                thread::sleep(sleep_dur);
             }
         }
     }
 
     fn shutdown(&mut self) {
-        self.drop_primary();
+        self.drop_all_primaries();
         for mut waiter in self.waiters.drain(..) {
             if !waiter.collected_events.is_empty() {
                 if let Some(resp) = waiter.flush_collected_events() {
@@ -2297,14 +2552,17 @@ mod tests {
             tx2,
         );
 
-        let should_rotate = engine.handle_server_frame(GatewayServerFrame::Armed {
-            socket_id: "s1".to_owned(),
-            interest_ids: vec!["w1".to_owned(), "w2".to_owned()],
-            latest_cursor: "seq_17".to_owned(),
-            rotate_after_ms: 1000,
-            max_age_ms: 2000,
-            gap_detected: false,
-        });
+        let should_rotate = engine.handle_server_frame_for_owner(
+            "owner",
+            GatewayServerFrame::Armed {
+                socket_id: "s1".to_owned(),
+                interest_ids: vec!["w1".to_owned(), "w2".to_owned()],
+                latest_cursor: "seq_17".to_owned(),
+                rotate_after_ms: 1000,
+                max_age_ms: 2000,
+                gap_detected: false,
+            },
+        );
         assert!(!should_rotate);
         assert_eq!(engine.waiters[0].latest_seq, Some(17));
         assert_eq!(engine.waiters[1].latest_seq, Some(2));
@@ -2334,15 +2592,309 @@ mod tests {
             None,
             tx,
         );
-        engine.ensure_primary().expect("open primary");
         engine
-            .rotate_make_before_break()
+            .ensure_primary_for_owner("owner")
+            .expect("open primary");
+        engine
+            .rotate_make_before_break_for_owner("owner")
             .expect("rotate drains terminal frame");
 
         assert!(matches!(rx.try_recv(), Ok(MuxResponse::Verdict(_))));
         assert!(engine.waiters.is_empty());
-        assert!(engine.primary.is_none());
+        assert!(engine.primaries.is_empty());
         assert_eq!(mock.total_connections(), 2);
         assert_eq!(mock.closed_connections(), 2);
+    }
+
+    #[test]
+    fn shares_one_ws_per_owner_and_isolates_multiple_owners() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![]);
+        mock.push_connection_script(vec![]);
+
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock.clone(), "test".to_owned());
+        let (tx_a1, rx_a1) = mpsc::channel();
+        let (tx_a2, rx_a2) = mpsc::channel();
+        let (tx_b1, rx_b1) = mpsc::channel();
+
+        engine.add_waiter(
+            "a1".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "Acme/alpha".to_owned(),
+                pr_numbers: vec![1],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx_a1,
+        );
+        engine.add_waiter(
+            "a2".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "acme/beta".to_owned(),
+                pr_numbers: vec![2],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx_a2,
+        );
+        engine.add_waiter(
+            "b1".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "Other/gamma".to_owned(),
+                pr_numbers: vec![3],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx_b1,
+        );
+
+        engine.step_io();
+        assert_eq!(mock.total_connections(), 2);
+        assert_eq!(
+            mock.connected_owners(),
+            vec![Some("acme".to_owned()), Some("other".to_owned())]
+        );
+
+        // acme connection receives only acme/* interests; other connection receives only other/*.
+        let acme_sync = mock.sent_frames_for(0);
+        match acme_sync.last() {
+            Some(GatewayClientFrame::SyncInterests { interests }) => {
+                let repos: Vec<&str> = interests.iter().map(|i| i.repo.as_str()).collect();
+                assert_eq!(repos, vec!["Acme/alpha", "acme/beta"]);
+            }
+            other => panic!("expected SyncInterests for acme, got {other:?}"),
+        }
+        let other_sync = mock.sent_frames_for(1);
+        match other_sync.last() {
+            Some(GatewayClientFrame::SyncInterests { interests }) => {
+                let repos: Vec<&str> = interests.iter().map(|i| i.repo.as_str()).collect();
+                assert_eq!(repos, vec!["Other/gamma"]);
+            }
+            other => panic!("expected SyncInterests for other, got {other:?}"),
+        }
+
+        // Completing the sole waiter on `other` closes its socket immediately while `acme` stays open.
+        let mut gamma_evt = make_check_event(1, "d-gamma", "success");
+        gamma_evt.repo = "other/gamma".to_owned();
+        gamma_evt.pr_numbers = vec![3];
+        engine.handle_server_frame_for_owner(
+            "other",
+            GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
+                event: Box::new(gamma_evt),
+            },
+        );
+        assert!(matches!(rx_b1.try_recv(), Ok(MuxResponse::Verdict(_))));
+        assert_eq!(mock.closed_connections(), 1);
+        assert!(engine.stats().primary_connected);
+        assert!(!engine.primaries.contains_key("other"));
+        assert!(engine.primaries.contains_key("acme"));
+
+        // Completing both `acme` waiters closes the shared `acme` socket.
+        let mut alpha_evt = make_check_event(2, "d-alpha", "success");
+        alpha_evt.repo = "acme/alpha".to_owned();
+        alpha_evt.pr_numbers = vec![1];
+        engine.handle_server_frame_for_owner(
+            "acme",
+            GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
+                event: Box::new(alpha_evt),
+            },
+        );
+        assert!(matches!(rx_a1.try_recv(), Ok(MuxResponse::Verdict(_))));
+        assert_eq!(mock.closed_connections(), 1);
+        assert!(engine.primaries.contains_key("acme"));
+
+        let mut beta_evt = make_check_event(3, "d-beta", "success");
+        beta_evt.repo = "acme/beta".to_owned();
+        beta_evt.pr_numbers = vec![2];
+        engine.handle_server_frame_for_owner(
+            "acme",
+            GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
+                event: Box::new(beta_evt),
+            },
+        );
+        assert!(matches!(rx_a2.try_recv(), Ok(MuxResponse::Verdict(_))));
+        assert_eq!(mock.closed_connections(), 2);
+        assert!(!engine.stats().primary_connected);
+        assert!(engine.primaries.is_empty());
+    }
+
+    #[test]
+    fn auth_failed_1008_terminates_immediately_without_reconnecting() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![
+            MockAction::Frame(GatewayServerFrame::Event {
+                cursor: None,
+                interest_id: None,
+                event: Box::new(make_check_event(1, "d-buf-1", "success")),
+            }),
+            MockAction::AuthFailed("key_revoked".to_owned()),
+        ]);
+
+        let spec = SubscriptionSpec::Watch(Box::new(WatchSpec {
+            repo: "owner/repo".to_owned(),
+            prs: vec![42],
+            realtime: true,
+            settle_secs: 5,
+            exit_on_batch: false,
+            timeout_secs: Some(10),
+            ..WatchSpec::default()
+        }));
+
+        let mut responses = Vec::new();
+        run_direct_subscription_with_callback(
+            spec,
+            None,
+            mock.clone(),
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                reconnect_backoff_base: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            |resp| responses.push(resp),
+        );
+        assert_eq!(
+            mock.total_connections(),
+            1,
+            "must not reconnect on AuthFailed"
+        );
+        assert!(
+            matches!(responses.as_slice(), [MuxResponse::Digest(_)]),
+            "expected flushed Digest batch and immediate exit, got {responses:?}"
+        );
+
+        let mock2 = Arc::new(MockUpstreamConnector::new());
+        mock2.push_connection_script(vec![MockAction::AuthFailed("key_revoked".to_owned())]);
+        let wait_resp = run_direct_subscription(
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "owner/repo".to_owned(),
+                pr_numbers: vec![42],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            mock2.clone(),
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+        );
+        assert_eq!(mock2.total_connections(), 1);
+        match wait_resp {
+            MuxResponse::Verdict(v) => {
+                assert_eq!(v.verdict, Verdict::Unavailable);
+                assert!(v.reason.unwrap_or_default().contains("key_revoked"));
+            }
+            other => panic!("expected Unavailable verdict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rotation_resyncs_replacement_when_waiter_completes_during_overlap_drain() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            cursor: None,
+            interest_id: None,
+            event: Box::new(make_check_event(1, "d-alpha", "success")),
+        })]);
+        mock.push_connection_script(vec![]);
+
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock.clone(), "test".to_owned());
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        engine.add_waiter(
+            "w1".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "owner/repo".to_owned(),
+                pr_numbers: vec![42],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx1,
+        );
+        engine.add_waiter(
+            "w2".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "owner/other".to_owned(),
+                pr_numbers: vec![7],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx2,
+        );
+
+        engine
+            .ensure_primary_for_owner("owner")
+            .expect("open primary");
+        engine
+            .rotate_make_before_break_for_owner("owner")
+            .expect("rotate");
+
+        assert!(matches!(rx1.try_recv(), Ok(MuxResponse::Verdict(_))));
+        assert_eq!(engine.waiters.len(), 1);
+        let replacement_frames = mock.sent_frames_for(1);
+        assert!(
+            replacement_frames.len() >= 2,
+            "expected initial + updated SyncInterests on replacement, got {replacement_frames:?}"
+        );
+        match replacement_frames.last() {
+            Some(GatewayClientFrame::SyncInterests { interests }) => {
+                let ids: Vec<&str> = interests.iter().map(|i| i.id.as_str()).collect();
+                assert_eq!(ids, vec!["w2"]);
+            }
+            other => panic!("expected updated SyncInterests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn step_io_sleeps_during_reconnect_backoff_instead_of_busy_spinning() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.set_fail_next_connects(1);
+        let mut engine = MuxEngine::new(
+            MuxConfig {
+                poll_interval: Duration::from_millis(40),
+                reconnect_backoff_base: Duration::from_secs(5),
+                ..MuxConfig::default()
+            },
+            mock,
+            "test".to_owned(),
+        );
+        let (tx, _rx) = mpsc::channel();
+        engine.add_waiter(
+            "w1".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "owner/repo".to_owned(),
+                pr_numbers: vec![1],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx,
+        );
+        engine.step_io(); // fails connect and enters backoff
+        let started = Instant::now();
+        engine.step_io(); // must sleep rather than busy-spinning
+        assert!(
+            started.elapsed() >= Duration::from_millis(30),
+            "expected backoff sleep >= 30ms, got {:?}",
+            started.elapsed()
+        );
     }
 }

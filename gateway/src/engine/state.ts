@@ -1,5 +1,10 @@
 import {
+  CheckStatusSchema,
+  CommitStatusStateSchema,
+  MergeableStateSchema,
+  PullRequestStateSchema,
   RepoSnapshotSchema,
+  ReviewStateSchema,
   type CheckStatus,
   type CommitStatusState,
   type MergeableState,
@@ -8,6 +13,7 @@ import {
   type RepoSnapshot,
   type ReviewState,
 } from "@wfg/protocol";
+import { z } from "zod";
 import type { NormalizedWebhookRecord } from "../webhooks/normalize.js";
 
 export const DEFAULT_MAX_DELIVERY_IDS = 10_000;
@@ -886,7 +892,15 @@ function reviewTieRank(state: ReviewState): number {
   return 1;
 }
 
-export function applyWebhookEvent(state: RepoState, record: NormalizedWebhookRecord): RepoState {
+export interface ApplyWebhookEventOptions {
+  readonly forcedSeq?: number;
+}
+
+export function applyWebhookEvent(
+  state: RepoState,
+  record: NormalizedWebhookRecord,
+  options?: ApplyWebhookEventOptions,
+): RepoState {
   if (record.event.repo.toLowerCase() !== state.repo.toLowerCase()) {
     return state;
   }
@@ -894,7 +908,12 @@ export function applyWebhookEvent(state: RepoState, record: NormalizedWebhookRec
     return state;
   }
 
-  const nextSeq = state.lastSeq + 1;
+  const nextSeq =
+    options?.forcedSeq !== undefined &&
+    Number.isSafeInteger(options.forcedSeq) &&
+    options.forcedSeq > state.lastSeq
+      ? options.forcedSeq
+      : state.lastSeq + 1;
   const seenDeliveryIds = addBounded(
     state.seenDeliveryIds,
     record.event.deliveryId,
@@ -1775,4 +1794,347 @@ export function reduceRepoState(
     current = applyWebhookEvent(current, event);
   }
   return current;
+}
+
+const CheckRunRecordSchema: z.ZodType<CheckRunRecord> = z.object({
+  id: z.number().int().positive(),
+  name: z.string(),
+  headSha: z.string(),
+  status: CheckStatusSchema,
+  conclusion: z.string().nullable(),
+  startedAt: z.string().exactOptional(),
+  completedAt: z.string().exactOptional(),
+  runStartedAt: z.string().exactOptional(),
+  workflowRunId: z.number().int().positive().exactOptional(),
+  checkSuiteId: z.number().int().positive().exactOptional(),
+  runAttempt: z.number().int().positive(),
+  appSlug: z.string().exactOptional(),
+  updatedAt: z.string(),
+  url: z.string().exactOptional(),
+  prNumbers: z.array(z.number().int().positive()).readonly(),
+});
+
+const CheckSuiteRecordSchema: z.ZodType<CheckSuiteRecord> = z.object({
+  id: z.number().int().positive(),
+  headSha: z.string(),
+  status: CheckStatusSchema,
+  conclusion: z.string().nullable(),
+  appSlug: z.string().exactOptional(),
+  updatedAt: z.string(),
+  prNumbers: z.array(z.number().int().positive()).readonly(),
+});
+
+const PendingDeploymentRecordSchema: z.ZodType<PendingDeploymentRecord> = z.object({
+  key: z.string(),
+  environment: z.string(),
+  state: z.string(),
+  deploymentId: z.number().int().positive().exactOptional(),
+  headSha: z.string().exactOptional(),
+  workflowRunId: z.number().int().positive().exactOptional(),
+  updatedAt: z.string(),
+  seq: z.number().int().nonnegative(),
+  url: z.string().exactOptional(),
+});
+
+const WorkflowRunRecordSchema: z.ZodType<WorkflowRunRecord> = z.object({
+  id: z.number().int().positive(),
+  workflowId: z.number().int().positive().exactOptional(),
+  workflowKey: z.string(),
+  name: z.string(),
+  triggerEvent: z.string(),
+  headSha: z.string(),
+  branch: z.string().exactOptional(),
+  status: CheckStatusSchema,
+  conclusion: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  runStartedAt: z.string().exactOptional(),
+  runAttempt: z.number().int().positive(),
+  pendingDeployments: z.array(PendingDeploymentRecordSchema).readonly(),
+  url: z.string().exactOptional(),
+  prNumbers: z.array(z.number().int().positive()).readonly(),
+});
+
+const CommitStatusRecordSchema: z.ZodType<CommitStatusRecord> = z.object({
+  context: z.string(),
+  state: CommitStatusStateSchema,
+  headSha: z.string(),
+  targetUrl: z.string().exactOptional(),
+  updatedAt: z.string(),
+});
+
+const ReviewRecordSchema: z.ZodType<ReviewRecord> = z.object({
+  id: z.number().int().positive(),
+  author: z.string().exactOptional(),
+  actorIsBot: z.boolean(),
+  state: ReviewStateSchema,
+  commitId: z.string().exactOptional(),
+  submittedAt: z.string(),
+  markers: z.array(z.string()).readonly(),
+  seq: z.number().int().nonnegative(),
+  url: z.string().exactOptional(),
+});
+
+const ReviewThreadRecordSchema: z.ZodType<ReviewThreadRecord> = z.object({
+  id: z.string(),
+  isResolved: z.boolean(),
+  updatedAt: z.string(),
+});
+
+const CommentRecordSchema: z.ZodType<CommentRecord> = z.object({
+  key: z.string(),
+  id: z.number().int().positive(),
+  author: z.string().exactOptional(),
+  actorIsBot: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  markers: z.array(z.string()).readonly(),
+  isPrComment: z.boolean(),
+  commentKind: z.enum(["issue", "review"]),
+  seq: z.number().int().nonnegative(),
+  url: z.string().exactOptional(),
+});
+
+const MergeGroupRemovalRecordSchema: z.ZodType<MergeGroupRemovalRecord> = z.object({
+  headSha: z.string(),
+  action: z.string(),
+  reason: z.string().exactOptional(),
+  removedAt: z.string(),
+});
+
+const DeploymentRecordSchema: z.ZodType<DeploymentRecord> = z.object({
+  id: z.number().int().positive(),
+  environment: z.string(),
+  headSha: z.string().exactOptional(),
+  ref: z.string().exactOptional(),
+  state: z.string(),
+  isPendingProtection: z.boolean(),
+  updatedAt: z.string(),
+  seq: z.number().int().nonnegative(),
+  url: z.string().exactOptional(),
+});
+
+const ReleaseRecordSchema: z.ZodType<ReleaseRecord> = z.object({
+  id: z.number().int().positive(),
+  tagName: z.string(),
+  draft: z.boolean(),
+  prerelease: z.boolean(),
+  publishedAt: z.string().exactOptional(),
+  updatedAt: z.string(),
+  action: z.string().exactOptional(),
+  seq: z.number().int().nonnegative(),
+  url: z.string().exactOptional(),
+});
+
+const AdvisoryRecordSchema: z.ZodType<AdvisoryRecord> = z.object({
+  ghsaId: z.string(),
+  severity: z.string(),
+  state: z.string(),
+  publishedAt: z.string().exactOptional(),
+  updatedAt: z.string(),
+  action: z.string().exactOptional(),
+  url: z.string().exactOptional(),
+});
+
+const PullRequestRecordSchema: z.ZodType<PullRequestRecord> = z.object({
+  number: z.number().int().positive(),
+  state: PullRequestStateSchema,
+  draft: z.boolean(),
+  merged: z.boolean(),
+  mergeable: MergeableStateSchema,
+  mergeableState: z.string().exactOptional(),
+  headSha: z.string(),
+  baseRef: z.string().exactOptional(),
+  labels: z.array(z.string()).readonly(),
+  lastPushAt: z.string().exactOptional(),
+  mergeQueueRemovalReason: z.string().exactOptional(),
+  mergeQueueRemovedAt: z.string().exactOptional(),
+  unresolvedThreadsCount: z.number().int().nonnegative().exactOptional(),
+  updatedAt: z.string(),
+  isPlaceholder: z.boolean().exactOptional(),
+  url: z.string().exactOptional(),
+  reviews: z.record(z.string(), ReviewRecordSchema),
+  threads: z.record(z.string(), ReviewThreadRecordSchema),
+  comments: z.record(z.string(), CommentRecordSchema),
+});
+
+const IssueRecordSchema: z.ZodType<IssueRecord> = z.object({
+  number: z.number().int().positive(),
+  state: z.enum(["OPEN", "CLOSED"]),
+  labels: z.array(z.string()).readonly(),
+  updatedAt: z.string(),
+  url: z.string().exactOptional(),
+  comments: z.record(z.string(), CommentRecordSchema),
+});
+
+const RecordedEventEntrySchema: z.ZodType<RecordedEventEntry> = z.object({
+  seq: z.number().int().nonnegative(),
+  deliveryId: z.string(),
+  event: z.string(),
+  action: z.string().exactOptional(),
+  receivedAt: z.string(),
+  prNumbers: z.array(z.number().int().positive()).readonly(),
+  headSha: z.string().exactOptional(),
+  actor: z.string().exactOptional(),
+  actorIsBot: z.boolean(),
+  marker: z.string().exactOptional(),
+  markers: z.array(z.string()).readonly(),
+  url: z.string().exactOptional(),
+});
+
+export const RepoStateSchema: z.ZodType<RepoState> = z.object({
+  repo: z.string().min(1),
+  lastSeq: z.number().int().nonnegative(),
+  maxDeliveryIds: z.number().int().positive(),
+  seenDeliveryIds: z.array(z.string()).readonly(),
+  pullRequests: z.record(z.string(), PullRequestRecordSchema),
+  issues: z.record(z.string(), IssueRecordSchema),
+  checkRuns: z.record(z.string(), CheckRunRecordSchema),
+  checkSuites: z.record(z.string(), CheckSuiteRecordSchema),
+  workflowRuns: z.record(z.string(), WorkflowRunRecordSchema),
+  commitStatuses: z.record(z.string(), CommitStatusRecordSchema),
+  mergeGroupRemovals: z.record(z.string(), MergeGroupRemovalRecordSchema),
+  deployments: z.record(z.string(), DeploymentRecordSchema),
+  pendingDeployments: z.record(z.string(), PendingDeploymentRecordSchema),
+  releases: z.record(z.string(), ReleaseRecordSchema),
+  advisories: z.record(z.string(), AdvisoryRecordSchema),
+  events: z.array(RecordedEventEntrySchema).readonly(),
+});
+
+export function parseRepoState(raw: unknown): RepoState | null {
+  const parsed = RepoStateSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export const DEFAULT_MAX_REPO_STATE_BYTES = 1_500_000;
+const utf8ByteEncoder = new TextEncoder();
+
+function trimRecordNewest<V>(
+  record: Readonly<Record<string, V>>,
+  maxSize: number,
+): Readonly<Record<string, V>> {
+  const entries = Object.entries(record);
+  if (entries.length <= maxSize) {
+    return record;
+  }
+  const out: Record<string, V> = {};
+  for (let i = entries.length - maxSize; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry !== undefined) {
+      setMutableKey(out, entry[0], entry[1]);
+    }
+  }
+  return out;
+}
+
+function dropClosedEntries<V extends { readonly state: string }>(
+  record: Readonly<Record<string, V>>,
+  maxClosedToKeep: number,
+): Readonly<Record<string, V>> {
+  const entries = Object.entries(record);
+  const closedKeys: string[] = [];
+  for (const [k, v] of entries) {
+    if (v.state !== "OPEN") {
+      closedKeys.push(k);
+    }
+  }
+  const dropCount = closedKeys.length - maxClosedToKeep;
+  if (dropCount <= 0) {
+    return record;
+  }
+  const dropped = new Set(closedKeys.slice(0, dropCount));
+  const out: Record<string, V> = {};
+  for (const [k, v] of entries) {
+    if (!dropped.has(k)) {
+      setMutableKey(out, k, v);
+    }
+  }
+  return out;
+}
+
+export function compactRepoStateForStorage(
+  state: RepoState,
+  maxBytes: number = DEFAULT_MAX_REPO_STATE_BYTES,
+): { readonly state: RepoState; readonly json: string } {
+  const byteLen = (json: string): number => utf8ByteEncoder.encode(json).byteLength;
+  let current = state;
+  let json = JSON.stringify(current);
+  if (byteLen(json) <= maxBytes) {
+    return { state: current, json };
+  }
+
+  const applyStep = (next: RepoState): boolean => {
+    current = next;
+    json = JSON.stringify(current);
+    return byteLen(json) <= maxBytes;
+  };
+
+  for (const maxEvents of [250, 100, 25, 0]) {
+    if (current.events.length > maxEvents) {
+      const nextEvents = maxEvents === 0 ? [] : current.events.slice(-maxEvents);
+      if (applyStep({ ...current, events: nextEvents })) {
+        return { state: current, json };
+      }
+    }
+  }
+
+  for (const maxDeliveries of [2_000, 500, 100, 0]) {
+    if (current.seenDeliveryIds.length > maxDeliveries) {
+      const nextDeliveries =
+        maxDeliveries === 0 ? [] : current.seenDeliveryIds.slice(-maxDeliveries);
+      if (
+        applyStep({
+          ...current,
+          seenDeliveryIds: nextDeliveries,
+        })
+      ) {
+        return { state: current, json };
+      }
+    }
+  }
+
+  for (const maxMapSize of [250, 100, 25, 10, 0]) {
+    if (
+      applyStep({
+        ...current,
+        checkRuns: trimRecordNewest(current.checkRuns, maxMapSize),
+        checkSuites: trimRecordNewest(current.checkSuites, maxMapSize),
+        workflowRuns: trimRecordNewest(current.workflowRuns, maxMapSize),
+        commitStatuses: trimRecordNewest(current.commitStatuses, maxMapSize),
+        mergeGroupRemovals: trimRecordNewest(current.mergeGroupRemovals, maxMapSize),
+        deployments: trimRecordNewest(current.deployments, maxMapSize),
+        pendingDeployments: trimRecordNewest(current.pendingDeployments, maxMapSize),
+        releases: trimRecordNewest(current.releases, maxMapSize),
+        advisories: trimRecordNewest(current.advisories, maxMapSize),
+      })
+    ) {
+      return { state: current, json };
+    }
+  }
+
+  for (const maxClosed of [50, 10, 0]) {
+    if (
+      applyStep({
+        ...current,
+        pullRequests: dropClosedEntries(current.pullRequests, maxClosed),
+        issues: dropClosedEntries(current.issues, maxClosed),
+      })
+    ) {
+      return { state: current, json };
+    }
+  }
+
+  for (const maxOpen of [50, 10, 0]) {
+    if (
+      applyStep({
+        ...current,
+        pullRequests: trimRecordNewest(current.pullRequests, maxOpen),
+        issues: trimRecordNewest(current.issues, maxOpen),
+      })
+    ) {
+      return { state: current, json };
+    }
+  }
+
+  return { state: current, json };
 }

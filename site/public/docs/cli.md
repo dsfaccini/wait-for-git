@@ -55,4 +55,4 @@ RepoHub assigns a monotonic **Sequence Cursor** (`seq_<n>`) to every normalized 
 
 ## Local Multiplexer
 
-When several local CLI processes wait concurrently, `wfg` can route them through the optional per-user **Local Multiplexer** at `$XDG_RUNTIME_DIR/wfg.sock`. The multiplexer shares a single outbound WebSocket connection to the Gateway and rotates connections with make-before-break handoff.
+When several local CLI processes wait concurrently, `wfg` can route them through the optional per-user **Local Multiplexer** at `$XDG_RUNTIME_DIR/wfg.sock`. The multiplexer shares one outbound WebSocket connection per repository owner to the Gateway and rotates connections with make-before-break handoff.

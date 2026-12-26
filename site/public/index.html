@@ -190,8 +190,8 @@ wfg run 12345</code></pre>
         <summary>Local Multiplexer for concurrent waiters</summary>
         <p>
           When multiple local CLI commands run concurrently, the optional per-user Local
-          Multiplexer (<code>$XDG_RUNTIME_DIR/wfg.sock</code>) shares a single outbound WebSocket
-          connection with make-before-break rotation.
+          Multiplexer (<code>$XDG_RUNTIME_DIR/wfg.sock</code>) shares one outbound WebSocket
+          connection per repository owner with make-before-break rotation.
         </p>
       </details>
     </main>

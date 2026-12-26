@@ -60,6 +60,14 @@ pub trait UpstreamConnector: Send + Sync {
     ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
         self.connect()
     }
+
+    fn connect_for_owner(
+        &self,
+        _owner: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        self.connect_with_timeout(timeout)
+    }
 }
 
 /// Build a `rustls` client configuration backed by `aws-lc-rs` (with post-quantum
@@ -76,11 +84,85 @@ pub fn build_rustls_client_config() -> Result<Arc<ClientConfig>, UpstreamError> 
     Ok(Arc::new(cfg))
 }
 
+fn is_loopback_http_url(url: &str) -> bool {
+    let rest = if let Some(r) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        r
+    } else {
+        let lower = url.to_ascii_lowercase();
+        if let Some(r) = lower.strip_prefix("http://") {
+            &url[url.len() - r.len()..]
+        } else if let Some(r) = lower.strip_prefix("https://") {
+            &url[url.len() - r.len()..]
+        } else {
+            return false;
+        }
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        let valid_tail = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_tail {
+            return false;
+        }
+        ipv6.to_ascii_lowercase()
+    } else {
+        host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+            .to_ascii_lowercase()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn validate_owner_segment(owner: &str) -> Result<String, UpstreamError> {
+    if owner.is_empty()
+        || owner.len() > 100
+        || owner == "."
+        || owner == ".."
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(UpstreamError::Unavailable(format!(
+            "invalid repository owner segment: {owner}"
+        )));
+    }
+    Ok(owner.to_ascii_lowercase())
+}
+
 /// Build a `ureq::Agent` with redirects disabled sharing the `aws-lc-rs` + `webpki-roots` stack.
 pub fn build_http_agent(timeout: Duration) -> Result<ureq::Agent, UpstreamError> {
+    build_http_agent_with_proxy(timeout, true)
+}
+
+/// Build a `ureq::Agent` for `url`, bypassing environment proxies for loopback HTTP(S) targets.
+pub fn build_http_agent_for_url(
+    url: &str,
+    timeout: Duration,
+) -> Result<ureq::Agent, UpstreamError> {
+    build_http_agent_with_proxy(timeout, !is_loopback_http_url(url))
+}
+
+fn build_http_agent_with_proxy(
+    timeout: Duration,
+    use_env_proxy: bool,
+) -> Result<ureq::Agent, UpstreamError> {
     // Install aws-lc-rs as default BEFORE building ureq's rustls TlsConfig.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let config = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .tls_config(
@@ -88,9 +170,11 @@ pub fn build_http_agent(timeout: Duration) -> Result<ureq::Agent, UpstreamError>
                 .provider(ureq::tls::TlsProvider::Rustls)
                 .root_certs(ureq::tls::RootCerts::WebPki)
                 .build(),
-        )
-        .build();
-    Ok(ureq::Agent::new_with_config(config))
+        );
+    if !use_env_proxy {
+        builder = builder.proxy(None);
+    }
+    Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
 pub fn http_get_json<T: DeserializeOwned>(
@@ -98,7 +182,7 @@ pub fn http_get_json<T: DeserializeOwned>(
     bearer_token: Option<&str>,
     timeout: Duration,
 ) -> Result<T, UpstreamError> {
-    let agent = build_http_agent(timeout)?;
+    let agent = build_http_agent_for_url(url, timeout)?;
     let mut req = agent.get(url);
     if let Some(tok) = bearer_token {
         req = req.header("Authorization", format!("Bearer {tok}"));
@@ -117,7 +201,7 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
     bearer_token: Option<&str>,
     timeout: Duration,
 ) -> Result<T, UpstreamError> {
-    let agent = build_http_agent(timeout)?;
+    let agent = build_http_agent_for_url(url, timeout)?;
     let mut req = agent.post(url).header("Accept", "application/json");
     if let Some(tok) = bearer_token {
         req = req.header("Authorization", format!("Bearer {tok}"));
@@ -135,7 +219,7 @@ pub fn http_post_form_json<T: DeserializeOwned>(
     params: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<T, UpstreamError> {
-    let agent = build_http_agent(timeout)?;
+    let agent = build_http_agent_for_url(url, timeout)?;
     let mut resp = agent
         .post(url)
         .header("Accept", "application/json")
@@ -202,6 +286,16 @@ impl GatewayConnector {
     pub fn ws_url(&self) -> &str {
         &self.ws_url
     }
+
+    pub fn ws_url_for_owner(&self, owner: Option<&str>) -> Result<String, UpstreamError> {
+        match owner {
+            Some(raw) => {
+                let normalized = validate_owner_segment(raw)?;
+                Ok(format!("{}?owner={normalized}", self.ws_url))
+            }
+            None => Ok(self.ws_url.clone()),
+        }
+    }
 }
 
 struct WsConnection {
@@ -259,13 +353,22 @@ impl UpstreamConnection for WsConnection {
             }
             Ok(Message::Pong(_)) => Ok(Some(GatewayServerFrame::Pong)),
             Ok(Message::Close(frame)) => {
-                if let Some(cf) = frame
-                    && u16::from(cf.code) == wfg_proto::ROTATE_CLOSE_CODE
-                {
-                    return Ok(Some(GatewayServerFrame::Rotate {
-                        reason: Some(cf.reason.to_string()),
-                        close_code: Some(wfg_proto::ROTATE_CLOSE_CODE),
-                    }));
+                if let Some(cf) = frame {
+                    let code = u16::from(cf.code);
+                    if code == wfg_proto::ROTATE_CLOSE_CODE {
+                        return Ok(Some(GatewayServerFrame::Rotate {
+                            reason: Some(cf.reason.to_string()),
+                            close_code: Some(wfg_proto::ROTATE_CLOSE_CODE),
+                        }));
+                    }
+                    if code == u16::from(CloseCode::Policy) {
+                        let reason = if cf.reason.is_empty() {
+                            "policy violation".to_owned()
+                        } else {
+                            cf.reason.to_string()
+                        };
+                        return Err(UpstreamError::AuthFailed(reason));
+                    }
                 }
                 Err(UpstreamError::Disconnected(
                     "server closed connection".to_owned(),
@@ -307,13 +410,20 @@ impl UpstreamConnector for GatewayConnector {
         &self,
         timeout: Duration,
     ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        self.connect_for_owner(None, timeout)
+    }
+
+    fn connect_for_owner(
+        &self,
+        owner: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
         let effective_timeout = self
             .connect_timeout
             .min(timeout)
             .max(Duration::from_millis(50));
-        let mut request = self
-            .ws_url
-            .clone()
+        let target_ws_url = self.ws_url_for_owner(owner)?;
+        let mut request = target_ws_url
             .into_client_request()
             .map_err(|e| UpstreamError::Unavailable(format!("invalid WS request: {e}")))?;
 
@@ -323,9 +433,13 @@ impl UpstreamConnector for GatewayConnector {
         request.headers_mut().insert(AUTHORIZATION, auth_val);
 
         let uri = request.uri();
-        let host = uri
+        let raw_host = uri
             .host()
-            .ok_or_else(|| UpstreamError::Unavailable("missing host in gateway URL".to_owned()))?
+            .ok_or_else(|| UpstreamError::Unavailable("missing host in gateway URL".to_owned()))?;
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host)
             .to_owned();
         let is_tls = uri.scheme_str() == Some("wss");
         let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
@@ -401,12 +515,14 @@ pub enum MockAction {
     Frame(GatewayServerFrame),
     Sleep(Duration),
     Disconnect,
+    AuthFailed(String),
 }
 
 #[derive(Default)]
 struct MockSharedState {
     scripts: VecDeque<VecDeque<MockAction>>,
     sent_frames: Vec<Vec<GatewayClientFrame>>,
+    connected_owners: Vec<Option<String>>,
     closed_connections: usize,
     total_connections: usize,
     fail_connect_count: usize,
@@ -447,6 +563,15 @@ impl MockUpstreamConnector {
     #[must_use]
     pub fn closed_connections(&self) -> usize {
         self.state.lock().expect("mock lock").closed_connections
+    }
+
+    #[must_use]
+    pub fn connected_owners(&self) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .connected_owners
+            .clone()
     }
 
     #[must_use]
@@ -497,6 +622,10 @@ impl UpstreamConnection for MockConnection {
                 self.closed = true;
                 Err(UpstreamError::Disconnected("mock disconnect".to_owned()))
             }
+            Some(MockAction::AuthFailed(reason)) => {
+                self.closed = true;
+                Err(UpstreamError::AuthFailed(reason))
+            }
             None => {
                 std::thread::sleep(timeout.min(Duration::from_millis(5)));
                 Ok(None)
@@ -539,5 +668,191 @@ impl UpstreamConnector for MockUpstreamConnector {
             script,
             closed: false,
         }))
+    }
+
+    fn connect_for_owner(
+        &self,
+        owner: Option<&str>,
+        _timeout: Duration,
+    ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        {
+            let mut guard = self.state.lock().expect("mock lock");
+            guard
+                .connected_owners
+                .push(owner.map(str::to_ascii_lowercase));
+        }
+        self.connect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn detects_loopback_http_urls_and_bypasses_env_proxy() {
+        for url in [
+            "http://127.0.0.1:8787/v1/auth/exchange",
+            "https://127.0.0.1:8443/healthz",
+            "http://localhost:8787",
+            "HTTPS://LOCALHOST/v1/keys",
+            "http://[::1]:8787/login/device/code",
+            "http://[::1]/test",
+        ] {
+            assert!(is_loopback_http_url(url), "expected loopback for {url}");
+            let agent = build_http_agent_for_url(url, Duration::from_secs(2)).expect("agent");
+            assert!(
+                agent.config().proxy().is_none(),
+                "loopback agent must disable env proxy for {url}"
+            );
+        }
+
+        for url in [
+            "https://api.github.com/user",
+            "https://waitforgit.dev/v1/auth/exchange",
+            "http://example.com/hook",
+            "ws://127.0.0.1:8787/v1/connect",
+            "http://[::1]evil.com/",
+            "http://[::1]:abc/",
+        ] {
+            assert!(
+                !is_loopback_http_url(url),
+                "expected non-loopback for {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn ws_close_1008_maps_to_auth_failed_preserving_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("accept ws");
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "key_revoked".into(),
+            }));
+        });
+
+        let connector = GatewayConnector::new(
+            &format!("http://{addr}"),
+            "wfg_test_key_123456",
+            Duration::from_secs(2),
+        )
+        .expect("connector");
+        let mut conn = connector
+            .connect_for_owner(Some("acme"), Duration::from_secs(2))
+            .expect("connect");
+        let err = conn
+            .recv_frame(Duration::from_secs(2))
+            .expect_err("expected AuthFailed");
+        assert_eq!(err, UpstreamError::AuthFailed("key_revoked".to_owned()));
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn ws_connects_over_ipv6_loopback_when_available() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("accept ws");
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }));
+        });
+
+        let connector = GatewayConnector::new(
+            &format!("http://[::1]:{}", addr.port()),
+            "wfg_test_key_123456",
+            Duration::from_secs(2),
+        )
+        .expect("connector");
+        let mut conn = connector
+            .connect_for_owner(Some("acme"), Duration::from_secs(2))
+            .expect("ipv6 connect");
+        conn.close();
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn loopback_http_helpers_talk_to_ephemeral_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let v1: serde_json::Value =
+            http_get_json(&format!("{base}/get"), None, Duration::from_secs(2)).expect("get");
+        assert_eq!(v1["ok"], true);
+        let v2: serde_json::Value = http_post_json(
+            &format!("{base}/post"),
+            &serde_json::json!({"a": 1}),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("post");
+        assert_eq!(v2["ok"], true);
+        let v3: serde_json::Value = http_post_form_json(
+            &format!("{base}/form"),
+            &[("k", "v")],
+            Duration::from_secs(2),
+        )
+        .expect("form");
+        assert_eq!(v3["ok"], true);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn gateway_connector_validates_owner_query_param() {
+        let conn = GatewayConnector::new(
+            "https://waitforgit.dev",
+            "wfg_test_key_123456",
+            Duration::from_secs(5),
+        )
+        .expect("connector");
+
+        assert_eq!(
+            conn.ws_url_for_owner(None).expect("none"),
+            "wss://waitforgit.dev/v1/connect"
+        );
+        assert_eq!(
+            conn.ws_url_for_owner(Some("Acme_Org-1.2")).expect("valid"),
+            "wss://waitforgit.dev/v1/connect?owner=acme_org-1.2"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "acme/repo",
+            "acme?x=1",
+            "acme org",
+            &"a".repeat(101),
+        ] {
+            assert!(
+                conn.ws_url_for_owner(Some(bad)).is_err(),
+                "expected error for owner {bad:?}"
+            );
+        }
     }
 }

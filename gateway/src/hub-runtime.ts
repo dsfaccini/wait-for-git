@@ -264,6 +264,32 @@ export class RepoInstallationRegistry {
     const current = this.get(repo);
     return current === undefined ? [] : [current];
   }
+
+  public getByInstallations(
+    installationIds: readonly number[],
+  ): Record<string, readonly number[]> {
+    const wanted = new Set<number>();
+    for (const id of installationIds) {
+      if (Number.isSafeInteger(id) && id > 0) {
+        wanted.add(id);
+      }
+    }
+    const out: Record<string, readonly number[]> = {};
+    if (wanted.size === 0) {
+      return out;
+    }
+    for (const [repo, instId] of this.installationsByRepo.entries()) {
+      if (wanted.has(instId)) {
+        Object.defineProperty(out, repo, {
+          value: [instId],
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return out;
+  }
 }
 
 export interface AsyncRepoInstallationStore {
@@ -537,7 +563,7 @@ export interface GatewayRuntimeDeps {
   readonly relayChallengeTtlMs?: number;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
-  readonly onKeyRevoked?: (keyId: string) => void | Promise<void>;
+  readonly onKeyRevoked?: (keyId: string, record: MachineKeyRecord) => void | Promise<void>;
   readonly onRelayVerified?: (ctx: RelayVerifiedContext) => Promise<void> | void;
   readonly onWebhookRelay?: (ctx: WebhookRelayContext) => Promise<void>;
   readonly dispatchWebhook: (
@@ -951,7 +977,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           return jsonNoStore({ error: "key_not_found" }, 404);
         }
         if (deps.onKeyRevoked !== undefined) {
-          await deps.onKeyRevoked(revoked.id);
+          await deps.onKeyRevoked(revoked.id, revoked);
         }
         return jsonNoStore({ revoked: true, key: sanitizeKeyRecord(revoked) }, 200);
       }

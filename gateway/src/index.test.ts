@@ -19,7 +19,13 @@ import {
   RepoInstallationRegistry,
   createGatewayHandler,
 } from "./hub-runtime.js";
-import worker, { ControlPlaneDO, RepoHubDO, buildRelayTargetId, createWorkerFetch } from "./index.js";
+import worker, {
+  ControlPlaneDO,
+  RepoHubDO,
+  buildRelayTargetId,
+  createWorkerFetch,
+  repoOwnerShard,
+} from "./index.js";
 import { RemoteControlPlaneClient } from "./registry/index.js";
 import { GATEWAY_ROUTES } from "./routes.js";
 import { normalizeGitHubWebhook } from "./webhooks/index.js";
@@ -878,9 +884,10 @@ describe("@wfg/gateway trunk routing", () => {
         {
           storage: {
             sql: {
-              exec: (query: string, ...bindings: readonly SqlParam[]) => ({
-                toArray: () => execRows(query, ...bindings),
-              }),
+              exec: (query: string, ...bindings: readonly SqlParam[]) => {
+                const rows = execRows(query, ...bindings);
+                return { toArray: () => rows };
+              },
             },
             transactionSync: <T>(fn: () => T): T => {
               const isOuter = txDepth === 0;
@@ -1291,5 +1298,1121 @@ describe("@wfg/gateway trunk routing", () => {
     expect(res.status).toBe(429);
     expect(await res.json()).toEqual({ error: "key_limit_exceeded" });
     expect(handler).toBeDefined();
+  });
+
+  it("persists RepoState and revoked keys across RepoHubDO eviction and closes live sockets on revoke", async () => {
+    const db = new DatabaseSync(":memory:");
+    let txDepth = 0;
+
+    const toParam = (value: unknown): SqlParam => {
+      if (value === null || typeof value === "string" || typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      if (value instanceof Uint8Array) {
+        const buf = new ArrayBuffer(value.byteLength);
+        new Uint8Array(buf).set(value);
+        return buf;
+      }
+      if (value instanceof ArrayBuffer) {
+        return value;
+      }
+      return null;
+    };
+
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((item) =>
+        item instanceof ArrayBuffer ? new Uint8Array(item) : item,
+      );
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (typeof raw === "object" && raw !== null) {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value: toParam(v),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const liveSockets: {
+      readonly ws: WebSocket;
+      readonly getClose: () => { readonly code?: number; readonly reason?: string } | null;
+      readonly getSent: () => readonly string[];
+    }[] = [];
+
+    const makeMockWebSocket = () => {
+      let attachment: unknown = null;
+      let closeInfo: { readonly code?: number; readonly reason?: string } | null = null;
+      const sent: string[] = [];
+      const fakeWs: WebSocket = {
+        CONNECTING: 0,
+        OPEN: 1,
+        CLOSING: 2,
+        CLOSED: 3,
+        readyState: 1,
+        bufferedAmount: 0,
+        url: "wss://api.waitforgit.dev/v1/connect",
+        protocol: "",
+        extensions: "",
+        binaryType: "arraybuffer",
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        accept: () => undefined,
+        send(message: ArrayBuffer | ArrayBufferView | Blob | string): void {
+          if (typeof message === "string") {
+            sent.push(message);
+          }
+        },
+        close(code?: number, reason?: string): void {
+          closeInfo = {
+            ...(code !== undefined ? { code } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+          };
+        },
+        serializeAttachment(next: unknown): void {
+          attachment = next;
+        },
+        deserializeAttachment(): unknown {
+          return attachment;
+        },
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => true,
+      };
+      return {
+        ws: fakeWs,
+        getClose: () => closeInfo,
+        getSent: () => sent,
+      };
+    };
+
+    const makeHub = () =>
+      new RepoHubDO(
+        {
+          storage: {
+            sql: {
+              exec: (query: string, ...bindings: readonly SqlParam[]) => {
+                const rows = execRows(query, ...bindings);
+                return { toArray: () => rows };
+              },
+            },
+            transactionSync: <T>(fn: () => T): T => {
+              const isOuter = txDepth === 0;
+              const sp = `sp_${String(txDepth)}`;
+              db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+              txDepth += 1;
+              try {
+                const out = fn();
+                txDepth -= 1;
+                db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+                return out;
+              } catch (err: unknown) {
+                txDepth -= 1;
+                db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+                throw err;
+              }
+            },
+            getAlarm: async () => null,
+            setAlarm: async () => undefined,
+            deleteAlarm: async () => undefined,
+          },
+          getWebSockets: () => liveSockets.map((s) => s.ws),
+          acceptWebSocket: (ws: WebSocket) => {
+            const existing = liveSockets.find((s) => s.ws === ws);
+            if (!existing) {
+              liveSockets.push({ ws, getClose: () => null, getSent: () => [] });
+            }
+          },
+        },
+        { REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) } },
+      );
+
+    const statusNorm = normalizeGitHubWebhook({
+      deliveryId: "del-persist-1",
+      event: "status",
+      payload: {
+        repository: { full_name: "acme/alpha" },
+        sha: SHA_A,
+        context: "ci/build",
+        state: "success",
+      },
+      receivedAt: "2026-12-26T12:00:00.000Z",
+    });
+    expect(statusNorm.ok).toBe(true);
+    if (!statusNorm.ok) {
+      db.close();
+      return;
+    }
+
+    const hub1 = makeHub();
+    const webhookRes = await hub1.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/alpha",
+          installationId: 101,
+          nowMs: 1_700_000_000_000,
+          record: statusNorm.record,
+        }),
+      }),
+    );
+    expect(webhookRes.status).toBe(200);
+
+    const sockEntry = makeMockWebSocket();
+    sockEntry.ws.serializeAttachment({
+      socketId: "sock-live-1",
+      principalId: "key:mk_live_1",
+      keyId: "mk_live_1",
+      connectedAtMs: 1_700_000_000_000,
+      rotateAtMs: 1_700_003_000_000,
+      maxAgeAtMs: 1_700_003_600_000,
+      lastCursor: "seq_1",
+      allowedRepos: ["acme/alpha"],
+      allowedInstallations: [101],
+    });
+    liveSockets.push(sockEntry);
+
+    // Simulate full DO eviction/wakeup with a fresh RepoHubDO over the same SQLite DB.
+    const hub2 = makeHub();
+    const target = { kind: "status", ref: SHA_A, context: "ci/build" };
+    const stateRes = await hub2.fetch(
+      new Request(
+        `https://repo-hub.internal/internal/state?repo=acme/alpha&target=${encodeURIComponent(JSON.stringify(target))}`,
+      ),
+    );
+    expect(stateRes.status).toBe(200);
+    const stateBody = z
+      .object({
+        repo: z.string(),
+        stateSummary: z.object({ commitStatuses: z.number(), lastSeq: z.number() }),
+        evaluation: z.object({
+          status: z.string(),
+          output: z.object({ verdict: z.string() }).optional(),
+        }),
+      })
+      .parse(await stateRes.json());
+    expect(stateBody.repo).toBe("acme/alpha");
+    expect(stateBody.stateSummary.commitStatuses).toBe(1);
+    expect(stateBody.stateSummary.lastSeq).toBe(1);
+    expect(stateBody.evaluation.status).toBe("terminal");
+    expect(stateBody.evaluation.output?.verdict).toBe("GREEN");
+
+    // Revoke key on woken DO and verify live socket closes immediately with 1008 / key_revoked.
+    const revokeRes = await hub2.fetch(
+      new Request("https://repo-hub.internal/internal/revoke-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyId: "mk_live_1", nowMs: 1_700_000_050_000 }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toEqual({ ok: true, closedSockets: 1 });
+    expect(sockEntry.getClose()).toEqual({ code: 1008, reason: "key_revoked" });
+
+    // Wake a third DO instance and verify the revoked key is rejected on /internal/connect.
+    const hub3 = makeHub();
+    const reconnectRes = await hub3.fetch(
+      new Request("https://repo-hub.internal/internal/connect", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          "X-Wfg-Socket-Scope": JSON.stringify({
+            socketId: "sock-live-2",
+            principalId: "key:mk_live_1",
+            keyId: "mk_live_1",
+            allowedRepos: ["acme/alpha"],
+            allowedInstallations: [101],
+          }),
+        },
+      }),
+    );
+    expect(reconnectRes.status).toBe(403);
+    expect(await reconnectRes.json()).toEqual({ error: "key_revoked" });
+
+    // After eviction, revoked key cannot subscribe over a hibernated socket either.
+    const nowMs = Date.now();
+    const syncBlocked = makeMockWebSocket();
+    syncBlocked.ws.serializeAttachment({
+      socketId: "sock-hib-1",
+      principalId: "key:mk_live_1",
+      keyId: "mk_live_1",
+      connectedAtMs: nowMs,
+      rotateAtMs: nowMs + 3_000_000,
+      maxAgeAtMs: nowMs + 3_600_000,
+      lastCursor: "seq_1",
+      allowedRepos: ["acme/alpha"],
+      allowedInstallations: [101],
+    });
+    liveSockets.push(syncBlocked);
+    await hub3.webSocketMessage(
+      syncBlocked.ws,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "int-1", repo: "acme/alpha" }],
+      }),
+    );
+    expect(syncBlocked.getSent().some((msg) => msg.includes("repo_forbidden"))).toBe(true);
+
+    db.close();
+  });
+
+  it("routes by owner:<owner> shard, seeds installation-scoped upgrades, fans out revocations, and wires github auth", async () => {
+    expect(repoOwnerShard("Acme/Alpha")).toBe("owner:acme");
+    expect(() => repoOwnerShard("invalid")).toThrow();
+
+    const db = new DatabaseSync(":memory:");
+    let txDepth = 0;
+    const toParam = (value: unknown): SqlParam => {
+      if (value === null || typeof value === "string" || typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      return null;
+    };
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => ({
+              toArray: () => {
+                const stmt = db.prepare(query);
+                const args = bindings.map((item) =>
+                  item instanceof ArrayBuffer ? new Uint8Array(item) : item,
+                );
+                if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+                  return stmt.all(...args).map((raw) => {
+                    const row: SqlRow = {};
+                    if (typeof raw === "object" && raw !== null) {
+                      for (const [k, v] of Object.entries(raw)) {
+                        Object.defineProperty(row, k, {
+                          value: toParam(v),
+                          enumerable: true,
+                          configurable: true,
+                          writable: true,
+                        });
+                      }
+                    }
+                    return row;
+                  });
+                }
+                stmt.run(...args);
+                return [];
+              },
+            }),
+          },
+          transactionSync: <T>(fn: () => T): T => {
+            const isOuter = txDepth === 0;
+            const sp = `sp_${String(txDepth)}`;
+            db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+            txDepth += 1;
+            try {
+              const out = fn();
+              txDepth -= 1;
+              db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+              return out;
+            } catch (err: unknown) {
+              txDepth -= 1;
+              db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+              throw err;
+            }
+          },
+        },
+      },
+      {},
+    );
+
+    const cpClient = new RemoteControlPlaneClient({
+      fetch: (input, init) => cp.fetch(new Request(input, init)),
+    });
+    await cpClient.record("acme/alpha", 101);
+    await cpClient.record("acme/beta", 101);
+    await cpClient.record("other/gamma", 202);
+
+    const instKey = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "devuser",
+      allowedInstallations: [101, 202],
+      allowedRepos: [],
+      label: "inst-scoped",
+    });
+    const repoKey = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "devuser",
+      allowedInstallations: [101],
+      allowedRepos: ["acme/alpha"],
+      label: "repo-scoped",
+    });
+    await cpClient.put(instKey.record);
+    await cpClient.put(repoKey.record);
+
+    const shardCalls: { readonly shard: string; readonly path: string; readonly scopeHeader: string | null; readonly body: string }[] = [];
+    const env = {
+      GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => cp.fetch(new Request(input, init)),
+        }),
+      },
+      REPO_HUB: {
+        getByName: (shard: string) => ({
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            const req = new Request(input, init);
+            const u = new URL(req.url);
+            const bodyText = req.method === "POST" ? await req.text() : "";
+            shardCalls.push({
+              shard,
+              path: u.pathname,
+              scopeHeader: req.headers.get("X-Wfg-Socket-Scope"),
+              body: bodyText,
+            });
+            if (u.pathname === "/internal/webhook") {
+              return Response.json({ seq: 1, cursor: "seq_1", deduplicated: false });
+            }
+            if (u.pathname === "/internal/revoke-key") {
+              return Response.json({ ok: true, closedSockets: 0 });
+            }
+            if (u.pathname === "/internal/connect") {
+              return new Response(null, { status: 204 });
+            }
+            return Response.json({
+              repo: u.searchParams.get("repo") ?? "acme/alpha",
+              seq: 1,
+              cursor: "seq_1",
+              stateSummary: {
+                lastSeq: 1,
+                pullRequests: 0,
+                issues: 0,
+                checkRuns: 0,
+                workflowRuns: 0,
+                commitStatuses: 1,
+                deployments: 0,
+                pendingDeployments: 0,
+                releases: 0,
+                advisories: 0,
+              },
+            });
+          },
+        }),
+      },
+    };
+
+    const workerFn = createWorkerFetch({
+      github: {
+        getAuthenticatedUser: async () => ({ id: 99, login: "devuser" }),
+        listUserInstallations: async () => ({ total_count: 1, installations: [{ id: 101 }] }),
+        listInstallationRepositories: async () => ({
+          total_count: 1,
+          repositories: [{ id: 1, full_name: "acme/alpha" }],
+        }),
+      },
+    });
+
+    // Invalid GITHUB_API_BASE_URL leaves /healthz healthy and fails closed with 503 on /v1/auth/exchange.
+    const misconfiguredEnv = { ...env, GITHUB_API_BASE_URL: "http://evil.example.com" };
+    const defaultWorkerFn = createWorkerFetch();
+    expect(
+      (await defaultWorkerFn(new Request("https://api.waitforgit.dev/healthz"), misconfiguredEnv))
+        .status,
+    ).toBe(200);
+    const badExchangeRes = await defaultWorkerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_valid_test_token_123456" }),
+      }),
+      misconfiguredEnv,
+    );
+    expect(badExchangeRes.status).toBe(503);
+    expect(badExchangeRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await badExchangeRes.json()).toEqual({ error: "github_auth_client_misconfigured" });
+
+    // /v1/auth/exchange works via wired github option.
+    const exchangeRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_valid_test_token_123456" }),
+      }),
+      env,
+    );
+    expect(exchangeRes.status).toBe(201);
+
+    // Same-owner webhooks share owner:acme; other org routes to owner:other.
+    for (const repo of ["acme/alpha", "acme/beta", "other/gamma"]) {
+      const payload = JSON.stringify({
+        repository: { full_name: repo },
+        sha: SHA_A,
+        context: "ci/test",
+        state: "success",
+      });
+      const sig = await signGitHubBody(WEBHOOK_SECRET, payload);
+      expect(
+        (
+          await workerFn(
+            new Request("https://api.waitforgit.dev/webhooks/github", {
+              method: "POST",
+              headers: {
+                "X-GitHub-Event": "status",
+                "X-GitHub-Delivery": `d-${repo}`,
+                "X-Hub-Signature-256": sig,
+              },
+              body: payload,
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(202);
+    }
+    const webhookShards = shardCalls.filter((c) => c.path === "/internal/webhook").map((c) => c.shard);
+    expect(webhookShards).toEqual(["owner:acme", "owner:acme", "owner:other"]);
+
+    // /v1/state queries route to owner:<owner>.
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/state?repo=acme/beta", {
+            headers: { Authorization: `Bearer ${instKey.token}` },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(200);
+    expect(shardCalls[shardCalls.length - 1]?.shard).toBe("owner:acme");
+
+    // Installation-scoped key upgrade with ?owner=other seeds only other/* mappings.
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=other", {
+            headers: {
+              Authorization: `Bearer ${instKey.token}`,
+              Upgrade: "websocket",
+            },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(204);
+    const otherConnect = shardCalls[shardCalls.length - 1];
+    expect(otherConnect?.shard).toBe("owner:other");
+    const otherScope = z
+      .object({ repoInstallations: z.record(z.string(), z.array(z.number())) })
+      .parse(JSON.parse(otherConnect?.scopeHeader ?? "{}"));
+    expect(otherScope.repoInstallations).toEqual({ "other/gamma": [202] });
+
+    // Installation-scoped key default owner derivation picks sorted first repo owner (acme).
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect", {
+            headers: {
+              Authorization: `Bearer ${instKey.token}`,
+              Upgrade: "websocket",
+            },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(204);
+    const defaultConnect = shardCalls[shardCalls.length - 1];
+    expect(defaultConnect?.shard).toBe("owner:acme");
+    const defaultScope = z
+      .object({ repoInstallations: z.record(z.string(), z.array(z.number())) })
+      .parse(JSON.parse(defaultConnect?.scopeHeader ?? "{}"));
+    expect(defaultScope.repoInstallations).toEqual({
+      "acme/alpha": [101],
+      "acme/beta": [101],
+    });
+
+    // Validation & fail-closed checks on /v1/connect.
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=..", {
+            headers: { Authorization: `Bearer ${instKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?repo=bad", {
+            headers: { Authorization: `Bearer ${instKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=acme&repo=other/gamma", {
+            headers: { Authorization: `Bearer ${instKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?repo=other/gamma", {
+            headers: { Authorization: `Bearer ${repoKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=other", {
+            headers: { Authorization: `Bearer ${repoKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(403);
+
+    // DELETE /v1/keys fans out /internal/revoke-key to acme, other, and devuser shards.
+    const deleteRes = await workerFn(
+      new Request(`https://api.waitforgit.dev/v1/keys?id=${encodeURIComponent(instKey.record.id)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${instKey.token}` },
+      }),
+      env,
+    );
+    expect(deleteRes.status).toBe(200);
+    const revokeShards = new Set(
+      shardCalls.filter((c) => c.path === "/internal/revoke-key").map((c) => c.shard),
+    );
+    expect(revokeShards).toEqual(new Set(["owner:acme", "owner:other", "owner:devuser"]));
+
+    // Installation-scoped key with unauthorized ?owner= fails closed with 403.
+    const instKey2 = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "devuser",
+      allowedInstallations: [101],
+      allowedRepos: [],
+      label: "inst-only-101",
+    });
+    await cpClient.put(instKey2.record);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=other", {
+            headers: { Authorization: `Bearer ${instKey2.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Empty-scope key fails closed with 403 on /v1/connect.
+    const emptyKey = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "devuser",
+      allowedInstallations: [],
+      allowedRepos: [],
+      label: "empty",
+    });
+    await cpClient.put(emptyKey.record);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect", {
+            headers: { Authorization: `Bearer ${emptyKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Multi-org repo-restricted key only sends targetOwner's allowedRepos to owner:<targetOwner>.
+    const multiOrgKey = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "devuser",
+      allowedInstallations: [101, 202],
+      allowedRepos: ["acme/alpha", "other/gamma"],
+      label: "multi-org",
+    });
+    await cpClient.put(multiOrgKey.record);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?owner=acme", {
+            headers: { Authorization: `Bearer ${multiOrgKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(204);
+    const filteredScope = z
+      .object({ allowedRepos: z.array(z.string()) })
+      .parse(JSON.parse(shardCalls[shardCalls.length - 1]?.scopeHeader ?? "{}"));
+    expect(filteredScope.allowedRepos).toEqual(["acme/alpha"]);
+
+    // ?repo= is prioritized first when an org has >200 mapped repositories.
+    for (let i = 0; i < 205; i += 1) {
+      await cpClient.record(`bigorg/repo-${String(i).padStart(3, "0")}`, 303);
+    }
+    const bigOrgKey = await mintMachineKey({
+      ownerUserId: 99,
+      ownerLogin: "biguser",
+      allowedInstallations: [303],
+      allowedRepos: [],
+      label: "big-org",
+    });
+    await cpClient.put(bigOrgKey.record);
+    expect(
+      (
+        await workerFn(
+          new Request("https://api.waitforgit.dev/v1/connect?repo=bigorg/repo-204", {
+            headers: { Authorization: `Bearer ${bigOrgKey.token}`, Upgrade: "websocket" },
+          }),
+          env,
+        )
+      ).status,
+    ).toBe(204);
+    const bigScope = z
+      .object({ repoInstallations: z.record(z.string(), z.array(z.number())) })
+      .parse(JSON.parse(shardCalls[shardCalls.length - 1]?.scopeHeader ?? "{}"));
+    expect(Object.keys(bigScope.repoInstallations).length).toBe(200);
+    expect(bigScope.repoInstallations["bigorg/repo-204"]).toEqual([303]);
+
+    // Single-shard revocation failure does not turn DELETE /v1/keys into 500.
+    const flakyEnv = {
+      ...env,
+      REPO_HUB: {
+        getByName: (shard: string) => ({
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            if (shard === "owner:other" && new URL(new Request(input, init).url).pathname === "/internal/revoke-key") {
+              throw new Error("transient shard error");
+            }
+            return Response.json({ ok: true, closedSockets: 0 });
+          },
+        }),
+      },
+    };
+    expect(
+      (
+        await workerFn(
+          new Request(`https://api.waitforgit.dev/v1/keys?id=${encodeURIComponent(multiOrgKey.record.id)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${multiOrgKey.token}` },
+          }),
+          flakyEnv,
+        )
+      ).status,
+    ).toBe(200);
+
+    db.close();
+  });
+
+  it("unifies shard sequences, persists waitTarget alarms, prevents seed rollback, re-authorizes live sockets, and compacts RepoState", async () => {
+    const db = new DatabaseSync(":memory:");
+    let txDepth = 0;
+    let scheduledAlarmMs: number | null = null;
+
+    const toParam = (value: unknown): SqlParam => {
+      if (value === null || typeof value === "string" || typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      if (value instanceof Uint8Array) {
+        const buf = new ArrayBuffer(value.byteLength);
+        new Uint8Array(buf).set(value);
+        return buf;
+      }
+      if (value instanceof ArrayBuffer) {
+        return value;
+      }
+      return null;
+    };
+
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((item) =>
+        item instanceof ArrayBuffer ? new Uint8Array(item) : item,
+      );
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (typeof raw === "object" && raw !== null) {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value: toParam(v),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const liveSockets: {
+      readonly ws: WebSocket;
+      readonly getSent: () => readonly string[];
+    }[] = [];
+    const makeWs = () => {
+      let attachment: unknown = null;
+      const sent: string[] = [];
+      const ws: WebSocket = {
+        CONNECTING: 0,
+        OPEN: 1,
+        CLOSING: 2,
+        CLOSED: 3,
+        readyState: 1,
+        bufferedAmount: 0,
+        url: "wss://api.waitforgit.dev/v1/connect",
+        protocol: "",
+        extensions: "",
+        binaryType: "arraybuffer",
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        accept: () => undefined,
+        send(message: ArrayBuffer | ArrayBufferView | Blob | string): void {
+          if (typeof message === "string") {
+            sent.push(message);
+          }
+        },
+        close: () => undefined,
+        serializeAttachment(next: unknown): void {
+          attachment = next;
+        },
+        deserializeAttachment(): unknown {
+          return attachment;
+        },
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => true,
+      };
+      return { ws, getSent: () => sent };
+    };
+
+    const makeHub = () =>
+      new RepoHubDO(
+        {
+          storage: {
+            sql: {
+              exec: (query: string, ...bindings: readonly SqlParam[]) => {
+                const rows = execRows(query, ...bindings);
+                return { toArray: () => rows };
+              },
+            },
+            transactionSync: <T>(fn: () => T): T => {
+              const isOuter = txDepth === 0;
+              const sp = `sp_${String(txDepth)}`;
+              db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+              txDepth += 1;
+              try {
+                const out = fn();
+                txDepth -= 1;
+                db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+                return out;
+              } catch (err: unknown) {
+                txDepth -= 1;
+                db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+                throw err;
+              }
+            },
+            getAlarm: async () => scheduledAlarmMs,
+            setAlarm: async (ts: number) => {
+              scheduledAlarmMs = ts;
+            },
+            deleteAlarm: async () => {
+              scheduledAlarmMs = null;
+            },
+          },
+          getWebSockets: () => liveSockets.map((s) => s.ws),
+          acceptWebSocket: () => undefined,
+        },
+        { REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) } },
+      );
+
+    // 1. Unified shard sequence space across acme/alpha and acme/beta.
+    const hub1 = makeHub();
+    const mkStatus = (repo: string, deliveryId: string, context: string) => {
+      const res = normalizeGitHubWebhook({
+        deliveryId,
+        event: "status",
+        payload: { repository: { full_name: repo }, sha: SHA_A, context, state: "success" },
+        receivedAt: "2026-12-26T12:00:00.000Z",
+      });
+      if (!res.ok) {
+        throw new Error("expected valid status");
+      }
+      return res.record;
+    };
+
+    const r1 = await hub1.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/alpha",
+          installationId: 101,
+          nowMs: 1000,
+          record: mkStatus("acme/alpha", "d-1", "ci/a"),
+        }),
+      }),
+    );
+    expect(await r1.json()).toEqual({ seq: 1, cursor: "seq_1", deduplicated: false });
+
+    const r2 = await hub1.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/beta",
+          installationId: 101,
+          nowMs: 2000,
+          record: mkStatus("acme/beta", "d-2", "ci/b"),
+        }),
+      }),
+    );
+    expect(await r2.json()).toEqual({ seq: 2, cursor: "seq_2", deduplicated: false });
+
+    const betaState = z
+      .object({ stateSummary: z.object({ lastSeq: z.number() }), seq: z.number() })
+      .parse(
+        await (
+          await hub1.fetch(new Request("https://repo-hub.internal/internal/state?repo=acme/beta"))
+        ).json(),
+      );
+    expect(betaState.seq).toBe(2);
+    expect(betaState.stateSummary.lastSeq).toBe(2);
+
+    // Malformed webhook JSON returns 400 invalid_json.
+    const badJson = await hub1.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{bad",
+      }),
+    );
+    expect(badJson.status).toBe(400);
+    expect(await badJson.json()).toEqual({ error: "invalid_json" });
+
+    // 2. Hibernated waitTarget check timer persists in SQLite and re-authorizes on migration.
+    const nowMs = Date.now();
+    const mkPrOpened = (repo: string, deliveryId: string, prNumber: number, tsMs: number) => {
+      const iso = new Date(tsMs).toISOString();
+      const res = normalizeGitHubWebhook({
+        deliveryId,
+        event: "pull_request",
+        payload: {
+          action: "opened",
+          number: prNumber,
+          repository: { full_name: repo },
+          pull_request: {
+            number: prNumber,
+            state: "open",
+            draft: false,
+            merged: false,
+            mergeable: true,
+            head: { sha: SHA_A },
+            base: { ref: "main" },
+            labels: [],
+            updated_at: iso,
+            created_at: iso,
+          },
+        },
+        receivedAt: iso,
+      });
+      if (!res.ok) {
+        throw new Error("expected valid pull_request");
+      }
+      return res.record;
+    };
+
+    await hub1.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/alpha",
+          installationId: 101,
+          nowMs,
+          record: mkPrOpened("acme/alpha", "d-pr-1", 7, nowMs),
+        }),
+      }),
+    );
+
+    const sock = makeWs();
+    sock.ws.serializeAttachment({
+      socketId: "sock-mig-1",
+      principalId: "key:mk_mig_1",
+      keyId: "mk_mig_1",
+      connectedAtMs: nowMs,
+      rotateAtMs: nowMs + 3_000_000,
+      maxAgeAtMs: nowMs + 3_600_000,
+      lastCursor: "seq_3",
+    });
+    liveSockets.push(sock);
+    db.prepare(
+      "INSERT INTO repo_hub_socket_scopes (socket_id, key_id, allowed_repos_json, allowed_installations_json) VALUES (?, ?, ?, ?)",
+    ).run("sock-mig-1", "mk_mig_1", JSON.stringify(["acme/alpha"]), JSON.stringify([101]));
+
+    await hub1.webSocketMessage(
+      sock.ws,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-1",
+            repo: "acme/alpha",
+            mode: "realtime",
+          },
+          {
+            id: "wt-1",
+            repo: "acme/alpha",
+            mode: "realtime",
+            waitTarget: {
+              kind: "pr_ci",
+              prNumber: 7,
+              startupGraceMs: 60_000,
+            },
+          },
+        ],
+      }),
+    );
+    const waitCheckRows = db
+      .prepare("SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks")
+      .all();
+    expect(waitCheckRows.length).toBe(1);
+
+    // Wake fresh DO after eviction and migrate acme/alpha from inst 101 -> inst 202.
+    const hub2 = makeHub();
+    await hub2.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/alpha",
+          installationId: 202,
+          nowMs: nowMs + 1000,
+          record: mkStatus("acme/alpha", "d-3", "ci/migrated"),
+        }),
+      }),
+    );
+    // Socket scoped to inst 101 must NOT receive the post-migration realtime event or verdict, and its interests are removed.
+    expect(sock.getSent().some((m) => m.includes("ci/migrated") || m.includes('"type":"event"'))).toBe(
+      false,
+    );
+    const remainingInterests = db
+      .prepare("SELECT interest_id FROM repo_hub_socket_interests WHERE socket_id = ?")
+      .all("sock-mig-1");
+    expect(remainingInterests.length).toBe(0);
+    const instRow = db
+      .prepare("SELECT installation_id FROM repo_hub_installations WHERE repo = ?")
+      .get("acme/alpha");
+    expect(instRow).toEqual({ installation_id: 202 });
+
+    // 3. compactRepoStateForStorage trims oversized RepoState while keeping it valid.
+    const { compactRepoStateForStorage, createRepoState, applyWebhookEvent, parseRepoState } =
+      await import("./engine/index.js");
+    let bigState = createRepoState("acme/big");
+    for (let i = 0; i < 60; i += 1) {
+      bigState = applyWebhookEvent(
+        bigState,
+        mkStatus("acme/big", `big-${String(i)}`, `ci/check-${String(i)}`),
+      );
+    }
+    const compacted = compactRepoStateForStorage(bigState, 2_000);
+    expect(new TextEncoder().encode(compacted.json).byteLength).toBeLessThanOrEqual(2_000);
+    expect(parseRepoState(JSON.parse(compacted.json))).not.toBeNull();
+
+    // 4. Hibernated waitTarget check fires alarm after eviction.
+    const sock2 = makeWs();
+    sock2.ws.serializeAttachment({
+      socketId: "sock-wt-2",
+      principalId: "key:mk_wt_2",
+      keyId: "mk_wt_2",
+      connectedAtMs: nowMs,
+      rotateAtMs: nowMs + 3_000_000,
+      maxAgeAtMs: nowMs + 3_600_000,
+      lastCursor: "seq_4",
+    });
+    liveSockets.push(sock2);
+    db.prepare(
+      "INSERT INTO repo_hub_socket_scopes (socket_id, key_id, allowed_repos_json, allowed_installations_json) VALUES (?, ?, ?, ?)",
+    ).run("sock-wt-2", "mk_wt_2", JSON.stringify(["acme/gamma"]), JSON.stringify([202]));
+    const hub3 = makeHub();
+    const gammaNowMs = Date.now();
+    await hub3.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/gamma",
+          installationId: 202,
+          nowMs: gammaNowMs,
+          record: mkPrOpened("acme/gamma", "d-gamma-pr-1", 9, gammaNowMs),
+        }),
+      }),
+    );
+    await hub3.webSocketMessage(
+      sock2.ws,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "wt-2",
+            repo: "acme/gamma",
+            mode: "realtime",
+            waitTarget: {
+              kind: "pr_ci",
+              prNumber: 9,
+              startupGraceMs: 25,
+            },
+          },
+        ],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const hub4 = makeHub();
+    await hub4.alarm();
+    expect(sock2.getSent().some((m) => m.includes('"type":"verdict"'))).toBe(true);
+
+    // 5. Verify INSERT OR IGNORE seed does not clobber fresher installation 202.
+    db.prepare(
+      "INSERT OR IGNORE INTO repo_hub_installations (repo, installation_id) VALUES (?, ?)",
+    ).run("acme/alpha", 101);
+    const afterSeed = db
+      .prepare("SELECT installation_id FROM repo_hub_installations WHERE repo = ?")
+      .get("acme/alpha");
+    expect(afterSeed).toEqual({ installation_id: 202 });
+
+    db.close();
   });
 });

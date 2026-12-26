@@ -6,7 +6,7 @@ Canonical terms for `wait-for-git` (`wfg`). Use these terms across code, CLI hel
 A Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates `wfg_` Machine Keys, enforces edge route policies, and routes traffic to the target RepoHub or stateless relay target.
 
 ## RepoHub
-A SQLite-backed Cloudflare Durable Object (`RepoHubDO`) scoped to a repository or GitHub App installation that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces digest windows, and pushes matches over Hibernatable WebSockets.
+A SQLite-backed Cloudflare Durable Object (`RepoHubDO`) scoped to a repository owner (`owner:<owner>`) that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces digest windows, and pushes matches over Hibernatable WebSockets.
 
 ## Machine Key
 A revocable, subscribe-only 256-bit opaque bearer token (`wfg_...`) minted during `wfg setup` after a one-time GitHub OAuth Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or mutation privileges.
@@ -39,4 +39,4 @@ A self-hosted mode in which the official `wait-for-git` GitHub App verifies inco
 A self-hosted mode (`wfg setup --self-hosted --own-app`) that uses the 2-click GitHub App Manifest flow to create the operator's own private GitHub App delivering webhooks directly from GitHub to the operator's Gateway.
 
 ## Local Multiplexer
-An optional per-user Unix domain socket daemon (`$XDG_RUNTIME_DIR/wfg.sock`) managed by `wfg` that multiplexes concurrent local CLI waiters onto a single outbound WebSocket with make-before-break connection rotation.
+An optional per-user Unix domain socket daemon (`$XDG_RUNTIME_DIR/wfg.sock`) managed by `wfg` that multiplexes concurrent local CLI waiters onto one outbound WebSocket per repository owner with make-before-break connection rotation.

@@ -737,8 +737,10 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
     } else {
         let client_id = std::env::var("WFG_GITHUB_CLIENT_ID")
             .unwrap_or_else(|_| DEFAULT_GITHUB_CLIENT_ID.to_owned());
+        let oauth_base_url = std::env::var("WFG_GITHUB_OAUTH_BASE_URL").ok();
         let client = HttpAuthFlowClient {
             timeout: Duration::from_secs(15),
+            oauth_base_url,
         };
         match run_device_flow_exchange(
             &client,

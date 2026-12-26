@@ -7,11 +7,11 @@ Canonical online documentation: https://waitforgit.dev/docs/overview
 ## Core Concepts
 
 - **Gateway**: Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates `wfg_` Machine Keys, enforces edge route allowlists, and routes traffic to RepoHub or a stateless relay target.
-- **RepoHub**: SQLite-backed Durable Object scoped to a repository or GitHub App installation that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes matches over Hibernatable WebSockets.
+- **RepoHub**: SQLite-backed Durable Object scoped to a repository owner (`owner:<owner>`) that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes matches over Hibernatable WebSockets.
 - **Machine Key**: Revocable, subscribe-only 256-bit opaque bearer token (`wfg_...`) minted during `wfg setup` after a one-time GitHub OAuth Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or mutation privileges.
 - **One-Shot Wait**: Blocking CLI invocation (`wfg pr 42 ready`, `wfg run 12345`, `wfg status`, `wfg issue`, `wfg release`, `wfg deploy`, `wfg event`) that reconciles initial GitHub state, waits via push invalidation, prints one verdict line on stdout, and exits with a semantic status code (`0..6`).
 - **Continuous Watch**: Subscription (`wfg watch`) that delivers ongoing activity in coalesced Digest Windows (`--window 5m` default) or real-time bursts (`--realtime` with `--settle`).
-- **Local Multiplexer**: Optional per-user Unix domain socket daemon (`$XDG_RUNTIME_DIR/wfg.sock`) that multiplexes concurrent local CLI waiters onto a single outbound WebSocket with make-before-break connection rotation.
+- **Local Multiplexer**: Optional per-user Unix domain socket daemon (`$XDG_RUNTIME_DIR/wfg.sock`) that multiplexes concurrent local CLI waiters onto one outbound WebSocket per repository owner with make-before-break connection rotation.
 
 ## Quick Start
 
