@@ -124,6 +124,8 @@ const SiteWranglerSchema = z.object({
   preview_urls: z.boolean(),
   assets: z.object({
     directory: z.string().min(1),
+    not_found_handling: z.string().min(1),
+    html_handling: z.string().min(1),
   }),
 });
 
@@ -207,6 +209,8 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(parsed.preview_urls).toBe(false);
     expect(parsed.main).toBeUndefined();
     expect(parsed.assets.directory.length).toBeGreaterThan(0);
+    expect(parsed.assets.not_found_handling).toBe("404-page");
+    expect(parsed.assets.html_handling).toBe("auto-trailing-slash");
   });
 
   it("disables default subdomains and previews and enforces v5 invariants in infra/main.tf", () => {
@@ -248,6 +252,8 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(siteBody).not.toMatch(/\bcontent\s*=/);
     expect(siteBody).not.toMatch(/\bcontent_file\s*=/);
     expect(siteBody).toMatch(/\bassets\s*=/);
+    expect(siteBody).toMatch(/\bnot_found_handling\s*=\s*"404-page"/);
+    expect(siteBody).toMatch(/\bhtml_handling\s*=\s*"auto-trailing-slash"/);
 
     const gatewayBody = scripts.get("gateway");
     expect(gatewayBody).toBeDefined();

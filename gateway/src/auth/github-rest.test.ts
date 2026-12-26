@@ -29,7 +29,7 @@ describe("createGitHubRestAuthClient", () => {
     expect(seenHeaders[0]?.get("Accept")).toBe("application/vnd.github+json");
     expect(seenHeaders[0]?.get("X-GitHub-Api-Version")).toBe("2022-11-28");
     expect(seenHeaders[0]?.get("User-Agent")).toBe("wait-for-git");
-    expect(seenRedirects[0]).toBe("error");
+    expect(seenRedirects[0]).toBe("manual");
 
     for (const badUrl of [
       "not-a-url",
@@ -321,5 +321,57 @@ describe("createGitHubRestAuthClient", () => {
     );
     expect(linkNextRes.status).toBe(502);
     expect(await linkNextRes.json()).toEqual({ error: "scope_list_truncated" });
+  });
+
+  it("passes redirect: manual and rejects HTTP 302 and opaqueredirect while canceling body", async () => {
+    const seenRedirects: (RequestRedirect | undefined)[] = [];
+    let cancel302 = false;
+    const stream302 = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("redirect-body"));
+      },
+      cancel() {
+        cancel302 = true;
+      },
+    });
+    const client302 = createGitHubRestAuthClient({
+      fetchImpl: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        return new Response(stream302, {
+          status: 302,
+          headers: { Location: "https://evil.example/steal" },
+        });
+      },
+    });
+    await expect(client302.getAuthenticatedUser("ghu_valid_token_123")).rejects.toThrow(
+      "redirect response 302 rejected",
+    );
+    expect(seenRedirects[0]).toBe("manual");
+    expect(cancel302).toBe(true);
+
+    let cancelOpaque = false;
+    const opaqueResponse = new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelOpaque = true;
+        },
+      }),
+      { status: 200 },
+    );
+    Object.defineProperty(opaqueResponse, "type", { value: "opaqueredirect" });
+    Object.defineProperty(opaqueResponse, "status", { value: 0 });
+    Object.defineProperty(opaqueResponse, "ok", { value: false });
+
+    const clientOpaque = createGitHubRestAuthClient({
+      fetchImpl: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        return opaqueResponse;
+      },
+    });
+    await expect(clientOpaque.getAuthenticatedUser("ghu_valid_token_123")).rejects.toThrow(
+      "redirect response 0 rejected",
+    );
+    expect(seenRedirects[1]).toBe("manual");
+    expect(cancelOpaque).toBe(true);
   });
 });

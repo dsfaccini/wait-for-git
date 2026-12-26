@@ -113,6 +113,39 @@ function jsonNoStore(
   });
 }
 
+function extractRawPath(rawUrl: string): string {
+  const withoutOrigin = rawUrl.replace(/^https?:\/\/[^/?#\\]*/i, "");
+  const endIdx = withoutOrigin.search(/[?#]/);
+  return endIdx === -1 ? withoutOrigin : withoutOrigin.slice(0, endIdx);
+}
+
+function hasForbiddenRawPath(rawUrl: string): boolean {
+  const rawPath = extractRawPath(rawUrl);
+  if (rawPath.includes("..") || rawPath.includes("//") || rawPath.includes("\\")) {
+    return true;
+  }
+  if (rawPath.split("/").some((segment) => segment === "." || segment === "..")) {
+    return true;
+  }
+  const lowered = rawPath.toLowerCase();
+  return (
+    lowered.includes("%25") ||
+    lowered.includes("%2e") ||
+    lowered.includes("%2f") ||
+    lowered.includes("%5c") ||
+    lowered.includes("%00")
+  );
+}
+
+function hasJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("Content-Type");
+  if (raw === null) {
+    return false;
+  }
+  const mediaType = (raw.split(";", 1)[0] ?? "").trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 async function readBoundedBytes(
   request: Request,
   maxBytes: number,
@@ -610,15 +643,23 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
     deps.installationStore ?? deps.installationRegistry;
 
   return async (request: Request): Promise<Response> => {
+    if (hasForbiddenRawPath(request.url)) {
+      return jsonNoStore({ error: "not_found" }, 404);
+    }
+    const rawPath = extractRawPath(request.url);
     const url = new URL(request.url);
+    if (rawPath !== url.pathname) {
+      return jsonNoStore({ error: "not_found" }, 404);
+    }
     const route = GATEWAY_ROUTES.find((entry) => entry.path === url.pathname);
     if (!route) {
-      return Response.json({ error: "not_found" }, { status: 404 });
+      return jsonNoStore({ error: "not_found" }, 404);
     }
     if (!route.methods.some((method) => method === request.method)) {
-      return Response.json(
+      return jsonNoStore(
         { error: "method_not_allowed" },
-        { status: 405, headers: { Allow: route.methods.join(", ") } },
+        405,
+        { Allow: route.methods.join(", ") },
       );
     }
 
@@ -632,15 +673,19 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
 
       case "/webhooks/github": {
         if (deps.webhookSecret === undefined || deps.webhookSecret.length === 0) {
-          return Response.json({ error: "webhook_secret_missing" }, { status: 503 });
+          return jsonNoStore({ error: "webhook_secret_missing" }, 503);
+        }
+
+        if (!hasJsonContentType(request)) {
+          return jsonNoStore({ error: "unsupported_media_type" }, 415);
         }
 
         const bodyRead = await readBoundedBytes(request, maxWebhookBytes);
         if (!bodyRead.ok) {
           if (bodyRead.reason === "too_large") {
-            return Response.json({ error: "payload_too_large" }, { status: 413 });
+            return jsonNoStore({ error: "payload_too_large" }, 413);
           }
-          return Response.json({ error: "invalid_body" }, { status: 400 });
+          return jsonNoStore({ error: "invalid_body" }, 400);
         }
 
         const verified = await verifyGitHubWebhook({
@@ -651,9 +696,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         });
         if (!verified.ok) {
           const mapped = mapVerificationFailure(verified.code);
-          return Response.json(
+          return jsonNoStore(
             { error: mapped.error, message: verified.message },
-            { status: mapped.status },
+            mapped.status,
           );
         }
 
@@ -662,7 +707,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           const text = new TextDecoder("utf-8").decode(verified.payloadBytes);
           payload = JSON.parse(text);
         } catch {
-          return Response.json({ error: "invalid_json" }, { status: 400 });
+          return jsonNoStore({ error: "invalid_json" }, 400);
         }
 
         const installationParsed = WebhookInstallationEnvelopeSchema.safeParse(payload);
@@ -683,15 +728,15 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
               { status: 202 },
             );
           }
-          return Response.json(
+          return jsonNoStore(
             { error: "invalid_payload", message: normalized.message },
-            { status: 400 },
+            400,
           );
         }
 
         const repo = normalizeRepoSlug(normalized.record.event.repo);
         if (repo === null) {
-          return Response.json({ error: "invalid_repo" }, { status: 400 });
+          return jsonNoStore({ error: "invalid_repo" }, 400);
         }
 
         if (installationId !== undefined) {
@@ -850,6 +895,10 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             return jsonNoStore({ error: "key_limit_exceeded" }, 429);
           }
 
+          if (!hasJsonContentType(request)) {
+            return jsonNoStore({ error: "unsupported_media_type" }, 415);
+          }
+
           const bodyRead = await readBoundedBytes(request, MAX_API_BODY_BYTES);
           if (!bodyRead.ok) {
             return jsonNoStore(
@@ -993,6 +1042,10 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         }
         if (deps.relayChallenges === undefined) {
           return jsonNoStore({ error: "relay_challenges_not_configured" }, 503);
+        }
+
+        if (!hasJsonContentType(request)) {
+          return jsonNoStore({ error: "unsupported_media_type" }, 415);
         }
 
         const bodyRead = await readBoundedBytes(request, MAX_API_BODY_BYTES);
@@ -1268,7 +1321,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
       }
 
       default: {
-        return Response.json({ error: "not_found" }, { status: 404 });
+        return jsonNoStore({ error: "not_found" }, 404);
       }
     }
   };
@@ -1383,6 +1436,7 @@ export class LocalGatewayHub {
       ...options,
       principalId: `key:${authRecord.id}`,
       keyId: authRecord.id,
+      ownerLogin: authRecord.ownerLogin,
       allowedRepos: authRecord.allowedRepos,
       allowedInstallations: authRecord.allowedInstallations,
     });
@@ -1410,11 +1464,25 @@ export class LocalGatewayHub {
   ): Promise<{ readonly state: RepoState; readonly outcome: IngestOutcome }> {
     const key = normalizeRepoSlug(repo) ?? repo.toLowerCase();
     const prevState = this.getOrCreateRepoState(key);
-    const nextState = applyWebhookEvent(prevState, record);
+    const isDuplicate =
+      prevState.seenDeliveryIds.includes(record.event.deliveryId) ||
+      this.core.ringBuffer.hasDelivery(record.event.deliveryId);
+    const forcedSeq = isDuplicate ? undefined : this.core.ringBuffer.getLatestSeq() + 1;
+    const nextState = isDuplicate
+      ? prevState
+      : applyWebhookEvent(
+          prevState,
+          record,
+          forcedSeq !== undefined ? { forcedSeq } : undefined,
+        );
     this.repoStates.set(key, nextState);
 
     const incomingEvent = toHubIncomingEvent(record);
     const outcome = await this.core.ingestEvent(incomingEvent, nowMs);
+    if (outcome.appendResult.deduplicated && nextState !== prevState) {
+      this.repoStates.set(key, prevState);
+      return { state: prevState, outcome };
+    }
     return { state: nextState, outcome };
   }
 

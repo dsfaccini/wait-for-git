@@ -140,8 +140,13 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), MuxError> {
 /// the current effective UID, and not group- or world-writable (and strictly `0600`
 /// when `require_strict_mode` is `true`).
 pub fn verify_socket_file(path: &Path, require_strict_mode: bool) -> Result<(), MuxError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| MuxError::Security(format!("stat socket {}: {e}", path.display())))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            MuxError::NotFound(format!("socket {} not found", path.display()))
+        } else {
+            MuxError::Security(format!("stat socket {}: {e}", path.display()))
+        }
+    })?;
     if meta.file_type().is_symlink() {
         return Err(MuxError::Security(format!(
             "refusing symlink socket {}",

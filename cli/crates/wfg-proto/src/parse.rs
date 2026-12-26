@@ -14,6 +14,11 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, ProtoError> {
     if trimmed.is_empty() {
         return Err(ProtoError::InvalidDuration(input.to_owned()));
     }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProtoError::InvalidDuration(format!(
+            "'{input}' (expected s, m, h, or d suffix, e.g. '{trimmed}s')"
+        )));
+    }
 
     let bytes = trimmed.as_bytes();
     let mut i = 0;
@@ -371,6 +376,13 @@ mod tests {
         assert_eq!(parse_duration_secs("2d").expect("2d"), 172_800);
 
         assert!(parse_duration_secs("").is_err());
+        let bare_err = parse_duration_secs("15")
+            .expect_err("bare digits should fail")
+            .to_string();
+        assert_eq!(
+            bare_err,
+            "invalid duration '15' (expected s, m, h, or d suffix, e.g. '15s')"
+        );
         assert!(parse_duration_secs("30").is_err());
         assert!(parse_duration_secs("-5s").is_err());
         assert!(parse_duration_secs("5w").is_err());

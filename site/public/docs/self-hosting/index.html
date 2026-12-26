@@ -88,15 +88,57 @@
         the configured monthly delivery allowance. Hostname validation blocks loopback, private,
         link-local, and metadata addresses to guard against SSRF.
       </p>
+      <pre><code>wfg setup --self-hosted --gateway-url https://api.&lt;domain&gt;</code></pre>
+      <p>
+        Then verify your Gateway domain via <code>POST https://api.&lt;domain&gt;/v1/relay/verify</code>.
+      </p>
 
       <h2>2-Click Sovereign App</h2>
-      <pre><code>wfg setup --self-hosted --own-app</code></pre>
+      <pre><code>wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt; --print-manifest
+wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code></pre>
       <p>
         This uses GitHub's 2-click App Manifest flow to register a private
         <strong>Sovereign App</strong> (<code>public: false</code>) pointing its webhook URL
-        directly to <code>https://&lt;your-gateway&gt;/webhooks/github</code>. The generated
-        manifest requests only read-only permissions and explicitly excludes
-        <code>contents</code> access and all write permissions.
+        directly to <code>https://&lt;your-gateway&gt;/webhooks/github</code> and its callback URL
+        to <code>https://&lt;your-gateway&gt;/v1/auth/github/callback</code>. The generated manifest
+        requests only read-only permissions and explicitly excludes <code>contents</code> access and
+        all write permissions.
+      </p>
+
+      <h2>Gateway Secrets and Environment Variables</h2>
+      <p>Configure these secrets and environment variables on your self-hosted Workers deployment:</p>
+      <ul>
+        <li>
+          <code>GITHUB_WEBHOOK_SECRET</code> — HMAC-SHA256 webhook verification secret matching your
+          GitHub App.
+        </li>
+        <li>
+          <code>RELAY_SIGNING_SECRET</code> — HMAC secret used to sign Official App Relay forwarded
+          webhook deliveries.
+        </li>
+        <li>
+          <code>RELAY_DEFAULT_MONTHLY_LIMIT</code> — Optional default monthly delivery limit per
+          Official App Relay target.
+        </li>
+        <li>
+          <code>GITHUB_API_BASE_URL</code> — Optional GitHub REST API base URL override (defaults to
+          <code>https://api.github.com</code>).
+        </li>
+        <li>
+          <code>ACCESS_AUD</code> — Cloudflare Access application audience tag bound to
+          <code>wfg-admin</code>.
+        </li>
+        <li>
+          <code>ACCESS_TEAM_DOMAIN</code> — Cloudflare Zero Trust team domain bound to
+          <code>wfg-admin</code>.
+        </li>
+      </ul>
+      <pre><code>pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code></pre>
+      <p>
+        On the client side, <code>WFG_GITHUB_CLIENT_ID</code> is an optional
+        <strong>CLI environment variable</strong> for <code>wfg setup</code> Device Flow (not a
+        Gateway Worker secret).
       </p>
 
       <h2>Stack Overview</h2>
@@ -107,10 +149,12 @@
           and routing.
         </li>
         <li>
-          <strong>RepoHub SQLite Durable Objects (<code>RepoHubDO</code>)</strong>: Repository- or
-          installation-scoped Durable Objects storing a bounded 24-hour normalized event ring
-          buffer, evaluating wait predicates, coalescing Digest Windows, and pushing updates over
-          Hibernatable WebSockets.
+          <strong>SQLite Durable Objects (<code>RepoHubDO</code> and <code>ControlPlaneDO</code>)</strong>:
+          <code>RepoHubDO</code> stores a bounded 24-hour normalized event ring buffer, evaluates
+          wait predicates, coalesces Digest Windows, and pushes updates over Hibernatable
+          WebSockets; <code>ControlPlaneDO</code> manages control-plane state including Machine Key
+          records, single-use OAuth state/callback nonces, and Official App Relay targets and
+          challenges.
         </li>
         <li>
           <strong>OpenTofu WAF and Route Parity</strong>: Provisions Workers, Durable Objects,

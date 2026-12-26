@@ -210,7 +210,7 @@ class PackagingTest(unittest.TestCase):
                         capture_output=True,
                         text=True,
                     )
-                    self.assertIn("https://waitforgit.dev/docs/exit-codes", docs.stdout)
+                    self.assertIn("https://waitforgit.dev/docs/cli/#exit-codes", docs.stdout)
 
     def test_launcher_constants_match_names_json(self) -> None:
         source = self.launcher.read_text(encoding="utf-8")
@@ -407,7 +407,7 @@ class PackagingTest(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                self.assertIn("https://waitforgit.dev/docs/exit-codes", docs_res.stdout)
+                self.assertIn("https://waitforgit.dev/docs/cli/#exit-codes", docs_res.stdout)
 
                 invalid_res = subprocess.run(
                     [str(bin_link), "--definitely-invalid-flag"],

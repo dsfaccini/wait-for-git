@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -24,8 +24,9 @@ import {
 } from "./index.js";
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(CURRENT_DIR, "..", "..");
 const PUBLIC_DIR = join(CURRENT_DIR, "..", "public");
-const PROTOCOL_INDEX_PATH = join(CURRENT_DIR, "..", "..", "protocol", "src", "core.ts");
+const PROTOCOL_INDEX_PATH = join(REPO_ROOT, "protocol", "src", "core.ts");
 
 function readPublic(relativePath: string): string {
   return readFileSync(join(PUBLIC_DIR, relativePath), "utf8");
@@ -289,5 +290,56 @@ describe("@wfg/site verification", () => {
         `sitemap URL missing on disk: ${url}`,
       ).not.toBeNull();
     }
+  });
+
+  it("includes strict security headers and 404 page", () => {
+    const headers = readPublic("_headers");
+    expect(headers).toContain("X-Content-Type-Options: nosniff");
+    expect(headers).toContain("X-Frame-Options: DENY");
+    expect(headers).toContain("Content-Security-Policy:");
+    const notFound = readPublic("404.html");
+    expect(notFound).toContain('<meta name="robots" content="noindex" />');
+  });
+
+  it("resolves every https://waitforgit.dev URL and fragment across CLI docs, docs.rs, SKILL.md, and README.md", () => {
+    const cliDocsDir = join(REPO_ROOT, "cli", "docs");
+    const cliDocsFiles = readdirSync(cliDocsDir)
+      .filter((name) => name.endsWith(".md"))
+      .map((name) => join(cliDocsDir, name));
+    const sources = [
+      ...cliDocsFiles,
+      join(REPO_ROOT, "cli", "crates", "wfg-cli", "src", "docs.rs"),
+      join(REPO_ROOT, "cli", "crates", "wfg-cli", "src", "main.rs"),
+      join(REPO_ROOT, "skills", "wfg", "SKILL.md"),
+      join(REPO_ROOT, "README.md"),
+      join(REPO_ROOT, "infra", "README.md"),
+    ];
+
+    let checkedCount = 0;
+    for (const filePath of sources) {
+      const content = readFileSync(filePath, "utf8");
+      const urls = extractHttpsUrls(content).filter((url) =>
+        url.startsWith(`https://${SITE_DOMAIN}`),
+      );
+      for (const rawUrl of urls) {
+        const parsed = new URL(rawUrl);
+        if (parsed.hostname !== SITE_DOMAIN) {
+          continue;
+        }
+        checkedCount += 1;
+        const resolved = resolvePublicPath(PUBLIC_DIR, parsed.pathname);
+        expect(resolved, `broken URL ${rawUrl} referenced in ${filePath}`).not.toBeNull();
+        if (parsed.hash.length > 1 && resolved !== null) {
+          const fragment = parsed.hash.slice(1);
+          const html = readFileSync(resolved, "utf8");
+          const ids = extractElementIds(html);
+          expect(
+            ids.has(fragment),
+            `missing fragment #${fragment} for ${rawUrl} referenced in ${filePath}`,
+          ).toBe(true);
+        }
+      }
+    }
+    expect(checkedCount).toBeGreaterThanOrEqual(14);
   });
 });

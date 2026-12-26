@@ -2,7 +2,7 @@
 
 Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloudflare` v5 provider:
 
-- **Gateway Worker (`wfg-gateway`)**: hosts the Gateway entry point and SQLite-backed `RepoHubDO` Durable Object (`RepoHub`) on `api.<domain>`.
+- **Gateway Worker (`wfg-gateway`)**: hosts the Gateway entry point and SQLite-backed `RepoHubDO` (`RepoHub`) and `ControlPlaneDO` Durable Objects on `api.<domain>`.
 - **Site Worker (`wfg-site`)**: pure static-assets Worker (no script bundle) serving docs on `<domain>` with `llms.txt`, `.md`, `.txt`, `.json`, `.xml`, and bot access left open.
 - **Admin Worker (`wfg-admin`)**: isolated Worker on `admin.<domain>` behind Cloudflare Access, receiving `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN` bindings for origin JWT verification.
 - **Disabled default URLs**: `workers_dev` and `preview_urls` are disabled on every Worker (`enabled = false`, `previews_enabled = false` on `cloudflare_workers_script_subdomain`, and `previews_enabled = false` on custom domains).
@@ -29,10 +29,34 @@ tofu -chdir=infra apply
 
 Cloudflare allows one `kind = "zone"` entrypoint ruleset per phase (`http_request_firewall_custom`, `http_ratelimit`); zones with existing dashboard rules in either phase must `tofu import` them before `apply`.
 
+### Gateway Secrets and Environment Variables
+
+Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Access JWT verification):
+
+- `GITHUB_WEBHOOK_SECRET`: HMAC-SHA256 webhook verification secret matching your GitHub App.
+- `RELAY_SIGNING_SECRET`: HMAC secret used to sign Official App Relay forwarded webhook deliveries.
+- `RELAY_DEFAULT_MONTHLY_LIMIT`: Optional default monthly delivery limit per Official App Relay target.
+- `GITHUB_API_BASE_URL`: Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
+- `ACCESS_AUD`: Cloudflare Access application audience tag bound to `wfg-admin` by `infra/main.tf`.
+- `ACCESS_TEAM_DOMAIN`: Cloudflare Zero Trust team domain bound to `wfg-admin` by `infra/main.tf`.
+
+Set Gateway secrets via the workspace Wrangler dependency (never via `npx`, `pnpx`, or `bunx`):
+
+```sh
+pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET
+```
+
+On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment variable** used by `wfg setup` for GitHub OAuth Device Flow (not a Gateway Worker secret).
+
 ### Official App Relay vs Sovereign App
 
-- **Official App Relay**: set `trusted_worker_upstream_zones = ["waitforgit.dev"]` so webhooks forwarded by the official `wait-for-git` GitHub App bypass the foreign-Worker `managed_challenge` rule.
-- **Sovereign App**: leave `trusted_worker_upstream_zones = []` so GitHub delivers webhooks directly to your Gateway (`cf.worker.upstream_zone == ""`).
+- **Official App Relay**: set `trusted_worker_upstream_zones = ["waitforgit.dev"]` so webhooks forwarded by the official `wait-for-git` GitHub App bypass the foreign-Worker `managed_challenge` rule, then verify your Gateway domain via `POST https://api.<domain>/v1/relay/verify`.
+- **Sovereign App**: leave `trusted_worker_upstream_zones = []` so GitHub delivers webhooks directly to your Gateway (`cf.worker.upstream_zone == ""`). Generate the minimal read-only GitHub App Manifest JSON with:
+
+  ```sh
+  wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-manifest
+  ```
 
 ## Origin Access JWT Verification
 

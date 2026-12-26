@@ -1120,4 +1120,279 @@ describe("RepoHubCore hibernatable WebSocket protocol, isolation & alarms", () =
     expect(batch?.checksSummary.passedCount).toBe(1);
     expect(rotatedSocket.parsedFrames().at(-1)?.type).toBe("digest");
   });
+
+  it("flushes overdue --since digest immediately, resolves __self__, honors quietHours in realtime, isolates plain issues, and tracks suppressed droppedCount", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms);
+
+    // Seed an older event (6m before reconnect) and an ignored bot event + plain issue event.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-old-1",
+        receivedAt: new Date(baseMs - 6 * 60_000).toISOString(),
+        prNumbers: [42],
+        actor: "teammate",
+      }),
+      baseMs - 6 * 60_000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-bot-ignored",
+        receivedAt: new Date(baseMs - 4 * 60_000).toISOString(),
+        prNumbers: [42],
+        actor: "renovate[bot]",
+        actorIsBot: true,
+      }),
+      baseMs - 4 * 60_000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-self-ignored",
+        receivedAt: new Date(baseMs - 3 * 60_000).toISOString(),
+        prNumbers: [42],
+        actor: "alice",
+      }),
+      baseMs - 3 * 60_000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-plain-issue",
+        event: "issues",
+        action: "opened",
+        receivedAt: new Date(baseMs - 2 * 60_000).toISOString(),
+        prNumbers: [],
+        actor: "teammate",
+      }),
+      baseMs - 2 * 60_000,
+    );
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, {
+      socketId: "sock-p10",
+      principalId: "user-alice",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "pr42-digest",
+            repo: "acme/widget",
+            prNumbers: [42],
+            since: "seq_0",
+            mode: "digest",
+            window: "5m",
+            ignoreBots: true,
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs,
+    );
+
+    const frames = sock.parsedFrames();
+    const digestFrame = frames.find((f) => f.type === "digest");
+    expect(digestFrame).toBeDefined();
+    if (digestFrame?.type === "digest") {
+      expect(digestFrame.digest.events.map((e) => e.deliveryId)).toEqual(["del-old-1"]);
+      expect(digestFrame.digest.droppedCount).toBe(2);
+    }
+
+    // Live suppressed events do not schedule a digest wake, and accumulate into next digest droppedCount.
+    const scheduleBefore = alarms.scheduledAt;
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-live-self",
+        receivedAt: new Date(baseMs + 10_000).toISOString(),
+        prNumbers: [42],
+        actor: "alice",
+      }),
+      baseMs + 10_000,
+    );
+    expect(alarms.scheduledAt).toBe(scheduleBefore);
+
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-live-real",
+        receivedAt: new Date(baseMs + 20_000).toISOString(),
+        prNumbers: [42],
+        actor: "bob",
+      }),
+      baseMs + 20_000,
+    );
+    const liveFlush = await hub.onAlarm(baseMs + 20_000 + 5 * 60_000);
+    expect(liveFlush.flushedDigests[0]?.batch.droppedCount).toBe(1);
+    expect(liveFlush.flushedDigests[0]?.batch.events.map((e) => e.deliveryId)).toEqual([
+      "del-live-real",
+    ]);
+
+    // Realtime mode during quietHours buffers non-urgent events for Morning Digest, emits urgent bypass immediately.
+    const quietMs = Date.parse("2026-12-26T23:00:00.000Z");
+    const activeMs = Date.parse("2026-12-27T07:00:00.000Z");
+    const rtSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, rtSock);
+    await hub.attachSocket(rtSock, {
+      socketId: "sock-rt-qh",
+      principalId: "user-rt",
+      ownerLogin: "alice",
+      nowMs: quietMs,
+    });
+    await hub.handleClientMessage(
+      rtSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-qh",
+            repo: "acme/widget",
+            mode: "realtime",
+            quietHours: "22:00-07:00 UTC",
+            urgentOn: ["pr.conflicting"],
+            urgentBypassQuietHours: true,
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      quietMs,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-rt-quiet",
+        receivedAt: new Date(quietMs + 1000).toISOString(),
+        actor: "bob",
+      }),
+      quietMs + 1000,
+    );
+    expect(rtSock.parsedFrames().some((f) => f.type === "event")).toBe(false);
+
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-rt-urgent",
+        event: "pull_request",
+        state: "conflicting",
+        receivedAt: new Date(quietMs + 2000).toISOString(),
+        actor: "bob",
+      }),
+      quietMs + 2000,
+    );
+    // Earlier buffered Quiet Hours event is combined with the urgent event into an urgent digest frame.
+    const urgentDigests = rtSock.parsedFrames().filter((f) => f.type === "digest");
+    expect(urgentDigests).toHaveLength(1);
+    const urgentFrame = urgentDigests[0];
+    if (urgentFrame?.type === "digest") {
+      expect(urgentFrame.digest.urgent).toBe(true);
+      expect(urgentFrame.digest.events.map((e) => e.deliveryId)).toEqual([
+        "del-rt-quiet",
+        "del-rt-urgent",
+      ]);
+    }
+    expect(rtSock.parsedFrames().some((f) => f.type === "event")).toBe(false);
+
+    // No stranded events remain for the morning alarm.
+    const morning = await hub.onAlarm(activeMs);
+    expect(morning.flushedDigests).toHaveLength(0);
+  });
+
+  it("avoids re-replaying unchanged interests on interest.sync, advances cursor past suppressed tail, and resets suppressedCount on empty alarm", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms);
+
+    // seq_1: real old event (6m ago -> overdue for 5m window)
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-keep-1",
+        receivedAt: new Date(baseMs - 6 * 60_000).toISOString(),
+        prNumbers: [7],
+        actor: "teammate",
+      }),
+      baseMs - 6 * 60_000,
+    );
+    // seq_2: suppressed tail event
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "del-tail-bot",
+        receivedAt: new Date(baseMs - 2 * 60_000).toISOString(),
+        prNumbers: [7],
+        actor: "dependabot[bot]",
+        actorIsBot: true,
+      }),
+      baseMs - 2 * 60_000,
+    );
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, {
+      socketId: "sock-sync",
+      principalId: "user-sync",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    const syncPayload = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "pr7",
+          repo: "acme/widget",
+          prNumbers: [7],
+          since: "seq_0",
+          mode: "digest",
+          window: "5m",
+          ignoreBots: true,
+        },
+      ],
+    });
+    await hub.handleClientMessage(sock, syncPayload, baseMs);
+
+    const firstDigests = sock.parsedFrames().filter((f) => f.type === "digest");
+    expect(firstDigests).toHaveLength(1);
+    if (firstDigests[0]?.type === "digest") {
+      // Cursor advances past suppressed tail seq_2 so re-arming with windowEndCursor won't re-count seq_2.
+      expect(firstDigests[0].cursor).toBe("seq_2");
+      expect(firstDigests[0].digest.windowEndCursor).toBe("seq_2");
+      expect(firstDigests[0].digest.droppedCount).toBe(1);
+    }
+
+    // Re-syncing the exact same unchanged interest does NOT re-replay or re-emit digests.
+    await hub.handleClientMessage(sock, syncPayload, baseMs + 1000);
+    expect(sock.parsedFrames().filter((f) => f.type === "digest")).toHaveLength(1);
+
+    // Attachment lastCursor stays monotonic at seq_2.
+    expect(parseSocketAttachment(sock.deserializeAttachment())?.lastCursor).toBe("seq_2");
+
+    // Suppressed-only events followed by empty schedule alarm clear suppressedCount cleanly.
+    const subKey = `${encodeURIComponent("user-sync")}::${encodeURIComponent("acme/widget")}::${encodeURIComponent("pr7")}`;
+    sql.exec(
+      "INSERT INTO repo_hub_suppressed_counts (subscription_key, count) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET count = COUNT + excluded.count",
+      subKey,
+      3,
+    );
+    sql.exec(
+      "INSERT INTO repo_hub_schedules (subscription_key, due_at_ms, morning_digest, interest_json) VALUES (?, ?, ?, ?) ON CONFLICT(subscription_key) DO UPDATE SET due_at_ms = excluded.due_at_ms, morning_digest = excluded.morning_digest, interest_json = excluded.interest_json",
+      subKey,
+      baseMs + 2000,
+      0,
+      JSON.stringify({
+        id: "pr7",
+        repo: "acme/widget",
+        prNumbers: [7],
+        mode: "digest",
+        window: "5m",
+        ignoreBots: true,
+      }),
+    );
+    await hub.onAlarm(baseMs + 5000);
+    expect(
+      sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey),
+    ).toEqual([]);
+  });
 });

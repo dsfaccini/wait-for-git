@@ -567,4 +567,46 @@ describe("Relay signing, quota meter, circuit breaker, and forwarding", () => {
     expect(probe.ok).toBe(true);
     expect(circuitBreaker.getState("t-cb", baseMs + 81_000)).toBe("closed");
   });
+
+  it("rejects query strings, fragments, and wildcard loopback DNS suffixes", () => {
+    const queryAndFrag = [
+      "https://hooks.example.org/webhook?token=abc",
+      "https://hooks.example.org/webhook?",
+      "https://hooks.example.org/webhook#section",
+      "https://hooks.example.org/webhook#",
+    ];
+    for (const candidate of queryAndFrag) {
+      const res = validateRelayUrl(candidate);
+      expect(res.ok, candidate).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe("invalid_url");
+      }
+    }
+
+    const loopbackDns = [
+      "https://nip.io/hook",
+      "https://127.0.0.1.nip.io/hook",
+      "https://sslip.io/hook",
+      "https://169-254-169-254.sslip.io/hook",
+      "https://xip.io/hook",
+      "https://10.0.0.1.xip.io/hook",
+      "https://lvh.me/hook",
+      "https://sub.lvh.me/hook",
+      "https://localtest.me/hook",
+      "https://api.localtest.me/hook",
+    ];
+    for (const candidate of loopbackDns) {
+      const res = validateRelayUrl(candidate);
+      expect(res.ok, candidate).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe("internal_hostname");
+      }
+    }
+
+    const malformedPercent = validateRelayUrl("https://hooks.example.org/%ZZ%0d%0a");
+    expect(malformedPercent.ok).toBe(false);
+    if (!malformedPercent.ok) {
+      expect(malformedPercent.reason).toBe("path_traversal");
+    }
+  });
 });

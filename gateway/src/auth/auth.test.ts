@@ -1102,4 +1102,116 @@ describe("Cloudflare Access JWT verification", () => {
     expect(afterCooldown).toEqual({ ok: false, reason: "unknown_kid" });
     expect(fetchCount).toBe(3);
   });
+
+  it("uses redirect: manual and rejects 3xx/opaqueredirect in convertAppManifestCode and JWKS fetch", async () => {
+    const manifestRedirects: (RequestRedirect | undefined)[] = [];
+    let manifestCanceled = false;
+    await expect(
+      convertAppManifestCode({
+        code: "valid_code_123456",
+        fetchImpl: async (_input, init) => {
+          manifestRedirects.push(init?.redirect);
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              cancel() {
+                manifestCanceled = true;
+              },
+            }),
+            { status: 302, headers: { Location: "https://evil.example/" } },
+          );
+        },
+      }),
+    ).rejects.toThrow("redirect response 302 rejected");
+    expect(manifestRedirects[0]).toBe("manual");
+    expect(manifestCanceled).toBe(true);
+
+    let opaqueCanceled = false;
+    const opaqueRes = new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          opaqueCanceled = true;
+        },
+      }),
+      { status: 200 },
+    );
+    Object.defineProperty(opaqueRes, "type", { value: "opaqueredirect" });
+    Object.defineProperty(opaqueRes, "status", { value: 0 });
+    await expect(
+      convertAppManifestCode({
+        code: "valid_code_123456",
+        fetchImpl: async (_input, init) => {
+          manifestRedirects.push(init?.redirect);
+          return opaqueRes;
+        },
+      }),
+    ).rejects.toThrow("redirect response 0 rejected");
+    expect(manifestRedirects[1]).toBe("manual");
+    expect(opaqueCanceled).toBe(true);
+
+    // Sovereign App manifest includes issues, release, deployment_protection_rule, and repository_advisory.
+    for (const ev of ["issues", "release", "deployment_protection_rule", "repository_advisory"]) {
+      expect(SOVEREIGN_APP_EVENTS).toContain(ev);
+    }
+
+    // JWKS fetch uses redirect: manual and rejects 3xx and opaqueredirect.
+    const key = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-384" },
+      true,
+      ["sign", "verify"],
+    );
+    const token = await signTestJwt(
+      { alg: "ES384", kid: "kid-redir" },
+      { iss: TEST_ISSUER, aud: TEST_AUDIENCE, exp: NOW_SEC + 300 },
+      key.privateKey,
+      { name: "ECDSA", hash: { name: "SHA-384" } },
+    );
+    let jwksCanceled = false;
+    const jwksRedirects: (RequestRedirect | undefined)[] = [];
+    const jwksRes = await verifyCloudflareAccessJwt(token, {
+      issuer: TEST_ISSUER,
+      audience: TEST_AUDIENCE,
+      jwksUrl: `${TEST_ISSUER}/cdn-cgi/access/certs`,
+      fetchImpl: async (_input, init) => {
+        jwksRedirects.push(init?.redirect);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              jwksCanceled = true;
+            },
+          }),
+          { status: 302, headers: { Location: "https://evil.example/jwks" } },
+        );
+      },
+      nowSec: NOW_SEC,
+    });
+    expect(jwksRes).toEqual({ ok: false, reason: "jwks_unavailable" });
+    expect(jwksRedirects[0]).toBe("manual");
+    expect(jwksCanceled).toBe(true);
+
+    clearAccessJwksCache();
+    let jwksOpaqueCanceled = false;
+    const jwksOpaqueRes = new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          jwksOpaqueCanceled = true;
+        },
+      }),
+      { status: 200 },
+    );
+    Object.defineProperty(jwksOpaqueRes, "type", { value: "opaqueredirect" });
+    Object.defineProperty(jwksOpaqueRes, "status", { value: 0 });
+    const jwksOpaqueOut = await verifyCloudflareAccessJwt(token, {
+      issuer: TEST_ISSUER,
+      audience: TEST_AUDIENCE,
+      jwksUrl: `${TEST_ISSUER}/cdn-cgi/access/certs`,
+      fetchImpl: async (_input, init) => {
+        jwksRedirects.push(init?.redirect);
+        return jwksOpaqueRes;
+      },
+      nowSec: NOW_SEC,
+    });
+    expect(jwksOpaqueOut).toEqual({ ok: false, reason: "jwks_unavailable" });
+    expect(jwksRedirects[1]).toBe("manual");
+    expect(jwksOpaqueCanceled).toBe(true);
+  });
 });

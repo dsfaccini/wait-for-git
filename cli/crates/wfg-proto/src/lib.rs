@@ -35,7 +35,13 @@ pub enum ProtoError {
 impl fmt::Display for ProtoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidDuration(s) => write!(f, "invalid duration: {s}"),
+            Self::InvalidDuration(s) => {
+                if s.starts_with('\'') || s.contains("invalid duration") {
+                    write!(f, "invalid duration {s}")
+                } else {
+                    write!(f, "invalid duration: {s}")
+                }
+            }
             Self::DurationOutOfRange {
                 input,
                 min_secs,
@@ -602,6 +608,8 @@ pub struct WatchSpec {
     pub quiet_hours: Option<String>,
     pub urgent_on: Vec<String>,
     pub ignore_self: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_self_login: Option<String>,
     pub ignore_bots: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_wakes_per_hour: Option<u32>,
@@ -622,6 +630,7 @@ impl Default for WatchSpec {
             quiet_hours: None,
             urgent_on: Vec::new(),
             ignore_self: false,
+            ignore_self_login: None,
             ignore_bots: false,
             max_wakes_per_hour: None,
             timeout_secs: None,
@@ -726,9 +735,21 @@ pub enum WireWaitTarget {
     PrReady {
         pr_number: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
+        pr_numbers: Option<Vec<u64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         allow_draft: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         require_mergeable: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allow_threads: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follow_head: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fail_fast: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         startup_grace_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -741,6 +762,16 @@ pub enum WireWaitTarget {
     #[serde(rename_all = "camelCase")]
     PrCi {
         pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pr_numbers: Option<Vec<u64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follow_head: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fail_fast: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         startup_grace_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -800,6 +831,8 @@ pub enum WireWaitTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         run_id: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        run_attempt: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         workflow_id: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         workflow_name: Option<String>,
@@ -832,6 +865,12 @@ pub enum WireWaitTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label_mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        assignee: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         state: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         author: Option<String>,
@@ -859,7 +898,8 @@ pub enum WireWaitTarget {
     },
     #[serde(rename_all = "camelCase")]
     Deploy {
-        environment: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         head_sha: Option<String>,
         #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
@@ -910,9 +950,25 @@ impl WireWaitTarget {
             }
         };
         match self {
-            Self::PrReady { pr_number, .. }
-            | Self::PrCi { pr_number, .. }
-            | Self::PrReview { pr_number, .. }
+            Self::PrReady {
+                pr_number,
+                pr_numbers,
+                ..
+            }
+            | Self::PrCi {
+                pr_number,
+                pr_numbers,
+                ..
+            } => {
+                check_pos(*pr_number, "prNumber")?;
+                if let Some(nums) = pr_numbers {
+                    for n in nums {
+                        check_pos(*n, "prNumbers")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::PrReview { pr_number, .. }
             | Self::PrComment { pr_number, .. }
             | Self::PrQueue { pr_number }
             | Self::PrClosed { pr_number } => check_pos(*pr_number, "prNumber"),
@@ -924,11 +980,15 @@ impl WireWaitTarget {
             }
             Self::Run {
                 run_id,
+                run_attempt,
                 workflow_id,
                 ..
             } => {
                 if let Some(id) = run_id {
                     check_pos(*id, "runId")?;
+                }
+                if let Some(attempt) = run_attempt {
+                    check_pos(*attempt, "runAttempt")?;
                 }
                 if let Some(id) = workflow_id {
                     check_pos(*id, "workflowId")?;
@@ -948,7 +1008,9 @@ impl WireWaitTarget {
                 pr_number,
                 ..
             } => {
-                check_non_empty(environment, "environment")?;
+                if let Some(env) = environment {
+                    check_non_empty(env, "environment")?;
+                }
                 if let Some(n) = pr_number {
                     check_pos(*n, "prNumber")?;
                 }
@@ -1124,6 +1186,7 @@ pub enum MuxResponse {
         pid: u32,
         uptime_secs: u64,
     },
+    #[serde(rename_all = "camelCase")]
     Status {
         pid: u32,
         uptime_secs: u64,

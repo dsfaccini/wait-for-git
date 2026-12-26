@@ -55,14 +55,25 @@ const ActorAndMarkerFields = {
 export const PrReadyTargetSchema = z.object({
   kind: z.literal("pr_ready"),
   prNumber: z.number().int().positive(),
+  prNumbers: z.array(z.number().int().positive()).max(64).optional(),
   allowDraft: z.boolean().optional(),
+  allowThreads: z.boolean().optional(),
   requireMergeable: z.boolean().optional(),
+  headSha: z.string().min(1).optional(),
+  followHead: z.boolean().optional(),
+  until: z.enum(["green", "complete"]).optional(),
+  failFast: z.boolean().optional(),
   ...GraceAndFilterFields,
 });
 
 export const PrCiTargetSchema = z.object({
   kind: z.literal("pr_ci"),
   prNumber: z.number().int().positive(),
+  prNumbers: z.array(z.number().int().positive()).max(64).optional(),
+  headSha: z.string().min(1).optional(),
+  followHead: z.boolean().optional(),
+  until: z.enum(["green", "complete"]).optional(),
+  failFast: z.boolean().optional(),
   ...GraceAndFilterFields,
 });
 
@@ -105,6 +116,7 @@ export const RunTargetSchema = z.object({
   workflowName: z.string().min(1).optional(),
   branch: z.string().min(1).optional(),
   headSha: z.string().min(1).optional(),
+  runAttempt: z.number().int().positive().optional(),
   ...GraceAndFilterFields,
 });
 
@@ -118,8 +130,11 @@ export const StatusTargetSchema = z.object({
 export const IssueTargetSchema = z.object({
   kind: z.literal("issue"),
   issueNumber: z.number().int().positive(),
-  mode: z.enum(["comment", "label", "closed", "state"]).optional(),
+  mode: z.enum(["comment", "label", "closed", "assigned", "state"]).optional(),
   label: z.string().min(1).optional(),
+  labels: z.array(z.string().min(1)).optional(),
+  labelMode: z.enum(["present", "absent"]).optional(),
+  assignee: z.string().min(1).optional(),
   state: z.enum(["OPEN", "CLOSED"]).optional(),
   ...ActorAndMarkerFields,
 });
@@ -135,7 +150,7 @@ export const ReleaseTargetSchema = z.object({
 
 export const DeployTargetSchema = z.object({
   kind: z.literal("deploy"),
-  environment: z.string().min(1),
+  environment: z.string().min(1).optional(),
   headSha: z.string().min(1).optional(),
   ref: z.string().min(1).optional(),
   prNumber: z.number().int().positive().optional(),

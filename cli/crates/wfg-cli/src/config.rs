@@ -325,6 +325,48 @@ pub fn check_skill_drift(paths: &HostPaths) -> Vec<SkillInstallOutcome> {
         .collect()
 }
 
+/// Check that no path component strictly below `root` up to and including `dir`
+/// is a symlink and that every existing component is a directory.
+///
+/// Returns `Ok(true)` if `dir` exists as a directory, `Ok(false)` if absent.
+pub fn check_dir_chain_not_symlink(root: &Path, dir: &Path) -> Result<bool, MuxError> {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return Err(MuxError::Security(format!(
+            "invalid directory path {}",
+            dir.display()
+        )));
+    }
+    let mut cur = if dir.starts_with(root) {
+        root.to_path_buf()
+    } else {
+        PathBuf::new()
+    };
+    for comp in components {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MuxError::Security(format!(
+                        "refusing symlink path component {}",
+                        cur.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(MuxError::Security(format!(
+                        "expected directory at {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(MuxError::Io(format!("stat {}: {e}", cur.display()))),
+        }
+    }
+    Ok(true)
+}
+
 /// Remove non-symlink installed skill files (and optionally purge config/credentials).
 pub fn uninstall_files(paths: &HostPaths, purge: bool) -> (Vec<String>, Vec<String>) {
     let mut removed = Vec::new();
@@ -342,6 +384,14 @@ pub fn uninstall_files(paths: &HostPaths, purge: bool) -> (Vec<String>, Vec<Stri
     }
 
     if purge {
+        for (root, target) in paths.skill_targets() {
+            if let Some(skill_dir) = target.parent()
+                && matches!(check_dir_chain_not_symlink(root, skill_dir), Ok(true))
+                && fs::remove_dir(skill_dir).is_ok()
+            {
+                removed.push(skill_dir.display().to_string());
+            }
+        }
         match check_path_chain_not_symlink(&paths.xdg_config_dir, &paths.credentials_path) {
             Ok(true) => match fs::remove_file(&paths.credentials_path) {
                 Ok(()) => removed.push(paths.credentials_path.display().to_string()),
@@ -376,21 +426,52 @@ pub fn detect_repo_from_git() -> Result<String, String> {
 
 #[must_use]
 pub fn check_config_permissions(paths: &HostPaths) -> (bool, String) {
+    let raw = std::env::var("WFG_API_KEY").ok();
+    check_config_permissions_with_env_key(paths, raw.as_deref())
+}
+
+#[must_use]
+pub fn check_config_permissions_with_env_key(
+    paths: &HostPaths,
+    env_api_key: Option<&str>,
+) -> (bool, String) {
+    let env_state = env_api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|trimmed| {
+            validate_machine_key(trimmed).map_err(|e| format!("invalid WFG_API_KEY: {e}"))
+        });
+    if let Some(Err(msg)) = env_state {
+        return (false, msg);
+    }
+    let has_valid_env_key = matches!(env_state, Some(Ok(())));
     match verify_secure_dir(&paths.config_dir) {
         Ok(()) => {}
         Err(MuxError::NotFound(_)) => {
+            if has_valid_env_key {
+                return (
+                    true,
+                    "WFG_API_KEY set in environment (no local credentials.json)".to_owned(),
+                );
+            }
             return (
-                true,
-                "config dir not created yet (using env or pending setup)".to_owned(),
+                false,
+                "not configured; run wfg setup or set WFG_API_KEY".to_owned(),
             );
         }
         Err(err) => return (false, err.to_string()),
     }
     match check_path_chain_not_symlink(&paths.xdg_config_dir, &paths.credentials_path) {
         Ok(false) => {
+            if has_valid_env_key {
+                return (
+                    true,
+                    "config dir 0700; using WFG_API_KEY from environment".to_owned(),
+                );
+            }
             return (
-                true,
-                "config dir 0700 (no local credentials.json)".to_owned(),
+                false,
+                "not configured; run wfg setup or set WFG_API_KEY".to_owned(),
             );
         }
         Err(err) => return (false, err.to_string()),
@@ -398,10 +479,19 @@ pub fn check_config_permissions(paths: &HostPaths) -> (bool, String) {
     }
     match read_secure_file_0600(&paths.credentials_path) {
         Ok(_) => (true, "config dir 0700 and credentials.json 0600".to_owned()),
-        Err(MuxError::NotFound(_)) => (
-            true,
-            "config dir 0700 (no local credentials.json)".to_owned(),
-        ),
+        Err(MuxError::NotFound(_)) => {
+            if has_valid_env_key {
+                (
+                    true,
+                    "config dir 0700; using WFG_API_KEY from environment".to_owned(),
+                )
+            } else {
+                (
+                    false,
+                    "not configured; run wfg setup or set WFG_API_KEY".to_owned(),
+                )
+            }
+        }
         Err(err) => (false, err.to_string()),
     }
 }

@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wfg_mux::{UpstreamError, http_post_form_json, http_post_json};
+use wfg_mux::{UpstreamError, http_post_form_json, http_post_json, sanitize_error_detail};
 use wfg_proto::parse::{validate_gateway_url, validate_machine_key};
 use wfg_proto::{
     AuthExchangeRequest, AuthExchangeResponse, DeviceCodeResponse, DeviceTokenResponse,
@@ -177,8 +177,9 @@ pub fn run_device_flow_exchange<
                 return Err("GitHub Device Flow authorization denied by user".to_owned());
             }
             Some(other) => {
-                let desc = resp.error_description.unwrap_or_default();
-                return Err(format!("GitHub Device Flow error ({other}): {desc}"));
+                let desc = sanitize_error_detail(&resp.error_description.unwrap_or_default());
+                let code_clean = sanitize_error_detail(other);
+                return Err(format!("GitHub Device Flow error ({code_clean}): {desc}"));
             }
             None => {
                 return Err("GitHub Device Flow returned neither token nor error".to_owned());

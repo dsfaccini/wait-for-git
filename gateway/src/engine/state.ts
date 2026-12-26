@@ -276,7 +276,13 @@ export interface IssueRecord {
   readonly number: number;
   readonly state: "OPEN" | "CLOSED";
   readonly labels: readonly string[];
+  readonly assignees: readonly string[];
   readonly updatedAt: string;
+  readonly isPlaceholder?: boolean;
+  readonly lastAssignedSeq?: number;
+  readonly lastAssignedActor?: string;
+  readonly lastAssignedAt?: string;
+  readonly lastAssignee?: string;
   readonly url?: string;
   readonly comments: Readonly<Record<string, CommentRecord>>;
 }
@@ -396,6 +402,7 @@ function extractMarkersFromRecord(record: NormalizedWebhookRecord): readonly str
     case "pull_request":
     case "pull_request_review":
     case "pull_request_review_comment":
+    case "issues":
     case "issue_comment":
       return detail.markers;
     default:
@@ -673,6 +680,7 @@ export function createRepoState(
         number: issue.number,
         state: issue.state,
         labels: [...issue.labels],
+        assignees: [...(issue.assignees ?? [])],
         updatedAt: issue.updatedAt,
         ...(issue.url !== undefined ? { url: issue.url } : {}),
         comments: trimMutableRecord(comments, DEFAULT_MAX_NESTED_ENTITIES),
@@ -1457,6 +1465,60 @@ export function applyWebhookEvent(
       break;
     }
 
+    case "issues": {
+      const issueKey = String(detail.issueNumber);
+      const existing = dictGet(issues, issueKey);
+      const isExistingPlaceholder = existing?.isPlaceholder === true;
+      if (
+        existing !== undefined &&
+        !isExistingPlaceholder &&
+        compareIsoTimestamps(detail.updatedAt, existing.updatedAt) < 0
+      ) {
+        break;
+      }
+
+      const isAssignmentEvent =
+        detail.action === "assigned" ||
+        (detail.assignees.length > 0 &&
+          (existing === undefined || isExistingPlaceholder || existing.assignees.length === 0));
+
+      const lastAssignedSeq = isAssignmentEvent ? nextSeq : existing?.lastAssignedSeq;
+      const lastAssignedAt = isAssignmentEvent ? detail.updatedAt : existing?.lastAssignedAt;
+      const lastAssignedActor = isAssignmentEvent
+        ? (record.event.actor ?? existing?.lastAssignedActor)
+        : existing?.lastAssignedActor;
+      const lastAssignee = isAssignmentEvent
+        ? (detail.eventAssignee ??
+            detail.assignees[detail.assignees.length - 1] ??
+            existing?.lastAssignee)
+        : existing?.lastAssignee;
+
+      issues = dictSet(
+        issues,
+        issueKey,
+        {
+          number: detail.issueNumber,
+          state: detail.state,
+          labels: [...detail.labels],
+          assignees: [...detail.assignees],
+          updatedAt: detail.updatedAt,
+          isPlaceholder: false,
+          ...(lastAssignedSeq !== undefined ? { lastAssignedSeq } : {}),
+          ...(lastAssignedActor !== undefined ? { lastAssignedActor } : {}),
+          ...(lastAssignedAt !== undefined ? { lastAssignedAt } : {}),
+          ...(lastAssignee !== undefined ? { lastAssignee } : {}),
+          ...(detail.url !== undefined
+            ? { url: detail.url }
+            : existing?.url !== undefined
+              ? { url: existing.url }
+              : {}),
+          comments: existing?.comments ?? {},
+        },
+        DEFAULT_MAX_ENTITIES,
+      );
+      break;
+    }
+
     case "issue_comment": {
       const commentKey = `ic:${detail.commentId}`;
       const issueKey = String(detail.issueNumber);
@@ -1505,7 +1567,9 @@ export function applyWebhookEvent(
         number: detail.issueNumber,
         state: "OPEN",
         labels: [],
-        updatedAt: incomingActivity,
+        assignees: [],
+        updatedAt: PLACEHOLDER_UPDATED_AT,
+        isPlaceholder: true,
         comments: {},
       };
       const existingIssueComment = dictGet(baseIssue.comments, commentKey);
@@ -1518,10 +1582,6 @@ export function applyWebhookEvent(
           issueKey,
           {
             ...baseIssue,
-            updatedAt:
-              compareIsoTimestamps(incomingActivity, baseIssue.updatedAt) >= 0
-                ? incomingActivity
-                : baseIssue.updatedAt,
             comments: dictSet(
               baseIssue.comments,
               commentKey,
@@ -1962,7 +2022,13 @@ const IssueRecordSchema: z.ZodType<IssueRecord> = z.object({
   number: z.number().int().positive(),
   state: z.enum(["OPEN", "CLOSED"]),
   labels: z.array(z.string()).readonly(),
+  assignees: z.array(z.string()).readonly().default([]),
   updatedAt: z.string(),
+  isPlaceholder: z.boolean().exactOptional(),
+  lastAssignedSeq: z.number().int().nonnegative().exactOptional(),
+  lastAssignedActor: z.string().exactOptional(),
+  lastAssignedAt: z.string().exactOptional(),
+  lastAssignee: z.string().exactOptional(),
   url: z.string().exactOptional(),
   comments: z.record(z.string(), CommentRecordSchema),
 });

@@ -2,7 +2,7 @@
 
 Every `wfg` invocation exits with a semantic status code from `0` to `6`.
 
-Canonical online documentation: https://waitforgit.dev/docs/exit-codes
+Canonical online documentation: https://waitforgit.dev/docs/cli/#exit-codes
 
 ## Exit Code Table
 

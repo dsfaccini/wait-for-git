@@ -415,7 +415,9 @@ function terminal(
       cursor: makeCursor(state),
       failingChecks: [...(extras?.failingChecks ?? [])],
       pendingChecks: [...(extras?.pendingChecks ?? [])],
-      ...(extras?.headSha !== undefined ? { headSha: extras.headSha } : {}),
+      ...(extras?.headSha !== undefined && extras.headSha.length > 0
+        ? { headSha: extras.headSha }
+        : {}),
       ...(extras?.unresolvedThreads !== undefined
         ? { unresolvedThreads: extras.unresolvedThreads }
         : {}),
@@ -575,6 +577,14 @@ function matchesActorFilter(
   return true;
 }
 
+function normalizeMarkerToken(value: string): string {
+  let trimmed = value.trim();
+  if (trimmed.startsWith("<!--") && trimmed.endsWith("-->") && trimmed.length >= 7) {
+    trimmed = trimmed.slice(4, -3).trim();
+  }
+  return trimmed;
+}
+
 function matchesMarkerFilter(
   markers: readonly string[],
   requiredMarker: string | undefined,
@@ -582,8 +592,11 @@ function matchesMarkerFilter(
   if (requiredMarker === undefined) {
     return true;
   }
-  const trimmed = requiredMarker.trim();
-  return markers.some((entry) => entry.trim() === trimmed);
+  const normalized = normalizeMarkerToken(requiredMarker);
+  if (normalized.length === 0) {
+    return false;
+  }
+  return markers.some((entry) => entry.trim() === normalized);
 }
 
 interface CiEvaluationOutcome {
@@ -603,6 +616,8 @@ function evaluateCiCollection(params: {
   readonly cancelGraceMs: number;
   readonly lastPushAt?: string;
   readonly nowMs: number;
+  readonly until?: "green" | "complete";
+  readonly failFast?: boolean;
 }): CiEvaluationOutcome {
   const filteredItems = params.items.filter(
     (item) => !matchesGlobList(item.name, params.ignore),
@@ -749,6 +764,19 @@ function evaluateCiCollection(params: {
     }
   }
 
+  if (params.failFast === true) {
+    const failFastFailing =
+      activeItemCount > 0 ? failingChecks : [...failingChecks, ...failingStatuses];
+    if (failFastFailing.length > 0) {
+      return {
+        status: "failed",
+        reason: `${failFastFailing.length} check(s) failed`,
+        pendingChecks,
+        failingChecks: failFastFailing,
+      };
+    }
+  }
+
   if (missingAwaited.length > 0) {
     const combinedPending = [...pendingChecks, ...missingAwaited];
     return {
@@ -809,12 +837,28 @@ function collectShaCiData(
   };
 }
 
+function getPrTargetNumbers(
+  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" }>,
+): readonly number[] {
+  const unique: number[] = [target.prNumber];
+  for (const num of target.prNumbers ?? []) {
+    if (!unique.includes(num)) {
+      unique.push(num);
+    }
+  }
+  return unique;
+}
+
 function formatTargetLabel(target: WaitTarget): string {
   switch (target.kind) {
-    case "pr_ready":
-      return `pr#${target.prNumber}`;
-    case "pr_ci":
-      return `pr#${target.prNumber}:ci`;
+    case "pr_ready": {
+      const nums = getPrTargetNumbers(target);
+      return nums.map((n) => `pr#${n}`).join(",");
+    }
+    case "pr_ci": {
+      const nums = getPrTargetNumbers(target);
+      return `${nums.map((n) => `pr#${n}`).join(",")}:ci`;
+    }
     case "pr_review":
       return `pr#${target.prNumber}:review`;
     case "pr_comment":
@@ -834,10 +878,156 @@ function formatTargetLabel(target: WaitTarget): string {
     case "release":
       return target.tagPattern !== undefined ? `release:${target.tagPattern}` : "release";
     case "deploy":
-      return `deploy:${target.environment}`;
+      return target.environment !== undefined ? `deploy:${target.environment}` : "deploy";
     case "event":
       return target.action !== undefined ? `event:${target.eventType}.${target.action}` : `event:${target.eventType}`;
   }
+}
+
+function evaluateSinglePrTarget(
+  state: RepoState,
+  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" }>,
+  prNumber: number,
+  nowMs: number,
+): PredicateEvaluation {
+  const singleLabel = target.kind === "pr_ci" ? `pr#${prNumber}:ci` : `pr#${prNumber}`;
+  const pr = dictGet(state.pullRequests, String(prNumber));
+  if (pr === undefined) {
+    return pending("PR_NOT_FOUND");
+  }
+
+  if (
+    target.headSha !== undefined &&
+    target.followHead !== true &&
+    pr.headSha.length > 0 &&
+    pr.headSha !== target.headSha
+  ) {
+    return terminal(state, singleLabel, "SUPERSEDED", EXIT_CODE.SUPERSEDED, {
+      headSha: pr.headSha,
+      reason: `head moved from ${target.headSha} to ${pr.headSha}`,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  const removalReason = getMergeQueueRemovalReason(state, pr);
+  if (removalReason !== undefined && removalReason.toLowerCase() === "merged") {
+    return terminal(state, singleLabel, "MERGED", EXIT_CODE.MATCH, {
+      headSha: pr.headSha,
+      reason: removalReason,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (pr.merged || pr.state === "MERGED") {
+    return terminal(state, singleLabel, "MERGED", EXIT_CODE.MATCH, {
+      headSha: pr.headSha,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (pr.state === "CLOSED") {
+    return terminal(state, singleLabel, "CLOSED_UNMERGED", EXIT_CODE.NEGATIVE_VERDICT, {
+      headSha: pr.headSha,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  const pendingDeps = getPendingDeploymentsForSha(state, pr.headSha);
+  if (pendingDeps.length > 0) {
+    return terminal(state, singleLabel, "PENDING_DEPLOYMENT", EXIT_CODE.BLOCKED, {
+      headSha: pr.headSha,
+      pendingChecks: pendingDeps.map((entry) => entry.environment),
+      reason: `pending deployment approval: ${pendingDeps.map((entry) => entry.environment).join(", ")}`,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (target.kind === "pr_ready") {
+    if (pr.mergeable === "CONFLICTING") {
+      return terminal(state, singleLabel, "CONFLICTING", EXIT_CODE.BLOCKED, {
+        headSha: pr.headSha,
+        reason: "pull request has merge conflicts",
+        ...(pr.url !== undefined ? { url: pr.url } : {}),
+      });
+    }
+
+    if (pr.draft && target.allowDraft !== true) {
+      return pending("DRAFT");
+    }
+
+    if (hasUnresolvedChangesRequested(Object.values(pr.reviews))) {
+      return terminal(state, singleLabel, "CHANGES_REQUESTED", EXIT_CODE.NEGATIVE_VERDICT, {
+        headSha: pr.headSha,
+        reason: "reviewer requested changes",
+        ...(pr.url !== undefined ? { url: pr.url } : {}),
+      });
+    }
+  }
+
+  const shaData = collectShaCiData(state, pr.headSha);
+  const items = resolveEffectiveItemsForSha(shaData.workflowRuns, shaData.checkRuns);
+  const ci = evaluateCiCollection({
+    items,
+    statuses: shaData.statuses,
+    ignore: target.ignore ?? [],
+    awaitCheck: target.awaitCheck ?? [],
+    startupGraceMs: target.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS,
+    cancelGraceMs: target.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS,
+    ...(pr.lastPushAt !== undefined ? { lastPushAt: pr.lastPushAt } : {}),
+    ...(target.until !== undefined ? { until: target.until } : {}),
+    ...(target.failFast !== undefined ? { failFast: target.failFast } : {}),
+    nowMs,
+  });
+
+  if (ci.status === "usage_error") {
+    return terminal(state, singleLabel, "USAGE_ERROR", EXIT_CODE.USAGE_ERROR, {
+      headSha: pr.headSha,
+      pendingChecks: ci.pendingChecks,
+      reason: ci.reason,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (ci.status === "failed") {
+    return terminal(state, singleLabel, "CI_FAILED", EXIT_CODE.NEGATIVE_VERDICT, {
+      headSha: pr.headSha,
+      failingChecks: ci.failingChecks,
+      reason: ci.reason,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (ci.status === "pending") {
+    return pending(ci.reason, ci.pendingChecks, ci.failingChecks, ci.nextCheckAtMs);
+  }
+
+  if (target.kind === "pr_ci") {
+    const verdict = target.until === "complete" ? "COMPLETE" : "GREEN";
+    return terminal(state, singleLabel, verdict, EXIT_CODE.MATCH, {
+      headSha: pr.headSha,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (pr.mergeable === "UNKNOWN" && target.requireMergeable !== false) {
+    return pending("MERGEABLE_UNKNOWN");
+  }
+
+  const unresolvedThreads = getUnresolvedThreadCount(pr);
+  if (unresolvedThreads > 0 && target.allowThreads !== true) {
+    return terminal(state, singleLabel, "THREADS_OPEN", EXIT_CODE.BLOCKED, {
+      headSha: pr.headSha,
+      unresolvedThreads,
+      reason: `${unresolvedThreads} unresolved review thread(s)`,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  return terminal(state, singleLabel, "READY", EXIT_CODE.MATCH, {
+    headSha: pr.headSha,
+    unresolvedThreads,
+    ...(pr.url !== undefined ? { url: pr.url } : {}),
+  });
 }
 
 export function evaluatePredicate(
@@ -850,126 +1040,68 @@ export function evaluatePredicate(
   switch (target.kind) {
     case "pr_ready":
     case "pr_ci": {
-      const pr = dictGet(state.pullRequests, String(target.prNumber));
-      if (pr === undefined) {
-        return pending("PR_NOT_FOUND");
+      const prNumbers = getPrTargetNumbers(target);
+      if (prNumbers.length === 1) {
+        return evaluateSinglePrTarget(state, target, prNumbers[0] ?? target.prNumber, nowMs);
       }
 
-      const removalReason = getMergeQueueRemovalReason(state, pr);
-      if (removalReason !== undefined && removalReason.toLowerCase() === "merged") {
-        return terminal(state, targetLabel, "MERGED", EXIT_CODE.MATCH, {
-          headSha: pr.headSha,
-          reason: removalReason,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
+      const positiveResults: Extract<PredicateEvaluation, { readonly status: "terminal" }>[] = [];
+      let firstPendingReason: string | undefined;
+      const pendingChecks: string[] = [];
+      const failingChecks: string[] = [];
+      let earliestNextCheckAtMs: number | undefined;
 
-      if (pr.merged || pr.state === "MERGED") {
-        return terminal(state, targetLabel, "MERGED", EXIT_CODE.MATCH, {
-          headSha: pr.headSha,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      if (pr.state === "CLOSED") {
-        return terminal(state, targetLabel, "CLOSED_UNMERGED", EXIT_CODE.NEGATIVE_VERDICT, {
-          headSha: pr.headSha,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      const pendingDeps = getPendingDeploymentsForSha(state, pr.headSha);
-      if (pendingDeps.length > 0) {
-        return terminal(state, targetLabel, "PENDING_DEPLOYMENT", EXIT_CODE.BLOCKED, {
-          headSha: pr.headSha,
-          pendingChecks: pendingDeps.map((entry) => entry.environment),
-          reason: `pending deployment approval: ${pendingDeps.map((entry) => entry.environment).join(", ")}`,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      if (target.kind === "pr_ready") {
-        if (pr.mergeable === "CONFLICTING") {
-          return terminal(state, targetLabel, "CONFLICTING", EXIT_CODE.BLOCKED, {
-            headSha: pr.headSha,
-            reason: "pull request has merge conflicts",
-            ...(pr.url !== undefined ? { url: pr.url } : {}),
-          });
-        }
-
-        if (pr.draft && target.allowDraft !== true) {
-          return pending("DRAFT");
-        }
-
-        if (hasUnresolvedChangesRequested(Object.values(pr.reviews))) {
-          return terminal(state, targetLabel, "CHANGES_REQUESTED", EXIT_CODE.NEGATIVE_VERDICT, {
-            headSha: pr.headSha,
-            reason: "reviewer requested changes",
-            ...(pr.url !== undefined ? { url: pr.url } : {}),
-          });
+      for (const prNumber of prNumbers) {
+        const result = evaluateSinglePrTarget(state, target, prNumber, nowMs);
+        if (result.status === "terminal") {
+          if (result.output.exitCode !== EXIT_CODE.MATCH) {
+            return result;
+          }
+          positiveResults.push(result);
+        } else {
+          if (firstPendingReason === undefined) {
+            firstPendingReason = result.reason;
+          }
+          for (const check of result.pendingChecks) {
+            if (!pendingChecks.includes(check)) {
+              pendingChecks.push(check);
+            }
+          }
+          for (const check of result.failingChecks) {
+            if (!failingChecks.includes(check)) {
+              failingChecks.push(check);
+            }
+          }
+          if (
+            result.nextCheckAtMs !== undefined &&
+            (earliestNextCheckAtMs === undefined || result.nextCheckAtMs < earliestNextCheckAtMs)
+          ) {
+            earliestNextCheckAtMs = result.nextCheckAtMs;
+          }
         }
       }
 
-      const shaData = collectShaCiData(state, pr.headSha);
-      const items = resolveEffectiveItemsForSha(shaData.workflowRuns, shaData.checkRuns);
-      const ci = evaluateCiCollection({
-        items,
-        statuses: shaData.statuses,
-        ignore: target.ignore ?? [],
-        awaitCheck: target.awaitCheck ?? [],
-        startupGraceMs: target.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS,
-        cancelGraceMs: target.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS,
-        ...(pr.lastPushAt !== undefined ? { lastPushAt: pr.lastPushAt } : {}),
-        nowMs,
-      });
-
-      if (ci.status === "usage_error") {
-        return terminal(state, targetLabel, "USAGE_ERROR", EXIT_CODE.USAGE_ERROR, {
-          headSha: pr.headSha,
-          pendingChecks: ci.pendingChecks,
-          reason: ci.reason,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
+      if (firstPendingReason !== undefined) {
+        return pending(firstPendingReason, pendingChecks, failingChecks, earliestNextCheckAtMs);
       }
 
-      if (ci.status === "failed") {
-        return terminal(state, targetLabel, "CI_FAILED", EXIT_CODE.NEGATIVE_VERDICT, {
-          headSha: pr.headSha,
-          failingChecks: ci.failingChecks,
-          reason: ci.reason,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      if (ci.status === "pending") {
-        return pending(ci.reason, ci.pendingChecks, ci.failingChecks, ci.nextCheckAtMs);
-      }
-
-      if (target.kind === "pr_ci") {
-        return terminal(state, targetLabel, "GREEN", EXIT_CODE.MATCH, {
-          headSha: pr.headSha,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      if (pr.mergeable === "UNKNOWN" && target.requireMergeable !== false) {
-        return pending("MERGEABLE_UNKNOWN");
-      }
-
-      const unresolvedThreads = getUnresolvedThreadCount(pr);
-      if (unresolvedThreads > 0) {
-        return terminal(state, targetLabel, "THREADS_OPEN", EXIT_CODE.BLOCKED, {
-          headSha: pr.headSha,
-          unresolvedThreads,
-          reason: `${unresolvedThreads} unresolved review thread(s)`,
-          ...(pr.url !== undefined ? { url: pr.url } : {}),
-        });
-      }
-
-      return terminal(state, targetLabel, "READY", EXIT_CODE.MATCH, {
-        headSha: pr.headSha,
-        unresolvedThreads: 0,
-        ...(pr.url !== undefined ? { url: pr.url } : {}),
+      const allMerged = positiveResults.every((entry) => entry.output.verdict === "MERGED");
+      const verdict: Verdict = allMerged
+        ? "MERGED"
+        : target.kind === "pr_ci"
+          ? target.until === "complete"
+            ? "COMPLETE"
+            : "GREEN"
+          : "READY";
+      const first = positiveResults[0]?.output;
+      const totalUnresolved =
+        target.kind === "pr_ready"
+          ? positiveResults.reduce((sum, entry) => sum + (entry.output.unresolvedThreads ?? 0), 0)
+          : undefined;
+      return terminal(state, targetLabel, verdict, EXIT_CODE.MATCH, {
+        ...(first?.headSha !== undefined ? { headSha: first.headSha } : {}),
+        ...(totalUnresolved !== undefined ? { unresolvedThreads: totalUnresolved } : {}),
+        ...(first?.url !== undefined ? { url: first.url } : {}),
       });
     }
 
@@ -1137,6 +1269,9 @@ export function evaluatePredicate(
       );
       const prLabels = new Set<string>(pr.labels.map((entry) => entry.toLowerCase()));
       const mode = target.mode ?? "present";
+      if (pr.isPlaceholder === true && mode === "absent") {
+        return pending("AWAITING_PR_STATE", []);
+      }
       const matched =
         mode === "absent"
           ? targetLabels.every((entry) => !prLabels.has(entry))
@@ -1260,6 +1395,19 @@ export function evaluatePredicate(
 
       if (run === undefined) {
         return pending("RUN_NOT_FOUND");
+      }
+
+      if (target.runAttempt !== undefined) {
+        if (run.runAttempt < target.runAttempt) {
+          return pending("AWAITING_RUN_ATTEMPT", [run.name]);
+        }
+        if (run.runAttempt > target.runAttempt) {
+          return terminal(state, targetLabel, "SUPERSEDED", EXIT_CODE.SUPERSEDED, {
+            headSha: run.headSha,
+            reason: `run attempt moved from ${target.runAttempt} to ${run.runAttempt}`,
+            ...(run.url !== undefined ? { url: run.url } : {}),
+          });
+        }
       }
 
       const pendingDeps = getPendingDeploymentsForRun(state, run);
@@ -1427,7 +1575,13 @@ export function evaluatePredicate(
       }
       const mode =
         target.mode ??
-        (target.label !== undefined ? "label" : target.state !== undefined ? "state" : "comment");
+        (target.label !== undefined || (target.labels !== undefined && target.labels.length > 0)
+          ? "label"
+          : target.assignee !== undefined
+            ? "assigned"
+            : target.state !== undefined
+              ? "state"
+              : "comment");
       if (mode === "comment") {
         const sinceMs = target.since !== undefined ? Date.parse(target.since) : undefined;
         const matches = Object.values(issue.comments).filter((comment) => {
@@ -1459,27 +1613,100 @@ export function evaluatePredicate(
       }
 
       if (mode === "label") {
-        if (target.label === undefined) {
+        const requestedLabels: string[] = [];
+        if (target.label !== undefined) {
+          requestedLabels.push(target.label);
+        }
+        for (const extra of target.labels ?? []) {
+          if (!requestedLabels.some((entry) => entry.toLowerCase() === extra.toLowerCase())) {
+            requestedLabels.push(extra);
+          }
+        }
+        if (requestedLabels.length === 0) {
           return pending("LABEL_NOT_SPECIFIED");
         }
-        const targetLabelLower = target.label.toLowerCase();
-        if (issue.labels.some((entry) => entry.toLowerCase() === targetLabelLower)) {
+        const labelMode = target.labelMode ?? "present";
+        if (issue.isPlaceholder === true && labelMode === "absent") {
+          return pending("AWAITING_ISSUE_STATE", []);
+        }
+        const issueLabelsLower = new Set<string>(
+          issue.labels.map((entry) => entry.toLowerCase()),
+        );
+        const matched =
+          labelMode === "absent"
+            ? requestedLabels.every((entry) => !issueLabelsLower.has(entry.toLowerCase()))
+            : requestedLabels.every((entry) => issueLabelsLower.has(entry.toLowerCase()));
+        if (matched) {
           return terminal(state, targetLabel, "LABEL_MATCHED", EXIT_CODE.MATCH, {
-            reason: target.label,
+            reason: requestedLabels.join(","),
             ...(issue.url !== undefined ? { url: issue.url } : {}),
           });
         }
         return pending("AWAITING_ISSUE_LABEL");
       }
 
+      if (mode === "assigned") {
+        if (issue.isPlaceholder === true) {
+          return pending("AWAITING_ISSUE_STATE", []);
+        }
+        if (issue.assignees.length === 0) {
+          return pending("AWAITING_ISSUE_ASSIGNEE");
+        }
+        if (
+          target.assignee !== undefined &&
+          !issue.assignees.some(
+            (entry) => entry.toLowerCase() === target.assignee?.toLowerCase(),
+          )
+        ) {
+          return pending("AWAITING_ISSUE_ASSIGNEE");
+        }
+        if (
+          target.excludeAuthor !== undefined &&
+          target.excludeAuthor.length > 0 &&
+          issue.lastAssignedActor !== undefined &&
+          !matchesActorFilter(issue.lastAssignedActor, undefined, target.excludeAuthor)
+        ) {
+          return pending("AWAITING_ISSUE_ASSIGNEE");
+        }
+        if (
+          target.sinceSeq !== undefined &&
+          (issue.lastAssignedSeq === undefined || issue.lastAssignedSeq <= target.sinceSeq)
+        ) {
+          return pending("AWAITING_ISSUE_ASSIGNEE");
+        }
+        if (target.since !== undefined) {
+          const sinceMs = Date.parse(target.since);
+          if (Number.isFinite(sinceMs)) {
+            const assignedMs =
+              issue.lastAssignedAt !== undefined ? Date.parse(issue.lastAssignedAt) : Number.NaN;
+            if (!Number.isFinite(assignedMs) || assignedMs <= sinceMs) {
+              return pending("AWAITING_ISSUE_ASSIGNEE");
+            }
+          }
+        }
+        const matchedAssignee =
+          target.assignee ?? issue.lastAssignee ?? issue.assignees[0] ?? "assigned";
+        return terminal(state, targetLabel, "EVENT_MATCHED", EXIT_CODE.MATCH, {
+          reason: matchedAssignee,
+          ...(issue.url !== undefined ? { url: issue.url } : {}),
+        });
+      }
+
       if (mode === "closed") {
+        if (issue.isPlaceholder === true) {
+          return pending("AWAITING_ISSUE_STATE", []);
+        }
         if (issue.state === "CLOSED") {
-          return terminal(state, targetLabel, "CLOSED_UNMERGED", EXIT_CODE.NEGATIVE_VERDICT, {
+          return terminal(state, targetLabel, "EVENT_MATCHED", EXIT_CODE.MATCH, {
             reason: "closed",
             ...(issue.url !== undefined ? { url: issue.url } : {}),
           });
         }
         return pending("ISSUE_OPEN");
+      }
+
+      if (issue.isPlaceholder === true) {
+        return pending("AWAITING_ISSUE_STATE", []);
       }
 
       if (target.state !== undefined) {
@@ -1536,7 +1763,8 @@ export function evaluatePredicate(
     }
 
     case "deploy": {
-      const envLower = target.environment.toLowerCase();
+      const envLower = target.environment?.toLowerCase();
+      const pendingLabelChecks = target.environment !== undefined ? [target.environment] : [];
       let requiredHeadSha = target.headSha;
       if (target.prNumber !== undefined) {
         const pr = dictGet(state.pullRequests, String(target.prNumber));
@@ -1546,12 +1774,18 @@ export function evaluatePredicate(
         requiredHeadSha = pr.headSha;
       }
 
+      const sinceMs = target.since !== undefined ? Date.parse(target.since) : undefined;
       const matchingPending = Object.values(state.pendingDeployments).filter((pd) => {
-        if (pd.environment.toLowerCase() !== envLower) {
+        if (envLower !== undefined && pd.environment.toLowerCase() !== envLower) {
           return false;
         }
         if (target.sinceSeq !== undefined && pd.seq <= target.sinceSeq) {
           return false;
+        }
+        if (sinceMs !== undefined && Number.isFinite(sinceMs) && pd.updatedAt.length > 0) {
+          if (Date.parse(pd.updatedAt) <= sinceMs) {
+            return false;
+          }
         }
         if (requiredHeadSha !== undefined && pd.headSha !== requiredHeadSha) {
           return false;
@@ -1560,16 +1794,16 @@ export function evaluatePredicate(
       });
 
       if (matchingPending.length > 0) {
+        const pendingEnvs = matchingPending.map((entry) => entry.environment);
         return terminal(state, targetLabel, "PENDING_DEPLOYMENT", EXIT_CODE.BLOCKED, {
           ...(requiredHeadSha !== undefined ? { headSha: requiredHeadSha } : {}),
-          pendingChecks: matchingPending.map((entry) => entry.environment),
-          reason: `pending deployment approval: ${target.environment}`,
+          pendingChecks: pendingEnvs,
+          reason: `pending deployment approval: ${target.environment ?? pendingEnvs.join(", ")}`,
         });
       }
 
-      const sinceMs = target.since !== undefined ? Date.parse(target.since) : undefined;
       const matchingDeployments = Object.values(state.deployments).filter((dep) => {
-        if (dep.environment.toLowerCase() !== envLower) {
+        if (envLower !== undefined && dep.environment.toLowerCase() !== envLower) {
           return false;
         }
         if (target.sinceSeq !== undefined && dep.seq <= target.sinceSeq) {
@@ -1590,14 +1824,14 @@ export function evaluatePredicate(
       });
 
       if (matchingDeployments.length === 0) {
-        return pending("AWAITING_DEPLOYMENT", [target.environment]);
+        return pending("AWAITING_DEPLOYMENT", pendingLabelChecks);
       }
 
       const latest = matchingDeployments.sort((a, b) =>
         compareIsoTimestamps(b.updatedAt, a.updatedAt),
       )[0];
       if (latest === undefined) {
-        return pending("AWAITING_DEPLOYMENT", [target.environment]);
+        return pending("AWAITING_DEPLOYMENT", pendingLabelChecks);
       }
 
       if (latest.isPendingProtection) {

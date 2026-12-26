@@ -28,10 +28,14 @@ export type SovereignAppEvent =
   | "pull_request_review"
   | "pull_request_review_comment"
   | "pull_request_review_thread"
+  | "issues"
   | "issue_comment"
   | "workflow_run"
   | "deployment_status"
-  | "merge_group";
+  | "deployment_protection_rule"
+  | "merge_group"
+  | "release"
+  | "repository_advisory";
 
 export const SOVEREIGN_APP_EVENTS: readonly SovereignAppEvent[] = [
   "check_run",
@@ -41,10 +45,14 @@ export const SOVEREIGN_APP_EVENTS: readonly SovereignAppEvent[] = [
   "pull_request_review",
   "pull_request_review_comment",
   "pull_request_review_thread",
+  "issues",
   "issue_comment",
   "workflow_run",
   "deployment_status",
+  "deployment_protection_rule",
   "merge_group",
+  "release",
+  "repository_advisory",
 ];
 
 const MANIFEST_CODE_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
@@ -323,14 +331,24 @@ export async function convertAppManifestCode(
   const endpoint = `https://api.github.com/app-manifests/${encodeURIComponent(input.code)}/conversions`;
   const response = await fetchFn(endpoint, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "wait-for-git",
     },
   });
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(
+      `GitHub App manifest conversion redirect response ${String(response.status)} rejected`,
+    );
+  }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`GitHub App manifest conversion failed with status ${response.status}`);
   }
   let raw: unknown;

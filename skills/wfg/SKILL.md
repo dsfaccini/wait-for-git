@@ -15,24 +15,38 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
   - Continuous Watch (`DigestBatch`): `repo`, `windowStartCursor`, `windowEndCursor`, `latestHeadSha`, `supersededShas`, `urgent`, `urgentTriggers`, `morningDigest`, `droppedCount`, `checksSummary`, `commentSummaries`, `events`.
 - For background tasks in your coding harness, launch `wfg` as a single blocking foreground command inside a background task so its exit wakes your session once.
 - When monitoring ongoing repository or multi-PR activity (`wfg watch`), keep `--window 5m` (or `1m` / `15m`) with `--exit-on-batch` and re-arm using `--since <windowEndCursor>` rather than `--realtime`, unless immediate per-webhook wakes are explicitly required.
+- Run `wfg skill --install` to install this skill into `~/.agents/skills/wfg/SKILL.md` and `~/.claude/skills/wfg/SKILL.md` offline.
 - Run `wfg docs` (or `wfg docs <topic>`) to read full offline CLI and event reference pages without fetching external URLs.
 
 ## Common waits
 
-- Pull request merge-readiness (checks + commit statuses + zero unresolved threads + non-conflicting):
+- Pull request merge-readiness (checks + commit statuses + zero unresolved threads unless `--allow-threads` + non-conflicting):
   `wfg pr <number> ready --timeout 1h`
-- Pull request CI only (ignore specific non-blocking gates):
+- Wait on multiple PRs (waits until all listed PRs pass, or fails fast on the first negative or blocked PR):
+  `wfg pr --prs 42,43 ready --timeout 1h`
+- Pull request CI only (ignore specific non-blocking gates, or wait for all checks with `--until complete`):
   `wfg pr <number> ci --ignore "Gate: *" --timeout 45m`
-- Specific workflow run or latest run for a commit SHA:
-  `wfg run <run-id> --timeout 45m`
+  `wfg pr <number> ci --until complete --timeout 45m`
+- Pin to a commit SHA (exit `5` `SUPERSEDED` on push) or track new pushes with `--follow-head`:
+  `wfg pr <number> ready --head <sha>`
+  `wfg pr <number> ready --follow-head`
+- Specific workflow run (optionally pinned to `--attempt <n>`) or latest run for a commit SHA:
+  `wfg run <run-id> [--attempt <n>] --timeout 45m`
   `wfg run --workflow ci.yml --sha <commit-sha> --timeout 45m`
-- New review or comment since a Sequence Cursor:
+- New review or comment since a Sequence Cursor (`--marker` accepts `<!-- tag -->` or bare `tag`):
   `wfg pr <number> review --timeout 1h`
-  `wfg pr <number> comment --since <seq_n> --exclude-author <login>`
+  `wfg pr <number> comment --marker <tag> --since <seq_n> --exclude-author <login>`
 - Merge-queue outcome (merged or ejected with reason):
   `wfg pr <number> queue --timeout 2h`
+- Release or deployment event (optionally filtered by tag/environment and Sequence Cursor):
+  `wfg release [<tag>] --since <seq_n> --timeout 1h`
+  `wfg deploy [--environment production] --since <seq_n> --timeout 1h`
 - Coalesced continuous watch batch:
   `wfg watch --repo <owner/name> --window 5m --exit-on-batch`
+- Self-hosted Sovereign App manifest generation:
+  `wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-manifest`
+- Optional Local Multiplexer daemon (`start` runs in the foreground):
+  `wfg mux start`
 
 ## Exit codes
 

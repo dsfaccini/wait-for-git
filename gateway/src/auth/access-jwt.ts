@@ -248,11 +248,19 @@ async function loadJwksRemote(
     try {
       const response = await fetchFn(validatedUrl, {
         method: "GET",
-        redirect: "error",
+        redirect: "manual",
         signal: controller.signal,
         headers: { Accept: "application/json" },
       });
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         return null;
       }
       const text = await readBoundedResponseText(response, MAX_JWKS_BODY_BYTES);

@@ -14,18 +14,45 @@
 
 With **Official App Relay**, you avoid registering and maintaining your own GitHub App. The official GitHub App verifies incoming GitHub webhook signatures and statelessly forwards the signed payload to your domain-verified self-hosted Gateway up to the configured monthly delivery allowance. Hostname validation blocks loopback, private, link-local, and metadata addresses to guard against SSRF.
 
-## 2-Click Sovereign App
-
-For complete webhook isolation, run:
-
 ```bash
-wfg setup --self-hosted --own-app
+wfg setup --self-hosted --gateway-url https://api.<domain>
 ```
 
-This uses GitHub's 2-click App Manifest flow to register a private **Sovereign App** (`public: false`) pointing its webhook URL directly to `https://<your-gateway>/webhooks/github`. The generated manifest requests only read-only permissions and explicitly excludes `contents` access and all write permissions.
+Then verify your Gateway domain via `POST https://api.<domain>/v1/relay/verify`.
+
+## 2-Click Sovereign App
+
+For complete webhook isolation, generate the minimal read-only GitHub App Manifest JSON and run Sovereign App setup:
+
+```bash
+wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-manifest
+wfg setup --self-hosted --own-app --gateway-url https://api.<domain>
+```
+
+This uses GitHub's 2-click App Manifest flow to register a private **Sovereign App** (`public: false`) pointing its webhook URL directly to `https://<your-gateway>/webhooks/github` and its callback URL to `https://<your-gateway>/v1/auth/github/callback`. The generated manifest requests only read-only permissions and explicitly excludes `contents` access and all write permissions.
+
+## Gateway Secrets and Environment Variables
+
+Configure these secrets and environment variables on your self-hosted Workers deployment:
+
+- `GITHUB_WEBHOOK_SECRET` — HMAC-SHA256 webhook verification secret matching your GitHub App.
+- `RELAY_SIGNING_SECRET` — HMAC secret used to sign Official App Relay forwarded webhook deliveries.
+- `RELAY_DEFAULT_MONTHLY_LIMIT` — Optional default monthly delivery limit per Official App Relay target.
+- `GITHUB_API_BASE_URL` — Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
+- `ACCESS_AUD` — Cloudflare Access application audience tag bound to `wfg-admin`.
+- `ACCESS_TEAM_DOMAIN` — Cloudflare Zero Trust team domain bound to `wfg-admin`.
+
+Set Gateway secrets using the workspace Wrangler dependency:
+
+```bash
+pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET
+```
+
+On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment variable** for `wfg setup` Device Flow (not a Gateway Worker secret).
 
 ## Stack Overview
 
 - **Cloudflare Workers Gateway**: Native V8 TypeScript entry point handling webhook HMAC verification, `wfg_` Machine Key authentication, OAuth exchange, and routing.
-- **RepoHub SQLite Durable Objects (`RepoHubDO`)**: Repository- or installation-scoped Durable Objects storing a bounded 24-hour normalized event ring buffer, evaluating wait predicates, coalescing Digest Windows, and pushing updates over Hibernatable WebSockets.
+- **SQLite Durable Objects (`RepoHubDO` and `ControlPlaneDO`)**: `RepoHubDO` stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes updates over Hibernatable WebSockets; `ControlPlaneDO` manages control-plane state including Machine Key records, single-use OAuth state/callback nonces, and Official App Relay targets and challenges.
 - **OpenTofu WAF and Route Parity**: Provisions Workers, Durable Objects, disabled `workers_dev` and `preview_urls`, Cloudflare Access admin protection, and Zone WAF allowlists derived from `gateway/src/routes.ts` so unknown paths drop at the Cloudflare edge before invoking metered Workers.

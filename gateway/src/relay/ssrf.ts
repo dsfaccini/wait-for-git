@@ -14,6 +14,14 @@ const INTERNAL_SUFFIXES: readonly string[] = [
   ".internal",
 ];
 
+const WILDCARD_LOOPBACK_ZONES: readonly string[] = [
+  "nip.io",
+  "sslip.io",
+  "xip.io",
+  "lvh.me",
+  "localtest.me",
+];
+
 export type SsrfRejectionReason =
   | "invalid_url"
   | "invalid_protocol"
@@ -304,7 +312,7 @@ function hasPathTraversal(rawUrl: string): boolean {
     try {
       decoded = decodeURIComponent(current);
     } catch {
-      return false;
+      return true;
     }
     if (decoded === current) {
       break;
@@ -422,6 +430,14 @@ export function validateRelayUrl(
     };
   }
 
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return {
+      ok: false,
+      reason: "invalid_url",
+      detail: "Relay target URL must not include query parameters or fragments",
+    };
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -450,6 +466,14 @@ export function validateRelayUrl(
       ok: false,
       reason: "invalid_port",
       detail: `Relay target port must be 443, got ${parsed.port}`,
+    };
+  }
+
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    return {
+      ok: false,
+      reason: "invalid_url",
+      detail: "Relay target URL must not include query parameters or fragments",
     };
   }
 
@@ -533,7 +557,8 @@ export function validateRelayUrl(
 
   if (
     INTERNAL_HOSTNAMES.has(hostname) ||
-    INTERNAL_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+    INTERNAL_SUFFIXES.some((suffix) => hostname.endsWith(suffix)) ||
+    WILDCARD_LOOPBACK_ZONES.some((zone) => hostname === zone || hostname.endsWith(`.${zone}`))
   ) {
     return {
       ok: false,

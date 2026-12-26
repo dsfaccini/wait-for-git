@@ -2,13 +2,13 @@
 
 `wait-for-git` minimizes credential blast radius, local attack surface, and token exposure across both the Gateway and CLI.
 
-Canonical online documentation: https://waitforgit.dev/docs/security
+Canonical online documentation: https://waitforgit.dev/docs/security/
 
 ## Subscribe-Only Machine Keys
 
 - During `wfg setup`, GitHub OAuth Device Flow yields a short-lived user token (`ghu_...`).
 - The CLI exchanges that token once at `POST /v1/auth/exchange` for a revocable, subscribe-only 256-bit `wfg_` Machine Key, immediately zeroizes the `ghu_` buffer in memory, and never persists or logs `ghu_` tokens.
-- RepoHub stores only SHA-256 hashes of `wfg_` Machine Keys and never stores repository source code.
+- `ControlPlaneDO` (the Gateway control plane) stores only SHA-256 hashes of `wfg_` Machine Keys, and RepoHub never stores repository source code.
 - Pass keys non-interactively via `--api-key-stdin` or the `WFG_API_KEY` environment variable, never as CLI arguments that expose secrets in process listings.
 - WebSocket authentication uses the `Authorization: Bearer` HTTP header exclusively, never URL query strings.
 

@@ -159,11 +159,24 @@ const DoWebhookBodySchema = z.object({
   ),
 });
 
+const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
+  "Cache-Control": "no-store",
+  Pragma: "no-cache",
+};
+
+function jsonNoStore(body: unknown, status: number): Response {
+  return Response.json(body, {
+    status,
+    headers: NO_STORE_HEADERS,
+  });
+}
+
 const DoConnectHeaderSchema = z
   .object({
     socketId: z.string().min(1).max(128),
     principalId: z.string().min(1).max(128),
     keyId: z.string().min(1).max(128),
+    ownerLogin: z.string().trim().min(1).max(100).optional(),
     allowedRepos: z.array(z.string().min(1).max(200)).max(200),
     allowedInstallations: z.array(z.number().int().positive()).max(100),
     repoInstallations: z
@@ -245,6 +258,7 @@ export class RepoHubDO implements DurableObject {
     string,
     {
       readonly keyId?: string;
+      readonly ownerLogin?: string;
       readonly allowedRepos: readonly string[];
       readonly allowedInstallations: readonly number[];
     }
@@ -266,8 +280,13 @@ export class RepoHubDO implements DurableObject {
       "CREATE TABLE IF NOT EXISTS repo_hub_revoked_keys (key_id TEXT PRIMARY KEY, revoked_at_ms INTEGER NOT NULL)",
     );
     sql.exec(
-      "CREATE TABLE IF NOT EXISTS repo_hub_socket_scopes (socket_id TEXT PRIMARY KEY, key_id TEXT NOT NULL, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS repo_hub_socket_scopes (socket_id TEXT PRIMARY KEY, key_id TEXT NOT NULL, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL, owner_login TEXT)",
     );
+    try {
+      sql.exec("ALTER TABLE repo_hub_socket_scopes ADD COLUMN owner_login TEXT");
+    } catch {
+      // Column already exists on migrated Durable Objects.
+    }
     const savedInstalls = sql.exec("SELECT repo, installation_id FROM repo_hub_installations");
     for (const row of savedInstalls) {
       const repoVal = row["repo"];
@@ -306,6 +325,9 @@ export class RepoHubDO implements DurableObject {
                 ) {
                   scope = {
                     ...(attachment.keyId !== undefined ? { keyId: attachment.keyId } : {}),
+                    ...(attachment.ownerLogin !== undefined
+                      ? { ownerLogin: attachment.ownerLogin }
+                      : {}),
                     allowedRepos: attachment.allowedRepos,
                     allowedInstallations: attachment.allowedInstallations,
                   };
@@ -323,7 +345,7 @@ export class RepoHubDO implements DurableObject {
             tokenHash: "0".repeat(64),
             prefix: "wfg_000000",
             ownerUserId: 1,
-            ownerLogin: "cf",
+            ownerLogin: scope.ownerLogin ?? "cf",
             allowedRepos: scope.allowedRepos,
             allowedInstallations: scope.allowedInstallations,
             label: "ws",
@@ -346,17 +368,19 @@ export class RepoHubDO implements DurableObject {
     socketId: string,
     scope: {
       readonly keyId: string;
+      readonly ownerLogin?: string;
       readonly allowedRepos: readonly string[];
       readonly allowedInstallations: readonly number[];
     },
   ): void {
     this.socketScopes.set(socketId, scope);
     this.ctx.storage.sql.exec(
-      "INSERT INTO repo_hub_socket_scopes (socket_id, key_id, allowed_repos_json, allowed_installations_json) VALUES (?, ?, ?, ?) ON CONFLICT(socket_id) DO UPDATE SET key_id = excluded.key_id, allowed_repos_json = excluded.allowed_repos_json, allowed_installations_json = excluded.allowed_installations_json",
+      "INSERT INTO repo_hub_socket_scopes (socket_id, key_id, allowed_repos_json, allowed_installations_json, owner_login) VALUES (?, ?, ?, ?, ?) ON CONFLICT(socket_id) DO UPDATE SET key_id = excluded.key_id, allowed_repos_json = excluded.allowed_repos_json, allowed_installations_json = excluded.allowed_installations_json, owner_login = excluded.owner_login",
       socketId,
       scope.keyId,
       JSON.stringify(scope.allowedRepos),
       JSON.stringify(scope.allowedInstallations),
+      scope.ownerLogin ?? null,
     );
   }
 
@@ -365,6 +389,7 @@ export class RepoHubDO implements DurableObject {
   ):
     | {
         readonly keyId?: string;
+        readonly ownerLogin?: string;
         readonly allowedRepos: readonly string[];
         readonly allowedInstallations: readonly number[];
       }
@@ -375,7 +400,7 @@ export class RepoHubDO implements DurableObject {
     }
     const rows = this.ctx.storage.sql
       .exec(
-        "SELECT key_id, allowed_repos_json, allowed_installations_json FROM repo_hub_socket_scopes WHERE socket_id = ?",
+        "SELECT key_id, allowed_repos_json, allowed_installations_json, owner_login FROM repo_hub_socket_scopes WHERE socket_id = ?",
         socketId,
       )
       .toArray();
@@ -386,6 +411,7 @@ export class RepoHubDO implements DurableObject {
     const keyId = row["key_id"];
     const reposRaw = row["allowed_repos_json"];
     const installsRaw = row["allowed_installations_json"];
+    const ownerLoginRaw = row["owner_login"];
     if (typeof keyId !== "string" || typeof reposRaw !== "string" || typeof installsRaw !== "string") {
       return undefined;
     }
@@ -395,8 +421,13 @@ export class RepoHubDO implements DurableObject {
       if (!reposParsed.success || !installsParsed.success) {
         return undefined;
       }
+      const ownerLogin =
+        typeof ownerLoginRaw === "string" && ownerLoginRaw.length > 0
+          ? ownerLoginRaw
+          : undefined;
       const scope = {
         keyId,
+        ...(ownerLogin !== undefined ? { ownerLogin } : {}),
         allowedRepos: reposParsed.data,
         allowedInstallations: installsParsed.data,
       };
@@ -621,20 +652,20 @@ export class RepoHubDO implements DurableObject {
     if (url.pathname === "/internal/connect" && request.method === "GET") {
       const metaRaw = request.headers.get("X-Wfg-Socket-Scope");
       if (metaRaw === null) {
-        return Response.json({ error: "missing_socket_scope" }, { status: 400 });
+        return jsonNoStore({ error: "missing_socket_scope" }, 400);
       }
       let metaJson: unknown;
       try {
         metaJson = JSON.parse(metaRaw);
       } catch {
-        return Response.json({ error: "invalid_socket_scope" }, { status: 400 });
+        return jsonNoStore({ error: "invalid_socket_scope" }, 400);
       }
       const parsedMeta = DoConnectHeaderSchema.safeParse(metaJson);
       if (!parsedMeta.success) {
-        return Response.json({ error: "invalid_socket_scope" }, { status: 400 });
+        return jsonNoStore({ error: "invalid_socket_scope" }, 400);
       }
       if (this.isKeyRevoked(parsedMeta.data.keyId)) {
-        return Response.json({ error: "key_revoked" }, { status: 403 });
+        return jsonNoStore({ error: "key_revoked" }, 403);
       }
 
       const pair = new WebSocketPair();
@@ -650,6 +681,9 @@ export class RepoHubDO implements DurableObject {
       }
       this.persistSocketScope(parsedMeta.data.socketId, {
         keyId: parsedMeta.data.keyId,
+        ...(parsedMeta.data.ownerLogin !== undefined
+          ? { ownerLogin: parsedMeta.data.ownerLogin }
+          : {}),
         allowedRepos: parsedMeta.data.allowedRepos,
         allowedInstallations: parsedMeta.data.allowedInstallations,
       });
@@ -657,11 +691,14 @@ export class RepoHubDO implements DurableObject {
         socketId: parsedMeta.data.socketId,
         principalId: parsedMeta.data.principalId,
         keyId: parsedMeta.data.keyId,
+        ...(parsedMeta.data.ownerLogin !== undefined
+          ? { ownerLogin: parsedMeta.data.ownerLogin }
+          : {}),
       });
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return Response.json({ error: "not_found" }, { status: 404 });
+    return jsonNoStore({ error: "not_found" }, 404);
   }
 
   public async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -966,7 +1003,7 @@ export function createWorkerFetch(
       },
       handleWebSocketUpgrade: async (req, record) => {
         if (record.allowedRepos.length === 0 && record.allowedInstallations.length === 0) {
-          return Response.json({ error: "repo_forbidden" }, { status: 403 });
+          return jsonNoStore({ error: "repo_forbidden" }, 403);
         }
 
         const reqUrl = new URL(req.url);
@@ -977,7 +1014,7 @@ export function createWorkerFetch(
         if (rawOwner !== null) {
           requestedOwner = normalizeOwnerSlug(rawOwner);
           if (requestedOwner === null) {
-            return Response.json({ error: "invalid_owner" }, { status: 400 });
+            return jsonNoStore({ error: "invalid_owner" }, 400);
           }
         }
 
@@ -985,14 +1022,14 @@ export function createWorkerFetch(
         if (rawRepo !== null) {
           requestedRepo = normalizeRepoSlug(rawRepo);
           if (requestedRepo === null) {
-            return Response.json({ error: "invalid_repo" }, { status: 400 });
+            return jsonNoStore({ error: "invalid_repo" }, 400);
           }
         }
 
         if (requestedOwner !== null && requestedRepo !== null) {
           const repoOwner = extractOwnerFromRepo(requestedRepo);
           if (repoOwner !== requestedOwner) {
-            return Response.json({ error: "owner_repo_mismatch" }, { status: 400 });
+            return jsonNoStore({ error: "owner_repo_mismatch" }, 400);
           }
         }
 
@@ -1009,7 +1046,7 @@ export function createWorkerFetch(
                   canSubscribeRepo(record, { repo: requestedRepo, installationId }),
                 );
           if (!authorized) {
-            return Response.json({ error: "repo_forbidden" }, { status: 403 });
+            return jsonNoStore({ error: "repo_forbidden" }, 403);
           }
         }
 
@@ -1041,7 +1078,7 @@ export function createWorkerFetch(
         }
 
         if (targetOwner === null) {
-          return Response.json({ error: "invalid_owner" }, { status: 400 });
+          return jsonNoStore({ error: "invalid_owner" }, 400);
         }
 
         const ownerPrefix = `${targetOwner}/`;
@@ -1052,7 +1089,7 @@ export function createWorkerFetch(
               return norm !== null && norm.startsWith(ownerPrefix);
             });
             if (!hasAllowedInOwner) {
-              return Response.json({ error: "repo_forbidden" }, { status: 403 });
+              return jsonNoStore({ error: "repo_forbidden" }, 403);
             }
           } else {
             const hasMappedInOwner = Object.keys(allMappings).some((repoKey) =>
@@ -1060,7 +1097,7 @@ export function createWorkerFetch(
             );
             const matchesOwnerLogin = targetOwner === normalizeOwnerSlug(record.ownerLogin);
             if (!hasMappedInOwner && !matchesOwnerLogin) {
-              return Response.json({ error: "repo_forbidden" }, { status: 403 });
+              return jsonNoStore({ error: "repo_forbidden" }, 403);
             }
           }
         }
@@ -1112,6 +1149,7 @@ export function createWorkerFetch(
               socketId: crypto.randomUUID(),
               principalId: `key:${record.id}`,
               keyId: record.id,
+              ownerLogin: record.ownerLogin,
               allowedRepos: scopedAllowedRepos,
               allowedInstallations: record.allowedInstallations,
               repoInstallations,
