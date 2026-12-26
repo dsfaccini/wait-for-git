@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Continuous Watch — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="Configure wfg watch with Digest Windows, Settle Window, Quiet Hours Morning Digest, --exit-on-batch, and storm backpressure."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/docs/continuous-watch/" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="alternate" type="text/markdown" href="/docs/continuous-watch.md" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="meta-bar">
+        <span>Continuous Watch</span>
+        <a href="/docs/continuous-watch.md">Markdown</a>
+      </div>
+      <nav class="doc-nav" aria-label="Documentation sections">
+        <a href="/docs/">Overview</a>
+        <a href="/docs/setup/">Setup</a>
+        <a href="/docs/cli/">CLI</a>
+        <a href="/docs/continuous-watch/" aria-current="page">Continuous Watch</a>
+        <a href="/docs/self-hosting/">Self-Hosting</a>
+        <a href="/docs/security/">Security</a>
+      </nav>
+
+      <h1>Continuous Watch</h1>
+      <p class="lead">
+        <strong>Continuous Watch</strong> (<code>wfg watch</code>) delivers ongoing repository,
+        pull-request, and workflow activity while protecting AI coding agents from webhook burst
+        loops.
+      </p>
+
+      <h2>Digest Windows</h2>
+      <p>By default, <code>wfg watch</code> coalesces events inside a 5-minute <strong>Digest Window</strong>:</p>
+      <pre><code>wfg watch --repo owner/name --window 5m</code></pre>
+      <ul>
+        <li><code>1m</code> — Near-real-time coalescing</li>
+        <li><code>5m</code> — Default balanced coalescing</li>
+        <li><code>15m</code> — Low-chatter rollup</li>
+        <li><code>30m</code> — Periodic summary</li>
+      </ul>
+      <p>
+        Within each Digest Window, <strong>RepoHub</strong> buffers and collapses intermediate
+        transitions—such as matrix check-run completions, in-place bot comment edits, and superseded
+        commits—into one net summary message. When no relevant events occur, nothing is emitted.
+      </p>
+
+      <h2>Real-Time Mode and Settle Window</h2>
+      <p>
+        When lower latency matters more than batching, enable <code>--realtime</code> paired with a
+        <strong>Settle Window</strong>:
+      </p>
+      <pre><code>wfg watch --repo owner/name --realtime --settle 15</code></pre>
+      <p>
+        The <strong>Settle Window</strong> (<code>--settle &lt;secs&gt;</code>) starts a short quiet
+        timer after the first matching event so trailing webhook bursts from the same GitHub action
+        are collected before waking the caller.
+      </p>
+
+      <h2>Quiet Hours and Morning Digest</h2>
+      <p>Configure <strong>Quiet Hours</strong> to suppress non-urgent notifications overnight:</p>
+      <pre><code>wfg watch --repo owner/name --window 5m --quiet-hours "22:00-08:00 UTC"</code></pre>
+      <p>
+        During <strong>Quiet Hours</strong>, RepoHub suppresses non-urgent updates and delivers one
+        deduplicated <strong>Morning Digest</strong> when active hours resume.
+      </p>
+
+      <h2>Filtering and Backpressure Controls</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Flag</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>--urgent-on &lt;event&gt;</code></td>
+              <td>Flushes high-priority events immediately even during Quiet Hours or an open Digest Window.</td>
+            </tr>
+            <tr>
+              <td><code>--ignore-self</code></td>
+              <td>Suppresses events triggered by the authenticated GitHub user or bot actor to prevent self-wake loops.</td>
+            </tr>
+            <tr>
+              <td><code>--max-wakes-per-hour &lt;n&gt;</code></td>
+              <td>Applies storm backpressure by capping wakes per hour and coalescing excess events.</td>
+            </tr>
+            <tr>
+              <td><code>--exit-on-batch</code></td>
+              <td>
+                Prints the next non-empty digest batch and exits with code <code>0</code>
+                (<code>BATCH_READY</code>) so callers can re-arm with
+                <code>--since seq_&lt;n&gt;</code>.
+              </td>
+            </tr>
+            <tr>
+              <td><code>--since seq_&lt;n&gt;</code></td>
+              <td>Resumes cleanly from a previous <strong>Sequence Cursor</strong> with zero missed events.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

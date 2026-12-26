@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Security — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="Security model for wait-for-git: GitHub-only auth, zero raw ghu_ token retention, SHA-256 Machine Keys, read-only permissions, and Access JWT checks."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/docs/security/" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="alternate" type="text/markdown" href="/docs/security.md" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="meta-bar">
+        <span>Security</span>
+        <a href="/docs/security.md">Markdown</a>
+      </div>
+      <nav class="doc-nav" aria-label="Documentation sections">
+        <a href="/docs/">Overview</a>
+        <a href="/docs/setup/">Setup</a>
+        <a href="/docs/cli/">CLI</a>
+        <a href="/docs/continuous-watch/">Continuous Watch</a>
+        <a href="/docs/self-hosting/">Self-Hosting</a>
+        <a href="/docs/security/" aria-current="page">Security</a>
+      </nav>
+
+      <h1>Security</h1>
+      <p class="lead">
+        <code>wait-for-git</code> minimizes credential exposure, GitHub permission scope, and public
+        attack surface by construction.
+      </p>
+
+      <h2>GitHub-Only Authentication</h2>
+      <p>
+        Users sign in exclusively through GitHub OAuth Device Flow or web OAuth with PKCE
+        (<code>S256</code>) and 256-bit CSRF <code>state</code> validation. There are no email
+        accounts and no password stores.
+      </p>
+
+      <h2>Zero Raw GitHub Token Retention</h2>
+      <p>
+        During <code>/v1/auth/exchange</code>, the Gateway uses the incoming GitHub user access
+        token (<code>ghu_...</code>) once to verify identity and authorized GitHub App installations
+        and repositories. The raw <code>ghu_...</code> token is never stored in RepoHub SQLite,
+        never returned to callers, and never echoed in sanitized error responses.
+      </p>
+
+      <h2>256-Bit Machine Keys Hashed with SHA-256</h2>
+      <p>
+        Each <strong>Machine Key</strong> (<code>wfg_...</code>) is generated with 256 bits of
+        CSPRNG entropy (unpadded base64url, 43 characters after <code>wfg_</code>). Only its
+        lowercase hex SHA-256 digest and short display prefix are stored. Incoming bearer tokens are
+        verified with constant-time comparison, revoked keys are rejected immediately, and
+        subscription checks fail closed when scope arrays are empty or do not match.
+      </p>
+      <div class="callout">
+        <p>
+          We recommend storing WFG_API_KEY in <a href="https://scro.dev">scro</a> so coding agents
+          can wait on GitHub events without holding raw credentials.
+        </p>
+      </div>
+
+      <h2>Read-Only Sovereign App Permissions</h2>
+      <p>
+        The 2-click <strong>Sovereign App</strong> manifest requests only minimal read-only
+        permissions: <code>checks: read</code>, <code>statuses: read</code>,
+        <code>pull_requests: read</code>, <code>issues: read</code>, <code>actions: read</code>,
+        <code>deployments: read</code>, and <code>metadata: read</code>. It explicitly requests zero
+        <code>contents</code> permission and zero write permissions. Manifest conversion responses
+        are validated against an exact permission allowlist and rejected if empty or if any unknown
+        or non-<code>read</code> permission appears.
+      </p>
+
+      <h2>Cloudflare Access Origin JWT Verification</h2>
+      <ul>
+        <li>
+          Verifies <code>Cf-Access-Jwt-Assertion</code> using WebCrypto with exact
+          <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>nbf</code>, and
+          <code>iat</code> checks and bounded clock skew (<code>0..60s</code>, default
+          <code>30s</code>).
+        </li>
+        <li>
+          Verifies the cryptographic signature before parsing payload claims, and rejects
+          <code>crit</code> headers.
+        </li>
+        <li>
+          Rejects <code>alg: "none"</code>, HMAC algorithm confusion
+          (<code>HS256</code>/<code>HS384</code>/<code>HS512</code>), mismatched
+          <code>jwk.kty</code>/<code>jwk.alg</code>/<code>jwk.crv</code>, non-<code>sig</code>
+          keys, and keys whose <code>key_ops</code> exclude <code>verify</code>.
+        </li>
+        <li>
+          Enforces RSA modulus &gt;= 3072 bits
+          (<code>RS256</code>/<code>RS384</code>/<code>RS512</code>) and accepts
+          <code>ES384</code> (P-384) by default; legacy <code>ES256</code> (P-256) is disabled by
+          default and requires explicit opt-in (<code>allowLegacyEs256: true</code>).
+        </li>
+        <li>
+          Refreshes the HTTPS JWKS cache with cooldown throttling and single-flight deduplication on
+          unknown <code>kid</code> rotation, failing closed with HTTP <code>403</code>
+          (<code>Cache-Control: no-store</code>).
+        </li>
+      </ul>
+
+      <h2>Edge Route-to-WAF Parity</h2>
+      <p>
+        Every HTTP endpoint lives in the closed route table (<code>gateway/src/routes.ts</code>) and
+        mirrors the OpenTofu Cloudflare Zone WAF allowlist exactly. <code>workers_dev</code> and
+        <code>preview_urls</code> remain <code>false</code> across Wrangler and OpenTofu
+        configurations so unknown paths drop at the Cloudflare edge before invoking metered Workers.
+      </p>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

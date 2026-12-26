@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://waitforgit.dev/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/setup/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/cli/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/continuous-watch/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/self-hosting/</loc>
+  </url>
+  <url>
+    <loc>https://waitforgit.dev/docs/security/</loc>
+  </url>
+</urlset>

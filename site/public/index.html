@@ -4,13 +4,211 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>wait-for-git (wfg) — Turn GitHub polling into push</title>
+    <meta
+      name="description"
+      content="Replace GitHub API polling loops with webhook-driven push notifications, server-side state reconciliation, and coalesced Digest Windows."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/" />
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
     <main>
-      <h1>wait-for-git (<code>wfg</code>)</h1>
-      <p>Replace GitHub API polling loops with push notifications and coalesced digest windows.</p>
+      <h1>Turn GitHub polling into push.</h1>
+      <p class="lead">
+        <code>wait-for-git</code> (<code>wfg</code>) replaces brittle GitHub API polling loops with
+        webhook-driven push notifications, server-side GitHub state reconciliation inside
+        <strong>RepoHub</strong>, and inference-safe <strong>Digest Windows</strong> for AI coding
+        agents and developers.
+      </p>
+
       <pre><code>uv tool install wfg
 wfg setup</code></pre>
+
+      <div class="hero-actions">
+        <a class="button button-primary" href="/docs/setup/">Setup Guide</a>
+        <a class="button" href="/docs/">Read Docs</a>
+        <a class="button" href="/console/">Console Preview</a>
+      </div>
+
+      <h2>One-Shot Wait and Continuous Watch</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>One-Shot Wait</h3>
+          <p>
+            Reconcile initial GitHub state, hold through post-push Startup Gaps, print one
+            structured verdict line on stdout, and exit with a semantic status code.
+          </p>
+          <pre><code>wfg pr 42 ready
+wfg run 12345</code></pre>
+          <p><a href="/docs/cli/">CLI reference</a></p>
+        </article>
+        <article class="card">
+          <h3>Continuous Watch</h3>
+          <p>
+            Collapse matrix check bursts, bot comment edits, and superseded commits into one net
+            summary per Digest Window, emitting nothing when idle.
+          </p>
+          <pre><code>wfg watch --repo owner/name --window 5m</code></pre>
+          <p><a href="/docs/continuous-watch/">Continuous Watch guide</a></p>
+        </article>
+      </div>
+
+      <h2>Semantic Exit Codes</h2>
+      <p>
+        Every One-Shot Wait exits with a deterministic status code from <code>0</code> through
+        <code>6</code> so shell scripts and agents can branch without parsing prose.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Name</th>
+              <th>Verdicts</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>0</code></td>
+              <td><code>MATCH</code></td>
+              <td>
+                <code>READY</code>, <code>GREEN</code>, <code>COMPLETE</code>, <code>MERGED</code>,
+                <code>REVIEWED</code>, <code>COMMENTED</code>, <code>LABEL_MATCHED</code>,
+                <code>DEPLOYED</code>, <code>EVENT_MATCHED</code>, <code>BATCH_READY</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>1</code></td>
+              <td><code>NEGATIVE_VERDICT</code></td>
+              <td>
+                <code>CI_FAILED</code>, <code>CHANGES_REQUESTED</code>, <code>EJECTED</code>,
+                <code>CLOSED_UNMERGED</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>2</code></td>
+              <td><code>USAGE_ERROR</code></td>
+              <td>Invalid flags, missing arguments, or malformed target selector</td>
+            </tr>
+            <tr>
+              <td><code>3</code></td>
+              <td><code>BLOCKED</code></td>
+              <td>
+                <code>CONFLICTING</code>, <code>THREADS_OPEN</code>,
+                <code>PENDING_DEPLOYMENT</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>4</code></td>
+              <td><code>TIMEOUT</code></td>
+              <td><code>TIMEOUT</code></td>
+            </tr>
+            <tr>
+              <td><code>5</code></td>
+              <td><code>SUPERSEDED</code></td>
+              <td><code>SUPERSEDED</code></td>
+            </tr>
+            <tr>
+              <td><code>6</code></td>
+              <td><code>UNAVAILABLE</code></td>
+              <td><code>UNAVAILABLE</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Hosted or Self-Hosted</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Deployment Mode</th>
+              <th>Webhook Ingress</th>
+              <th>Onboarding</th>
+              <th>Best For</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Hosted (<code>waitforgit.dev</code>)</td>
+              <td>Managed Gateway &amp; RepoHub</td>
+              <td><code>wfg setup</code> (GitHub Device Flow)</td>
+              <td>Fastest start with zero infrastructure to operate</td>
+            </tr>
+            <tr>
+              <td>Self-Hosted — Official App Relay</td>
+              <td>Official GitHub App verifies and statelessly relays to your domain-verified Gateway</td>
+              <td><code>wfg setup --self-hosted</code></td>
+              <td>Own your RepoHub data without registering a GitHub App</td>
+            </tr>
+            <tr>
+              <td>Self-Hosted — Sovereign App</td>
+              <td>Your private GitHub App delivers directly from GitHub to your Gateway</td>
+              <td><code>wfg setup --self-hosted --own-app</code></td>
+              <td>Zero-transit sovereign isolation via 2-click manifest flow</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Compare architectures and OpenTofu deployment details in the
+        <a href="/docs/self-hosting/">Self-Hosting guide</a>.
+      </p>
+
+      <h2>How Edge Cases Are Handled</h2>
+      <details>
+        <summary>Startup Gap protection after git push</summary>
+        <p>
+          Immediately after a push or concurrency cancellation, GitHub may take time to register
+          replacement check suites and runs. During the Startup Gap, RepoHub holds premature
+          <code>READY</code> or <code>CANCELLED</code> verdicts using
+          <code>--cancel-grace</code> (default 90 seconds).
+        </p>
+      </details>
+      <details>
+        <summary>Quiet Hours and Morning Digest</summary>
+        <p>
+          Configure <code>--quiet-hours "&lt;HH:MM&gt;-&lt;HH:MM&gt; &lt;TZ&gt;"</code> so
+          non-urgent Continuous Watch events are suppressed overnight and collapsed into one
+          deduplicated Morning Digest when active hours resume.
+        </p>
+      </details>
+      <details>
+        <summary>Local Multiplexer for concurrent waiters</summary>
+        <p>
+          When multiple local CLI commands run concurrently, the optional per-user Local
+          Multiplexer (<code>$XDG_RUNTIME_DIR/wfg.sock</code>) shares a single outbound WebSocket
+          connection with make-before-break rotation.
+        </p>
+      </details>
     </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
   </body>
 </html>
