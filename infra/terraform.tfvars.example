@@ -1,0 +1,36 @@
+# Copy to infra/terraform.tfvars (gitignored) and replace placeholder values.
+# Never commit real account IDs, zone IDs, or API tokens.
+
+cloudflare_account_id = "00000000000000000000000000000000"
+cloudflare_zone_id    = "00000000000000000000000000000000"
+domain                = "example.com"
+access_team_domain    = "example.cloudflareaccess.com"
+
+# Optional hostname, runtime, bundle path, and Worker script overrides.
+# gateway_script_name   = "wfg-gateway"
+# site_script_name      = "wfg-site"
+# admin_script_name     = "wfg-admin"
+# api_subdomain         = "api"
+# admin_subdomain       = "admin"
+# compatibility_date    = "2026-12-01"
+# gateway_bundle_path   = "../gateway/dist/index.js"
+# admin_bundle_path     = "../gateway/dist/admin.js"
+# site_assets_directory = "../site/public"
+
+# Official App Relay self-hosters add "waitforgit.dev" so relayed webhooks
+# bypass the foreign-Worker managed challenge rule.
+# Sovereign App deployments leave this list empty.
+trusted_worker_upstream_zones = []
+# trusted_worker_upstream_zones = ["waitforgit.dev"]
+
+# Cloudflare Access allowlist for the isolated admin Worker.
+# At least one email or email domain is required.
+admin_allowed_emails        = ["operator@example.com"]
+admin_allowed_email_domains = []
+admin_session_duration      = "12h"
+# Optional IdP UUID allowlist. auto_redirect_to_identity enables automatically
+# when exactly one IdP UUID is configured.
+# admin_allowed_idps = ["00000000-0000-0000-0000-000000000000"]
+
+# Burst rate limit per Cloudflare colo and client IP over a 10-second window.
+rate_limit_requests_per_10s = 60

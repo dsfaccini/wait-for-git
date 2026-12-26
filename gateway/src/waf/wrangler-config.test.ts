@@ -1,0 +1,256 @@
+/// <reference types="node" />
+
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+function stripJsoncComments(input: string): string {
+  let output = "";
+  let inString = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      output += ch ?? "";
+      if (ch === "\\" && next !== undefined) {
+        output += next;
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+    } else if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") {
+        i += 1;
+      }
+      if (i < input.length) {
+        output += "\n";
+      }
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 1;
+    } else if (ch !== undefined) {
+      output += ch;
+    }
+  }
+  return output;
+}
+
+function stripHclComments(input: string): string {
+  let output = "";
+  let inString = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      output += ch ?? "";
+      if (ch === "\\" && next !== undefined) {
+        output += next;
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+    } else if (ch === "#") {
+      i += 1;
+      while (i < input.length && input[i] !== "\n") {
+        i += 1;
+      }
+      if (i < input.length) {
+        output += "\n";
+      }
+    } else if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") {
+        i += 1;
+      }
+      if (i < input.length) {
+        output += "\n";
+      }
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 1;
+    } else if (ch !== undefined) {
+      output += ch;
+    }
+  }
+  return output;
+}
+
+const GatewayWranglerSchema = z.object({
+  name: z.string().min(1),
+  main: z.string().min(1),
+  workers_dev: z.boolean(),
+  preview_urls: z.boolean(),
+  durable_objects: z.object({
+    bindings: z.array(
+      z.object({
+        name: z.string().min(1),
+        class_name: z.string().min(1),
+      }),
+    ),
+  }),
+  migrations: z.array(
+    z.object({
+      tag: z.string().min(1),
+      new_sqlite_classes: z.array(z.string()).optional(),
+    }),
+  ),
+});
+
+const SiteWranglerSchema = z.object({
+  name: z.string().min(1),
+  main: z.string().optional(),
+  workers_dev: z.boolean(),
+  preview_urls: z.boolean(),
+  assets: z.object({
+    directory: z.string().min(1),
+  }),
+});
+
+function parseJsonc(filePath: string): unknown {
+  const raw = readFileSync(filePath, "utf8");
+  return JSON.parse(stripJsoncComments(raw));
+}
+
+function findMatchingBrace(source: string, openIndex: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  throw new Error(`Unmatched brace starting at index ${openIndex}`);
+}
+
+function extractResourcesByType(source: string, resourceType: string): Map<string, string> {
+  const resources = new Map<string, string>();
+  const pattern = new RegExp(`resource\\s+"${resourceType}"\\s+"([a-zA-Z0-9_-]+)"\\s*\\{`, "g");
+  for (const match of source.matchAll(pattern)) {
+    const name = match[1];
+    if (name === undefined || match.index === undefined) {
+      continue;
+    }
+    const openIndex = match.index + match[0].length - 1;
+    const closeIndex = findMatchingBrace(source, openIndex);
+    resources.set(name, source.slice(openIndex + 1, closeIndex));
+  }
+  return resources;
+}
+
+describe("Wrangler and OpenTofu Worker invariants", () => {
+  it("keeps workers_dev and preview_urls disabled with SQLite RepoHubDO in gateway/wrangler.jsonc", () => {
+    const parsed = GatewayWranglerSchema.parse(
+      parseJsonc(resolve(REPO_ROOT, "gateway/wrangler.jsonc")),
+    );
+    expect(parsed.workers_dev).toBe(false);
+    expect(parsed.preview_urls).toBe(false);
+    expect(parsed.durable_objects.bindings).toContainEqual({
+      name: "REPO_HUB",
+      class_name: "RepoHubDO",
+    });
+    expect(
+      parsed.migrations.some((migration) => migration.new_sqlite_classes?.includes("RepoHubDO")),
+    ).toBe(true);
+  });
+
+  it("keeps site/wrangler.jsonc pure static assets with workers_dev and preview_urls disabled", () => {
+    const parsed = SiteWranglerSchema.parse(
+      parseJsonc(resolve(REPO_ROOT, "site/wrangler.jsonc")),
+    );
+    expect(parsed.workers_dev).toBe(false);
+    expect(parsed.preview_urls).toBe(false);
+    expect(parsed.main).toBeUndefined();
+    expect(parsed.assets.directory.length).toBeGreaterThan(0);
+  });
+
+  it("disables default subdomains and previews and enforces v5 invariants in infra/main.tf", () => {
+    const mainTf = stripHclComments(readFileSync(resolve(REPO_ROOT, "infra/main.tf"), "utf8"));
+    const scripts = extractResourcesByType(mainTf, "cloudflare_workers_script");
+    const subdomains = extractResourcesByType(mainTf, "cloudflare_workers_script_subdomain");
+    const customDomains = extractResourcesByType(mainTf, "cloudflare_workers_custom_domain");
+
+    expect(scripts.size).toBeGreaterThanOrEqual(3);
+    expect(subdomains.size).toBe(scripts.size);
+    expect(customDomains.size).toBe(scripts.size);
+
+    for (const [label, scriptBody] of scripts.entries()) {
+      const subdomainBody = subdomains.get(label);
+      expect(subdomainBody).toBeDefined();
+      expect(subdomainBody).toMatch(
+        new RegExp(`\\bscript_name\\s*=\\s*cloudflare_workers_script\\.${label}\\.script_name\\b`),
+      );
+      expect(subdomainBody).toMatch(/\benabled\s*=\s*false\b/);
+      expect(subdomainBody).toMatch(/\bpreviews_enabled\s*=\s*false\b/);
+
+      const domainBody = customDomains.get(label);
+      expect(domainBody).toBeDefined();
+      expect(domainBody).toMatch(
+        new RegExp(`\\bservice\\s*=\\s*cloudflare_workers_script\\.${label}\\.script_name\\b`),
+      );
+      expect(domainBody).toMatch(/\benabled\s*=\s*true\b/);
+      expect(domainBody).toMatch(/\bpreviews_enabled\s*=\s*false\b/);
+      expect(domainBody).not.toMatch(/\benvironment\s*=/);
+
+      if (/\bcontent_file\s*=/.test(scriptBody)) {
+        expect(scriptBody).toMatch(/\bcontent_sha256\s*=/);
+      }
+    }
+
+    const siteBody = scripts.get("site");
+    expect(siteBody).toBeDefined();
+    expect(siteBody).not.toMatch(/\bmain_module\s*=/);
+    expect(siteBody).not.toMatch(/\bcontent\s*=/);
+    expect(siteBody).not.toMatch(/\bcontent_file\s*=/);
+    expect(siteBody).toMatch(/\bassets\s*=/);
+
+    const gatewayBody = scripts.get("gateway");
+    expect(gatewayBody).toBeDefined();
+    expect(gatewayBody).toMatch(/\bcontent_file\s*=/);
+    expect(gatewayBody).toMatch(/\bcontent_sha256\s*=/);
+    expect(gatewayBody).toMatch(/new_sqlite_classes\s*=\s*\[\s*"RepoHubDO"\s*\]/);
+
+    const adminBody = scripts.get("admin");
+    expect(adminBody).toBeDefined();
+    expect(adminBody).toMatch(/\bcontent_file\s*=/);
+    expect(adminBody).toMatch(/\bcontent_sha256\s*=/);
+    expect(adminBody).toContain('name = "ACCESS_AUD"');
+    expect(adminBody).toContain('name = "ACCESS_TEAM_DOMAIN"');
+  });
+});

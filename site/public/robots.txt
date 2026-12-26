@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://waitforgit.dev/sitemap.xml
+# LLM-friendly documentation index: https://waitforgit.dev/llms.txt

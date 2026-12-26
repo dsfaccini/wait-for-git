@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Console &amp; Setup Preview — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/console/" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/">Docs</a>
+          <a href="/console/" aria-current="page">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <h1>Console &amp; Setup</h1>
+      <p class="lead">
+        Connect GitHub, pick repositories for push delivery, set default Digest Windows and Quiet
+        Hours, and manage subscribe-only <strong>Machine Keys</strong>.
+      </p>
+
+      <div class="callout callout-preview">
+        <p>
+          <strong>Static preview:</strong> This hosted Console page is a read-only preview of the
+          upcoming web UI. Authentication, repository scoping, and Machine Key minting currently run
+          through the CLI via <code>wfg setup</code>.
+        </p>
+      </div>
+
+      <section class="card" aria-labelledby="signin-heading">
+        <h2 id="signin-heading" class="card-heading">GitHub-Only Sign-In</h2>
+        <p>
+          <code>wait-for-git</code> uses GitHub authentication exclusively. There are no email
+          accounts and no passwords. During sign-in, your OAuth token is exchanged once and never
+          stored in RepoHub SQLite or logs.
+        </p>
+        <div class="hero-actions actions-flush">
+          <a class="button button-primary" href="/docs/setup/">Setup via CLI (wfg setup)</a>
+          <a class="button" href="/docs/security/">Review Security Model</a>
+        </div>
+      </section>
+
+      <h2>Repository &amp; GitHub App Installation Selector</h2>
+      <div class="card">
+        <p>
+          Preview of the installation and repository scope selector used when minting a Machine
+          Key. Requests outside the authorized installation or repository subset fail closed.
+        </p>
+        <div class="form-grid">
+          <div>
+            <label for="installation-select">GitHub App installation (preview)</label>
+            <select id="installation-select" name="installation" disabled>
+              <option value="org">Sign in via wfg setup to load installations</option>
+            </select>
+          </div>
+          <div>
+            <label for="repo-filter">Filter repositories (preview)</label>
+            <input
+              id="repo-filter"
+              type="text"
+              placeholder="owner/repository"
+              autocomplete="off"
+              disabled
+            />
+          </div>
+        </div>
+        <ul class="checkbox-list" aria-label="Authorized repositories preview">
+          <li>
+            <input id="repo-example" type="checkbox" disabled />
+            <label for="repo-example" class="checkbox-label">
+              Authorized repositories appear after GitHub App installation.
+            </label>
+          </li>
+        </ul>
+      </div>
+
+      <h2>Quiet Hours &amp; Digest Window Defaults</h2>
+      <div class="card">
+        <p>
+          Preview of default settings applied to new Continuous Watch subscriptions unless
+          overridden on the CLI with <code>--window</code> or <code>--quiet-hours</code>.
+        </p>
+        <div class="form-grid">
+          <div>
+            <label for="digest-window">Default Digest Window (preview)</label>
+            <select id="digest-window" name="digest_window" disabled>
+              <option value="1m">1m — Near-real-time coalescing</option>
+              <option value="5m" selected>5m — Default balanced coalescing</option>
+              <option value="15m">15m — Low-chatter summary</option>
+              <option value="30m">30m — Periodic rollup</option>
+            </select>
+          </div>
+          <div>
+            <label for="quiet-hours">Quiet Hours schedule (preview)</label>
+            <input
+              id="quiet-hours"
+              type="text"
+              placeholder="22:00-08:00 UTC"
+              autocomplete="off"
+              disabled
+            />
+          </div>
+        </div>
+        <p class="card-note">
+          Non-urgent updates during Quiet Hours are held and delivered as one deduplicated Morning
+          Digest when active hours resume.
+        </p>
+      </div>
+
+      <h2>Machine Keys (<code>wfg_...</code>)</h2>
+      <div class="callout">
+        <p>
+          <strong>Recommended storage:</strong> We recommend storing WFG_API_KEY in
+          <a href="https://scro.dev">scro</a> so coding agents can wait on GitHub events without
+          holding raw credentials.
+        </p>
+      </div>
+      <p>
+        Each Machine Key is a revocable, subscribe-only 256-bit opaque bearer token
+        (<code>wfg_...</code>) hashed with SHA-256 at rest. It carries zero GitHub code-read or
+        mutation privileges. The rows below are illustrative examples.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Prefix</th>
+              <th>Label (Example)</th>
+              <th>Scope</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>wfg_a1b2c3</code></td>
+              <td>dev-workstation (example)</td>
+              <td>Repository-scoped (subscribe-only)</td>
+              <td><span class="status-pill">Active (SHA-256 hashed)</span></td>
+              <td>Revoke via <code>DELETE /v1/keys</code></td>
+            </tr>
+            <tr>
+              <td><code>wfg_x9y8z7</code></td>
+              <td>previous-agent-box (example)</td>
+              <td>Installation-scoped (subscribe-only)</td>
+              <td><span class="status-pill status-pill-warn">Revoked</span></td>
+              <td>Rejected by Gateway</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Mint keys from the terminal with <code>wfg setup</code> or read the
+        <a href="/docs/setup/">Setup guide</a> for full onboarding steps.
+      </p>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

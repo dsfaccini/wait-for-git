@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CLI Reference — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="CLI reference for wfg One-Shot Wait commands, Startup Gap grace, Sequence Cursors, built-in docs, semantic exit codes, and Local Multiplexer."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/docs/cli/" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="alternate" type="text/markdown" href="/docs/cli.md" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="meta-bar">
+        <span>CLI Reference</span>
+        <a href="/docs/cli.md">Markdown</a>
+      </div>
+      <nav class="doc-nav" aria-label="Documentation sections">
+        <a href="/docs/">Overview</a>
+        <a href="/docs/setup/">Setup</a>
+        <a href="/docs/cli/" aria-current="page">CLI</a>
+        <a href="/docs/continuous-watch/">Continuous Watch</a>
+        <a href="/docs/self-hosting/">Self-Hosting</a>
+        <a href="/docs/security/">Security</a>
+      </nav>
+
+      <h1>CLI Reference</h1>
+      <p class="lead">
+        <code>wfg</code> executes deterministic <strong>One-Shot Wait</strong> commands and ongoing
+        <strong>Continuous Watch</strong> subscriptions without polling the GitHub API.
+      </p>
+
+      <h2>One-Shot Wait</h2>
+      <p>
+        A One-Shot Wait reconciles initial GitHub state, awaits a terminal condition via push
+        invalidation from <strong>RepoHub</strong>, prints one structured verdict record on stdout,
+        and exits with a semantic exit code (<code>0..6</code>).
+      </p>
+      <pre><code>wfg pr 42 ready
+wfg run 12345
+wfg run --workflow ci.yml --sha &lt;commit-sha&gt;</code></pre>
+
+      <h2>Key Flags</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Flag</th>
+              <th>Default</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>--cancel-grace &lt;duration&gt;</code></td>
+              <td><code>90s</code></td>
+              <td>
+                Holds premature <code>READY</code> or <code>CANCELLED</code> verdicts during the
+                <strong>Startup Gap</strong> after a <code>git push</code> or concurrency
+                cancellation.
+              </td>
+            </tr>
+            <tr>
+              <td><code>--since seq_&lt;n&gt;</code></td>
+              <td>none</td>
+              <td>
+                Passes a <strong>Sequence Cursor</strong> so re-arming between agent turns loses
+                zero events.
+              </td>
+            </tr>
+            <tr>
+              <td><code>--timeout &lt;duration&gt;</code></td>
+              <td>command default</td>
+              <td>Bounds total wait duration before exiting with code <code>4</code> (<code>TIMEOUT</code>).</td>
+            </tr>
+            <tr>
+              <td><code>--json</code></td>
+              <td>off</td>
+              <td>Emits the terminal verdict or digest record in structured JSON format on stdout.</td>
+            </tr>
+            <tr>
+              <td><code>--verbose</code></td>
+              <td>off</td>
+              <td>Emits progress diagnostics to stderr only while keeping stdout quiet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Built-In Documentation Commands</h2>
+      <ul>
+        <li><code>wfg skill</code> — Prints or installs the compiled-in agent skill (<code>SKILL.md</code>).</li>
+        <li><code>wfg docs [topic]</code> — Prints offline documentation directly from the CLI binary.</li>
+      </ul>
+
+      <h2>Startup Gap Protection</h2>
+      <p>
+        Immediately after a <code>git push</code> or concurrency cancellation, GitHub can take
+        several seconds to create replacement check suites and check runs. During the
+        <strong>Startup Gap</strong>, RepoHub withholds premature <code>READY</code> or
+        <code>CANCELLED</code> verdicts until <code>--cancel-grace</code> (default <code>90s</code>)
+        elapses or replacement checks appear.
+      </p>
+
+      <h2>Sequence Cursor</h2>
+      <p>
+        RepoHub assigns a monotonic <strong>Sequence Cursor</strong> (<code>seq_&lt;n&gt;</code>) to
+        every normalized event and digest batch in its 24-hour ring buffer. Pass
+        <code>--since seq_&lt;n&gt;</code> on the next invocation to resume right after the last
+        delivered event.
+      </p>
+
+      <h2>Output Discipline</h2>
+      <ul>
+        <li>Stdout stays completely silent during the wait.</li>
+        <li>On completion, <code>wfg</code> writes exactly one structured verdict or digest record to stdout.</li>
+        <li>Progress diagnostics go exclusively to stderr when requested.</li>
+      </ul>
+
+      <h2>Semantic Exit Codes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Name</th>
+              <th>Verdicts</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>0</code></td>
+              <td><code>MATCH</code></td>
+              <td>
+                <code>READY</code>, <code>GREEN</code>, <code>COMPLETE</code>, <code>MERGED</code>,
+                <code>REVIEWED</code>, <code>COMMENTED</code>, <code>LABEL_MATCHED</code>,
+                <code>DEPLOYED</code>, <code>EVENT_MATCHED</code>, <code>BATCH_READY</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>1</code></td>
+              <td><code>NEGATIVE_VERDICT</code></td>
+              <td>
+                <code>CI_FAILED</code>, <code>CHANGES_REQUESTED</code>, <code>EJECTED</code>,
+                <code>CLOSED_UNMERGED</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>2</code></td>
+              <td><code>USAGE_ERROR</code></td>
+              <td>Invalid CLI flags or arguments</td>
+            </tr>
+            <tr>
+              <td><code>3</code></td>
+              <td><code>BLOCKED</code></td>
+              <td>
+                <code>CONFLICTING</code>, <code>THREADS_OPEN</code>,
+                <code>PENDING_DEPLOYMENT</code>
+              </td>
+            </tr>
+            <tr>
+              <td><code>4</code></td>
+              <td><code>TIMEOUT</code></td>
+              <td><code>TIMEOUT</code></td>
+            </tr>
+            <tr>
+              <td><code>5</code></td>
+              <td><code>SUPERSEDED</code></td>
+              <td><code>SUPERSEDED</code></td>
+            </tr>
+            <tr>
+              <td><code>6</code></td>
+              <td><code>UNAVAILABLE</code></td>
+              <td><code>UNAVAILABLE</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Local Multiplexer</h2>
+      <p>
+        When several local CLI processes wait concurrently, <code>wfg</code> can route them through
+        the optional per-user <strong>Local Multiplexer</strong> at
+        <code>$XDG_RUNTIME_DIR/wfg.sock</code>. The multiplexer shares a single outbound WebSocket
+        connection to the Gateway and rotates connections with make-before-break handoff.
+      </p>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

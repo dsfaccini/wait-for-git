@@ -1,0 +1,19 @@
+# wait-for-git (wfg)
+
+> Turn GitHub polling into push. Replace GitHub API polling loops with webhook-driven push notifications, server-side state reconciliation inside RepoHub, and inference-safe Digest Windows at waitforgit.dev.
+
+## Quickstart
+
+- Install: `uv tool install wfg`
+- Authenticate and configure: `wfg setup`
+- One-Shot Wait: `wfg pr 42 ready` or `wfg run 12345`
+- Continuous Watch: `wfg watch --repo owner/name --window 5m`
+
+## Documentation (Markdown Mirrors)
+
+- [Docs Overview](https://waitforgit.dev/docs.md): Documentation index, core concepts, and glossary links.
+- [Setup Guide](https://waitforgit.dev/docs/setup.md): Installation, GitHub-only Device Flow login, Machine Keys, and scro vault setup.
+- [CLI Reference](https://waitforgit.dev/docs/cli.md): One-Shot Wait commands, Startup Gap `--cancel-grace 90s`, Sequence Cursor `--since seq_<n>`, stdout/stderr discipline, semantic exit codes `0..6`, and Local Multiplexer.
+- [Continuous Watch](https://waitforgit.dev/docs/continuous-watch.md): Digest Windows (`1m`, `5m`, `15m`, `30m`), Settle Window, Quiet Hours Morning Digest, `--urgent-on`, `--ignore-self`, and `--max-wakes-per-hour`.
+- [Self-Hosting](https://waitforgit.dev/docs/self-hosting.md): Hosted vs self-hosted modes, Official App Relay, 2-click Sovereign App (`wfg setup --self-hosted --own-app`), Cloudflare Workers + RepoHub SQLite DO, and OpenTofu WAF.
+- [Security](https://waitforgit.dev/docs/security.md): GitHub-only authentication, zero raw `ghu_` token retention, SHA-256-hashed 256-bit `wfg_` Machine Keys, scro recommendation, read-only Sovereign App permissions, Cloudflare Access origin JWT verification, and edge route-to-WAF parity.

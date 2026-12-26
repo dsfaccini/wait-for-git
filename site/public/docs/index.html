@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Documentation — wait-for-git (wfg)</title>
+    <meta
+      name="description"
+      content="Overview of wait-for-git (wfg) guides covering setup, CLI One-Shot Wait commands, Continuous Watch, self-hosting, and security."
+    />
+    <link rel="canonical" href="https://waitforgit.dev/docs/" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="alternate" type="text/markdown" href="/docs.md" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>wait-for-git</span>
+          <span class="brand-badge">wfg</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="/docs/" aria-current="page">Docs</a>
+          <a href="/console/">Console</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="meta-bar">
+        <span>Documentation</span>
+        <a href="/docs.md">Markdown</a>
+      </div>
+      <nav class="doc-nav" aria-label="Documentation sections">
+        <a href="/docs/" aria-current="page">Overview</a>
+        <a href="/docs/setup/">Setup</a>
+        <a href="/docs/cli/">CLI</a>
+        <a href="/docs/continuous-watch/">Continuous Watch</a>
+        <a href="/docs/self-hosting/">Self-Hosting</a>
+        <a href="/docs/security/">Security</a>
+      </nav>
+
+      <h1>wait-for-git (wfg) Documentation</h1>
+      <p class="lead">
+        <code>wait-for-git</code> (<code>wfg</code>) replaces GitHub API polling loops with
+        webhook-driven push notifications, server-side GitHub state reconciliation inside
+        <strong>RepoHub</strong>, and inference-safe <strong>Digest Windows</strong> for AI coding
+        agents and developers.
+      </p>
+
+      <h2>Quickstart</h2>
+      <pre><code>uv tool install wfg
+wfg setup</code></pre>
+
+      <h2>Guides</h2>
+      <div class="grid">
+        <article class="card">
+          <h3><a href="/docs/setup/">Setup Guide</a></h3>
+          <p>
+            Install <code>wfg</code>, authenticate via GitHub Device Flow, mint a subscribe-only
+            <code>wfg_</code> Machine Key, and store it in <a href="https://scro.dev">scro</a>.
+          </p>
+          <p><a href="/docs/setup.md">Markdown</a></p>
+        </article>
+        <article class="card">
+          <h3><a href="/docs/cli/">CLI Reference</a></h3>
+          <p>
+            One-Shot Wait, Startup Gap grace, Sequence Cursors, exit codes <code>0..6</code>, and
+            Local Multiplexer.
+          </p>
+          <p><a href="/docs/cli.md">Markdown</a></p>
+        </article>
+        <article class="card">
+          <h3><a href="/docs/continuous-watch/">Continuous Watch</a></h3>
+          <p>Digest Windows, Settle Window, Quiet Hours Morning Digest, and backpressure flags.</p>
+          <p><a href="/docs/continuous-watch.md">Markdown</a></p>
+        </article>
+        <article class="card">
+          <h3><a href="/docs/self-hosting/">Self-Hosting</a></h3>
+          <p>Official App Relay, 2-click Sovereign App, Cloudflare Workers, and OpenTofu WAF.</p>
+          <p><a href="/docs/self-hosting.md">Markdown</a></p>
+        </article>
+        <article class="card">
+          <h3><a href="/docs/security/">Security</a></h3>
+          <p>GitHub-only auth, SHA-256 Machine Keys, read-only permissions, and Access JWT checks.</p>
+          <p><a href="/docs/security.md">Markdown</a></p>
+        </article>
+      </div>
+
+      <h2>Core Architecture</h2>
+      <ul>
+        <li>
+          <strong>Gateway</strong>: Cloudflare Worker entry point that verifies GitHub webhook
+          signatures, authenticates <code>wfg_</code> Machine Keys, enforces edge route policies,
+          and routes traffic to the target RepoHub or relay target.
+        </li>
+        <li>
+          <strong>RepoHub</strong>: SQLite-backed Cloudflare Durable Object
+          (<code>RepoHubDO</code>) scoped to a repository or GitHub App installation that stores a
+          bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest
+          Windows, and pushes matches over Hibernatable WebSockets.
+        </li>
+        <li>
+          <strong>Machine Key</strong>: Revocable, subscribe-only 256-bit opaque bearer token
+          (<code>wfg_...</code>) minted during <code>wfg setup</code> after a one-time GitHub OAuth
+          Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or
+          mutation privileges.
+        </li>
+        <li>
+          <strong>Sequence Cursor</strong>: Monotonic integer identifier
+          (<code>seq_&lt;n&gt;</code>) assigned by RepoHub to every stored event or digest batch so
+          a caller re-arming with <code>--since seq_&lt;n&gt;</code> loses zero events between
+          turns.
+        </li>
+      </ul>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>wait-for-git (<code>waitforgit.dev</code>)</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/console/">Console</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/robots.txt">robots.txt</a>
+          <a href="/sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
