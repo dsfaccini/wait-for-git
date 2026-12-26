@@ -322,7 +322,7 @@ pub fn validate_gateway_url(raw: &str) -> Result<String, ProtoError> {
             "plaintext http:// and ws:// are allowed only for loopback hosts (localhost, 127.0.0.1, [::1])".to_owned(),
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(format!("{scheme_lower}://{rest}"))
 }
 
 /// Linear-time glob matching supporting `*` (any sequence) and `?` (single char).
@@ -460,6 +460,10 @@ mod tests {
         assert_eq!(
             validate_gateway_url("https://waitforgit.dev/").expect("https"),
             "https://waitforgit.dev"
+        );
+        assert_eq!(
+            validate_gateway_url("HTTPS://WAITFORGIT.DEV/").expect("uppercase https"),
+            "https://WAITFORGIT.DEV"
         );
         assert!(validate_gateway_url("wss://example.com:8443/v1/connect").is_ok());
         assert!(validate_gateway_url("http://127.0.0.1:8787").is_ok());

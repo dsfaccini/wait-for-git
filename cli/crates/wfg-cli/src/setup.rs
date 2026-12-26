@@ -9,9 +9,36 @@ use wfg_proto::{
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_GITHUB_CLIENT_ID: &str = "Ov23li_placeholder_wfg_app";
-pub const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
-pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+pub const DEFAULT_GITHUB_OAUTH_BASE_URL: &str = "https://github.com";
 const MAX_DEVICE_EXPIRES_IN_SECS: u64 = 3600;
+
+/// Validate an optional GitHub OAuth base URL override (`WFG_GITHUB_OAUTH_BASE_URL`),
+/// defaulting to `https://github.com`.
+pub fn resolve_github_oauth_base_url(override_url: Option<&str>) -> Result<String, UpstreamError> {
+    match override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let validated = validate_gateway_url(raw)
+                .map_err(|e| UpstreamError::Unavailable(format!("invalid OAuth base URL: {e}")))?;
+            let Some((scheme, rest)) = validated.split_once("://") else {
+                return Err(UpstreamError::Unavailable(
+                    "OAuth base URL must use https:// (or loopback http://)".to_owned(),
+                ));
+            };
+            if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+                return Err(UpstreamError::Unavailable(
+                    "OAuth base URL must use https:// (or loopback http://)".to_owned(),
+                ));
+            }
+            if rest.contains('/') {
+                return Err(UpstreamError::Unavailable(
+                    "OAuth base URL must be an origin without path segments".to_owned(),
+                ));
+            }
+            Ok(validated)
+        }
+        None => Ok(DEFAULT_GITHUB_OAUTH_BASE_URL.to_owned()),
+    }
+}
 
 /// Abstraction over the HTTP steps of GitHub Device Flow + one-time `/v1/auth/exchange`
 /// so the full state machine is deterministically unit-testable offline.
@@ -36,6 +63,13 @@ pub trait AuthFlowClient {
 
 pub struct HttpAuthFlowClient {
     pub timeout: Duration,
+    pub oauth_base_url: Option<String>,
+}
+
+impl HttpAuthFlowClient {
+    fn resolved_oauth_base(&self) -> Result<String, UpstreamError> {
+        resolve_github_oauth_base_url(self.oauth_base_url.as_deref())
+    }
 }
 
 impl AuthFlowClient for HttpAuthFlowClient {
@@ -44,8 +78,10 @@ impl AuthFlowClient for HttpAuthFlowClient {
         client_id: &str,
         scope: &str,
     ) -> Result<DeviceCodeResponse, UpstreamError> {
+        let base = self.resolved_oauth_base()?;
+        let url = format!("{base}/login/device/code");
         http_post_form_json(
-            GITHUB_DEVICE_CODE_URL,
+            &url,
             &[("client_id", client_id), ("scope", scope)],
             self.timeout,
         )
@@ -56,8 +92,10 @@ impl AuthFlowClient for HttpAuthFlowClient {
         client_id: &str,
         device_code: &str,
     ) -> Result<DeviceTokenResponse, UpstreamError> {
+        let base = self.resolved_oauth_base()?;
+        let url = format!("{base}/login/oauth/access_token");
         http_post_form_json(
-            GITHUB_ACCESS_TOKEN_URL,
+            &url,
             &[
                 ("client_id", client_id),
                 ("device_code", device_code),
@@ -316,5 +354,89 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolves_and_validates_github_oauth_base_url() {
+        assert_eq!(
+            resolve_github_oauth_base_url(None).expect("default"),
+            DEFAULT_GITHUB_OAUTH_BASE_URL
+        );
+        assert_eq!(
+            resolve_github_oauth_base_url(Some("   ")).expect("empty default"),
+            DEFAULT_GITHUB_OAUTH_BASE_URL
+        );
+        assert_eq!(
+            resolve_github_oauth_base_url(Some("http://127.0.0.1:9999/")).expect("loopback"),
+            "http://127.0.0.1:9999"
+        );
+        assert_eq!(
+            resolve_github_oauth_base_url(Some("https://github.example.com/")).expect("https"),
+            "https://github.example.com"
+        );
+        assert_eq!(
+            resolve_github_oauth_base_url(Some("HTTPS://github.example.com/")).expect("upper"),
+            "https://github.example.com"
+        );
+        for bad in [
+            "http://github.example.com",
+            "wss://github.example.com",
+            "ws://127.0.0.1:9999",
+            "https://github.example.com/subpath",
+            "https://user:pass@github.example.com",
+            "https://github.example.com?foo=bar",
+            "https://github.example.com#frag",
+        ] {
+            assert!(
+                resolve_github_oauth_base_url(Some(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_auth_flow_client_uses_loopback_oauth_base_url() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for response_body in [
+                r#"{"device_code":"dc1","user_code":"AAAA-BBBB","verification_uri":"http://127.0.0.1/device","expires_in":600,"interval":1}"#,
+                r#"{"access_token":"ghu_loopback_token","token_type":"bearer","scope":"read:user"}"#,
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("").to_owned();
+                seen_paths.push(first_line);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+            seen_paths
+        });
+
+        let client = HttpAuthFlowClient {
+            timeout: Duration::from_secs(2),
+            oauth_base_url: Some(format!("http://{addr}")),
+        };
+        let code = client
+            .request_device_code("cid", "read:user")
+            .expect("device code");
+        assert_eq!(code.user_code, "AAAA-BBBB");
+        let tok = client
+            .poll_device_token("cid", &code.device_code)
+            .expect("poll");
+        assert_eq!(tok.access_token.as_deref(), Some("ghu_loopback_token"));
+        let paths = handle.join().expect("server");
+        assert!(paths[0].starts_with("POST /login/device/code "));
+        assert!(paths[1].starts_with("POST /login/oauth/access_token "));
     }
 }

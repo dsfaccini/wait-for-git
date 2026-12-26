@@ -808,4 +808,34 @@ describe("Control-plane SQLite stores", () => {
 
     db.close();
   });
+
+  it("chunks getByInstallations across >99 SQL params and >500 RPC params", async () => {
+    const { db, sql, ctx } = createSqliteHarness();
+    const doInstance = new ControlPlaneDO(ctx, {});
+    const client = new RemoteControlPlaneClient({
+      fetch: (input, init) => doInstance.fetch(new Request(input, init)),
+    });
+    const directStore = new SqlRepoInstallationStore(sql);
+
+    const instIds: number[] = [];
+    for (let i = 1; i <= 520; i += 1) {
+      directStore.record(`org-${String(i)}/repo-a`, i, 1000);
+      instIds.push(i);
+    }
+    directStore.record("org-1/repo-b", 1, 1000);
+    // Include duplicates and invalid IDs (direct store ignores invalid IDs).
+    const directResult = directStore.getByInstallations([...instIds, 1, 0, -3]);
+    expect(Object.keys(directResult).length).toBe(521);
+    expect(directResult["org-1/repo-a"]).toEqual([1]);
+    expect(directResult["org-1/repo-b"]).toEqual([1]);
+    expect(directResult["org-520/repo-a"]).toEqual([520]);
+
+    const remoteResult = await client.getByInstallations([...instIds, 1, 0, -3]);
+    expect(Object.keys(remoteResult).length).toBe(521);
+    expect(remoteResult["org-1/repo-a"]).toEqual([1]);
+    expect(remoteResult["org-1/repo-b"]).toEqual([1]);
+    expect(remoteResult["org-520/repo-a"]).toEqual([520]);
+
+    db.close();
+  });
 });

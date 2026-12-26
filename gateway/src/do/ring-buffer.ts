@@ -307,6 +307,14 @@ export class EventRingBuffer {
     return readNumericParam(rows[0], "total") ?? 0;
   }
 
+  public hasDelivery(deliveryId: string): boolean {
+    const rows = this.sql.exec(
+      "SELECT 1 AS found FROM repo_hub_events WHERE delivery_id = ? LIMIT 1",
+      deliveryId,
+    );
+    return rows.length > 0;
+  }
+
   public prune(nowMs: number = this.nowMs()): void {
     const cutoffMs = nowMs - this.ttlMs;
     this.sql.exec("DELETE FROM repo_hub_events WHERE received_at_ms < ?", cutoffMs);
@@ -502,6 +510,10 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
   private readonly schedules = new Map<string, ScheduleRow>();
   private readonly wakeHistory = new Map<string, WakeHistoryRow>();
   private readonly relayQuota = new Map<string, QuotaRow>();
+  private readonly waitChecks = new Map<
+    string,
+    { readonly socketId: string; readonly interestId: string; readonly checkAtMs: number }
+  >();
 
   public transactionSync<T>(fn: () => T): T {
     return fn();
@@ -823,6 +835,61 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
         month,
         count: (existing?.count ?? 0) + 1,
       });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT 1 AS FOUND FROM REPO_HUB_EVENTS WHERE DELIVERY_ID = ? LIMIT 1"
+    ) {
+      const deliveryId = expectStringParam(bindings[0], "delivery_id");
+      return this.deliveryIndex.has(deliveryId) ? [{ found: 1 }] : [];
+    }
+
+    if (
+      normalized ===
+      "SELECT SOCKET_ID, INTEREST_ID, CHECK_AT_MS FROM REPO_HUB_WAIT_CHECKS"
+    ) {
+      return Array.from(this.waitChecks.values()).map((row) => ({
+        socket_id: row.socketId,
+        interest_id: row.interestId,
+        check_at_ms: row.checkAtMs,
+      }));
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_WAIT_CHECKS (SOCKET_ID, INTEREST_ID, CHECK_AT_MS) VALUES (?, ?, ?) ON CONFLICT(SOCKET_ID, INTEREST_ID) DO UPDATE SET CHECK_AT_MS = EXCLUDED.CHECK_AT_MS"
+    ) {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      const interestId = expectStringParam(bindings[1], "interest_id");
+      const checkAtMs = expectNumberParam(bindings[2], "check_at_ms");
+      this.waitChecks.set(`${socketId}\0${interestId}`, {
+        socketId,
+        interestId,
+        checkAtMs,
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_WAIT_CHECKS WHERE SOCKET_ID = ? AND INTEREST_ID = ?"
+    ) {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      const interestId = expectStringParam(bindings[1], "interest_id");
+      this.waitChecks.delete(`${socketId}\0${interestId}`);
+      return [];
+    }
+
+    if (normalized === "DELETE FROM REPO_HUB_WAIT_CHECKS WHERE SOCKET_ID = ?") {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      const prefix = `${socketId}\0`;
+      for (const key of Array.from(this.waitChecks.keys())) {
+        if (key.startsWith(prefix)) {
+          this.waitChecks.delete(key);
+        }
+      }
       return [];
     }
 

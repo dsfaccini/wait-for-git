@@ -1288,6 +1288,9 @@ export class SqlRepoInstallationStore {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS cp_repo_installations (repo TEXT PRIMARY KEY, installation_id INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
     );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_repo_installations_inst ON cp_repo_installations (installation_id)",
+    );
   }
 
   public record(
@@ -1346,6 +1349,41 @@ export class SqlRepoInstallationStore {
       const placeholders = chunk.map(() => "?").join(", ");
       const rows = this.sql.exec(
         `SELECT repo, installation_id FROM cp_repo_installations WHERE repo IN (${placeholders})`,
+        ...chunk,
+      );
+      for (const row of rows) {
+        const repoKey = readString(row, "repo");
+        const id = readNumber(row, "installation_id");
+        if (repoKey !== null && id !== null && Number.isSafeInteger(id) && id > 0) {
+          Object.defineProperty(out, repoKey, {
+            value: [id],
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  public getByInstallations(
+    installationIds: readonly number[],
+  ): Record<string, readonly number[]> {
+    const out: Record<string, readonly number[]> = {};
+    const seen = new Set<number>();
+    const uniqueIds: number[] = [];
+    for (const id of installationIds) {
+      if (Number.isSafeInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+    for (let offset = 0; offset < uniqueIds.length; offset += SQL_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(offset, offset + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.sql.exec(
+        `SELECT repo, installation_id FROM cp_repo_installations WHERE installation_id IN (${placeholders})`,
         ...chunk,
       );
       for (const row of rows) {

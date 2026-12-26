@@ -107,3 +107,12 @@ export type {
   VerifiedAccessClaims,
   VerifyAccessJwtResult,
 } from "./access-jwt.js";
+
+export {
+  DEFAULT_GITHUB_API_BASE_URL,
+  DEFAULT_GITHUB_REST_TIMEOUT_MS,
+  MAX_GITHUB_REST_TIMEOUT_MS,
+  createGitHubRestAuthClient,
+} from "./github-rest.js";
+
+export type { GitHubRestAuthClientOptions } from "./github-rest.js";

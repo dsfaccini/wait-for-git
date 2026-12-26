@@ -2,7 +2,11 @@ import { PredicateEvaluationSchema, WaitTargetSchema } from "@wfg/protocol";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
+  canSubscribeRepo,
+  createGitHubRestAuthClient,
+  normalizeRepoSlug,
   sha256Hex,
+  type GitHubAuthClient,
   type MachineKeyRecord,
   type MachineKeyStore,
 } from "./auth/index.js";
@@ -17,8 +21,10 @@ import {
 } from "./do/index.js";
 import {
   applyWebhookEvent,
+  compactRepoStateForStorage,
   createRepoState,
   evaluatePredicate,
+  parseRepoState,
   type RepoState,
 } from "./engine/index.js";
 import {
@@ -54,17 +60,67 @@ export interface Env {
   readonly REPO_HUB: RepoHubBinding;
   readonly CONTROL_PLANE?: RepoHubBinding;
   readonly GITHUB_WEBHOOK_SECRET?: string;
+  readonly GITHUB_API_BASE_URL?: string;
+  readonly WFG_ALLOW_LOOPBACK_GITHUB?: string;
   readonly RELAY_SIGNING_SECRET?: string;
   readonly RELAY_DEFAULT_MONTHLY_LIMIT?: string;
 }
 
 export interface WorkerFetchOptions {
+  readonly github?: GitHubAuthClient;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
   readonly nowMs?: () => number;
 }
 
 const DEFAULT_RELAY_MONTHLY_LIMIT = 10_000;
+const REVOKED_KEY_RETENTION_MS = 48 * 3600 * 1000;
+const MAX_SEEDED_REPO_INSTALLATIONS = 200;
+const OWNER_SEGMENT_REGEX = /^[a-z0-9_.-]+$/;
+
+function normalizeOwnerSlug(raw: string): string | null {
+  const owner = raw.trim().toLowerCase();
+  if (
+    owner.length === 0 ||
+    owner.length > 100 ||
+    owner === "." ||
+    owner === ".." ||
+    !OWNER_SEGMENT_REGEX.test(owner)
+  ) {
+    return null;
+  }
+  return owner;
+}
+
+function extractOwnerFromRepo(repo: string): string | null {
+  const normalized = normalizeRepoSlug(repo);
+  if (normalized === null) {
+    return null;
+  }
+  const slashIndex = normalized.indexOf("/");
+  return slashIndex > 0 ? normalized.slice(0, slashIndex) : null;
+}
+
+export function repoOwnerShard(repo: string): string {
+  const owner = extractOwnerFromRepo(repo);
+  if (owner === null) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
+  return `owner:${owner}`;
+}
+
+function setRecordEntry(
+  target: Record<string, readonly number[]>,
+  key: string,
+  value: readonly number[],
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
 
 function parseMonthlyRelayLimit(raw: string | undefined): number {
   if (raw === undefined) {
@@ -103,14 +159,31 @@ const DoWebhookBodySchema = z.object({
   ),
 });
 
-const DoConnectHeaderSchema = z.object({
-  socketId: z.string().min(1).max(128),
-  principalId: z.string().min(1).max(128),
-  keyId: z.string().min(1).max(128).optional(),
-  allowedRepos: z.array(z.string()),
-  allowedInstallations: z.array(z.number().int().positive()),
-  repoInstallations: z.record(z.string(), z.array(z.number().int().positive())).optional(),
-});
+const DoConnectHeaderSchema = z
+  .object({
+    socketId: z.string().min(1).max(128),
+    principalId: z.string().min(1).max(128),
+    keyId: z.string().min(1).max(128),
+    allowedRepos: z.array(z.string().min(1).max(200)).max(200),
+    allowedInstallations: z.array(z.number().int().positive()).max(100),
+    repoInstallations: z
+      .record(z.string(), z.array(z.number().int().positive()))
+      .refine((obj) => Object.keys(obj).length <= MAX_SEEDED_REPO_INSTALLATIONS, {
+        message: "repoInstallations exceeds maximum allowed entries",
+      })
+      .optional(),
+  })
+  .strict();
+
+const StoredStringArraySchema = z.array(z.string());
+const StoredPositiveIntArraySchema = z.array(z.number().int().positive());
+
+const DoRevokeKeyBodySchema = z
+  .object({
+    keyId: z.string().min(1).max(128),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
 
 const sharedKeyStore: MachineKeyStore = new InMemoryMachineKeyStore();
 const sharedInstallationRegistry = new RepoInstallationRegistry();
@@ -170,7 +243,11 @@ export class RepoHubDO implements DurableObject {
   private readonly repoStates = new Map<string, RepoState>();
   private readonly socketScopes = new Map<
     string,
-    { readonly allowedRepos: readonly string[]; readonly allowedInstallations: readonly number[] }
+    {
+      readonly keyId?: string;
+      readonly allowedRepos: readonly string[];
+      readonly allowedInstallations: readonly number[];
+    }
   >();
   private readonly installationRegistry = new RepoInstallationRegistry();
 
@@ -181,6 +258,15 @@ export class RepoHubDO implements DurableObject {
     );
     sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_installations (repo TEXT PRIMARY KEY, installation_id INTEGER NOT NULL)",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_states (repo TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_revoked_keys (key_id TEXT PRIMARY KEY, revoked_at_ms INTEGER NOT NULL)",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_socket_scopes (socket_id TEXT PRIMARY KEY, key_id TEXT NOT NULL, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL)",
     );
     const savedInstalls = sql.exec("SELECT repo, installation_id FROM repo_hub_installations");
     for (const row of savedInstalls) {
@@ -205,8 +291,11 @@ export class RepoHubDO implements DurableObject {
         },
       },
       {
+        onSocketDetached: (socketId) => {
+          this.deleteSocketScope(socketId);
+        },
         authorizeRepo: (repo, context) => {
-          let scope = this.socketScopes.get(context.socketId);
+          let scope = this.loadSocketScope(context.socketId);
           if (scope === undefined) {
             for (const ws of this.ctx.getWebSockets()) {
               const attachment = parseSocketAttachment(ws.deserializeAttachment());
@@ -216,6 +305,7 @@ export class RepoHubDO implements DurableObject {
                   attachment.allowedInstallations !== undefined
                 ) {
                   scope = {
+                    ...(attachment.keyId !== undefined ? { keyId: attachment.keyId } : {}),
                     allowedRepos: attachment.allowedRepos,
                     allowedInstallations: attachment.allowedInstallations,
                   };
@@ -225,11 +315,11 @@ export class RepoHubDO implements DurableObject {
               }
             }
           }
-          if (scope === undefined) {
+          if (scope === undefined || this.isKeyRevoked(scope.keyId)) {
             return false;
           }
           const syntheticRecord: MachineKeyRecord = {
-            id: `mk_cf_${context.socketId}`,
+            id: scope.keyId ?? `mk_cf_${context.socketId}`,
             tokenHash: "0".repeat(64),
             prefix: "wfg_000000",
             ownerUserId: 1,
@@ -252,8 +342,91 @@ export class RepoHubDO implements DurableObject {
     );
   }
 
+  private persistSocketScope(
+    socketId: string,
+    scope: {
+      readonly keyId: string;
+      readonly allowedRepos: readonly string[];
+      readonly allowedInstallations: readonly number[];
+    },
+  ): void {
+    this.socketScopes.set(socketId, scope);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO repo_hub_socket_scopes (socket_id, key_id, allowed_repos_json, allowed_installations_json) VALUES (?, ?, ?, ?) ON CONFLICT(socket_id) DO UPDATE SET key_id = excluded.key_id, allowed_repos_json = excluded.allowed_repos_json, allowed_installations_json = excluded.allowed_installations_json",
+      socketId,
+      scope.keyId,
+      JSON.stringify(scope.allowedRepos),
+      JSON.stringify(scope.allowedInstallations),
+    );
+  }
+
+  private loadSocketScope(
+    socketId: string,
+  ):
+    | {
+        readonly keyId?: string;
+        readonly allowedRepos: readonly string[];
+        readonly allowedInstallations: readonly number[];
+      }
+    | undefined {
+    const cached = this.socketScopes.get(socketId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT key_id, allowed_repos_json, allowed_installations_json FROM repo_hub_socket_scopes WHERE socket_id = ?",
+        socketId,
+      )
+      .toArray();
+    const row = rows[0];
+    if (row === undefined) {
+      return undefined;
+    }
+    const keyId = row["key_id"];
+    const reposRaw = row["allowed_repos_json"];
+    const installsRaw = row["allowed_installations_json"];
+    if (typeof keyId !== "string" || typeof reposRaw !== "string" || typeof installsRaw !== "string") {
+      return undefined;
+    }
+    try {
+      const reposParsed = StoredStringArraySchema.safeParse(JSON.parse(reposRaw));
+      const installsParsed = StoredPositiveIntArraySchema.safeParse(JSON.parse(installsRaw));
+      if (!reposParsed.success || !installsParsed.success) {
+        return undefined;
+      }
+      const scope = {
+        keyId,
+        allowedRepos: reposParsed.data,
+        allowedInstallations: installsParsed.data,
+      };
+      this.socketScopes.set(socketId, scope);
+      return scope;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private deleteSocketScope(socketId: string): void {
+    this.socketScopes.delete(socketId);
+    this.ctx.storage.sql.exec("DELETE FROM repo_hub_socket_scopes WHERE socket_id = ?", socketId);
+  }
+
+  private isKeyRevoked(keyId: string | undefined): boolean {
+    if (keyId === undefined) {
+      return false;
+    }
+    const rows = this.ctx.storage.sql
+      .exec("SELECT 1 AS revoked FROM repo_hub_revoked_keys WHERE key_id = ? LIMIT 1", keyId)
+      .toArray();
+    return rows.length > 0;
+  }
+
   private persistInstallation(repo: string, installationId: number): void {
-    const key = repo.toLowerCase();
+    const key = normalizeRepoSlug(repo);
+    if (key === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
+      return;
+    }
     this.installationRegistry.record(key, installationId);
     this.ctx.storage.sql.exec(
       "INSERT INTO repo_hub_installations (repo, installation_id) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET installation_id = excluded.installation_id",
@@ -262,11 +435,55 @@ export class RepoHubDO implements DurableObject {
     );
   }
 
+  private seedInstallation(repo: string, installationId: number): void {
+    const key = normalizeRepoSlug(repo);
+    if (key === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
+      return;
+    }
+    if (this.installationRegistry.get(key) !== undefined) {
+      return;
+    }
+    this.installationRegistry.record(key, installationId);
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO repo_hub_installations (repo, installation_id) VALUES (?, ?)",
+      key,
+      installationId,
+    );
+  }
+
+  private persistState(state: RepoState, nowMs: number): void {
+    const key = state.repo.toLowerCase();
+    const compacted = compactRepoStateForStorage(state);
+    this.repoStates.set(key, compacted.state);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO repo_hub_states (repo, state_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(repo) DO UPDATE SET state_json = excluded.state_json, updated_at_ms = excluded.updated_at_ms",
+      key,
+      compacted.json,
+      nowMs,
+    );
+  }
+
   private getOrCreateState(repo: string): RepoState {
     const key = repo.toLowerCase();
     const existing = this.repoStates.get(key);
     if (existing !== undefined) {
       return existing;
+    }
+    const rows = this.ctx.storage.sql
+      .exec("SELECT state_json FROM repo_hub_states WHERE repo = ?", key)
+      .toArray();
+    const rawJson = rows[0]?.["state_json"];
+    if (typeof rawJson === "string") {
+      try {
+        const decoded: unknown = JSON.parse(rawJson);
+        const parsed = parseRepoState(decoded);
+        if (parsed !== null && parsed.repo.toLowerCase() === key) {
+          this.repoStates.set(key, parsed);
+          return parsed;
+        }
+      } catch {
+        // Fall through to fresh state on corrupted row.
+      }
     }
     const created = createRepoState(key);
     this.repoStates.set(key, created);
@@ -277,7 +494,12 @@ export class RepoHubDO implements DurableObject {
     const url = new URL(request.url);
 
     if (url.pathname === "/internal/webhook" && request.method === "POST") {
-      const rawBody: unknown = await request.json();
+      let rawBody: unknown;
+      try {
+        rawBody = await request.json();
+      } catch {
+        return Response.json({ error: "invalid_json" }, { status: 400 });
+      }
       const parsed = DoWebhookBodySchema.safeParse(rawBody);
       if (!parsed.success) {
         return Response.json({ error: "invalid_webhook_dispatch" }, { status: 400 });
@@ -286,18 +508,84 @@ export class RepoHubDO implements DurableObject {
       if (parsed.data.installationId !== undefined) {
         this.persistInstallation(key, parsed.data.installationId);
       }
-      const nextState = applyWebhookEvent(this.getOrCreateState(key), parsed.data.record);
-      this.repoStates.set(key, nextState);
-      const outcome = await this.core.ingestEvent(
-        toHubIncomingEvent(parsed.data.record),
-        parsed.data.nowMs,
-      );
+      const prevState = this.getOrCreateState(key);
+      const deliveryId = parsed.data.record.event.deliveryId;
+      const isDuplicate =
+        prevState.seenDeliveryIds.includes(deliveryId) ||
+        this.core.ringBuffer.hasDelivery(deliveryId);
+      const forcedSeq = isDuplicate ? undefined : this.core.ringBuffer.getLatestSeq() + 1;
+      const nextState = isDuplicate
+        ? prevState
+        : applyWebhookEvent(
+            prevState,
+            parsed.data.record,
+            forcedSeq !== undefined ? { forcedSeq } : undefined,
+          );
+      if (nextState !== prevState) {
+        this.repoStates.set(key, nextState);
+      }
+      let outcome: Awaited<ReturnType<RepoHubCore["ingestEvent"]>>;
+      try {
+        outcome = await this.core.ingestEvent(
+          toHubIncomingEvent(parsed.data.record),
+          parsed.data.nowMs,
+        );
+      } catch (err: unknown) {
+        if (nextState !== prevState) {
+          this.repoStates.set(key, prevState);
+        }
+        throw err;
+      }
+      if (nextState !== prevState && !outcome.appendResult.deduplicated) {
+        this.persistState(nextState, parsed.data.nowMs);
+      } else if (outcome.appendResult.deduplicated && nextState !== prevState) {
+        this.repoStates.set(key, prevState);
+      }
       const result: WebhookDispatchResult = {
         seq: outcome.appendResult.event.seq,
         cursor: outcome.appendResult.cursor,
         deduplicated: outcome.appendResult.deduplicated,
       };
       return Response.json(result, { status: 200 });
+    }
+
+    if (url.pathname === "/internal/revoke-key" && request.method === "POST") {
+      let rawBody: unknown;
+      try {
+        rawBody = await request.json();
+      } catch {
+        return Response.json({ error: "invalid_json" }, { status: 400 });
+      }
+      const parsed = DoRevokeKeyBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return Response.json({ error: "invalid_revoke_key" }, { status: 400 });
+      }
+      const nowMs = parsed.data.nowMs ?? Date.now();
+      const cutoffMs = Math.max(0, nowMs - REVOKED_KEY_RETENTION_MS);
+      this.ctx.storage.sql.exec(
+        "DELETE FROM repo_hub_revoked_keys WHERE revoked_at_ms < ?",
+        cutoffMs,
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT INTO repo_hub_revoked_keys (key_id, revoked_at_ms) VALUES (?, ?) ON CONFLICT(key_id) DO UPDATE SET revoked_at_ms = excluded.revoked_at_ms",
+        parsed.data.keyId,
+        nowMs,
+      );
+      let closedSockets = 0;
+      for (const ws of this.ctx.getWebSockets()) {
+        const attachment = parseSocketAttachment(ws.deserializeAttachment());
+        if (attachment !== null && attachment.keyId === parsed.data.keyId) {
+          this.deleteSocketScope(attachment.socketId);
+          this.core.detachSocket(attachment.socketId);
+          try {
+            ws.close(1008, "key_revoked");
+          } catch {
+            // already closed
+          }
+          closedSockets += 1;
+        }
+      }
+      return Response.json({ ok: true, closedSockets }, { status: 200 });
     }
 
     if (url.pathname === "/internal/state" && request.method === "GET") {
@@ -345,6 +633,9 @@ export class RepoHubDO implements DurableObject {
       if (!parsedMeta.success) {
         return Response.json({ error: "invalid_socket_scope" }, { status: 400 });
       }
+      if (this.isKeyRevoked(parsedMeta.data.keyId)) {
+        return Response.json({ error: "key_revoked" }, { status: 403 });
+      }
 
       const pair = new WebSocketPair();
       const client = pair[0];
@@ -353,20 +644,19 @@ export class RepoHubDO implements DurableObject {
       if (parsedMeta.data.repoInstallations !== undefined) {
         for (const [repoKey, instIds] of Object.entries(parsedMeta.data.repoInstallations)) {
           for (const instId of instIds) {
-            this.persistInstallation(repoKey, instId);
+            this.seedInstallation(repoKey, instId);
           }
         }
       }
-      this.socketScopes.set(parsedMeta.data.socketId, {
+      this.persistSocketScope(parsedMeta.data.socketId, {
+        keyId: parsedMeta.data.keyId,
         allowedRepos: parsedMeta.data.allowedRepos,
         allowedInstallations: parsedMeta.data.allowedInstallations,
       });
       await this.core.attachSocket(wrapCfWebSocket(server), {
         socketId: parsedMeta.data.socketId,
         principalId: parsedMeta.data.principalId,
-        ...(parsedMeta.data.keyId !== undefined ? { keyId: parsedMeta.data.keyId } : {}),
-        allowedRepos: parsedMeta.data.allowedRepos,
-        allowedInstallations: parsedMeta.data.allowedInstallations,
+        keyId: parsedMeta.data.keyId,
       });
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -385,7 +675,7 @@ export class RepoHubDO implements DurableObject {
   public async webSocketClose(ws: WebSocket): Promise<void> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment());
     if (attachment !== null) {
-      this.socketScopes.delete(attachment.socketId);
+      this.deleteSocketScope(attachment.socketId);
       this.core.detachSocket(attachment.socketId);
     }
   }
@@ -393,7 +683,7 @@ export class RepoHubDO implements DurableObject {
   public async webSocketError(ws: WebSocket): Promise<void> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment());
     if (attachment !== null) {
-      this.socketScopes.delete(attachment.socketId);
+      this.deleteSocketScope(attachment.socketId);
       this.core.detachSocket(attachment.socketId);
     }
   }
@@ -413,11 +703,75 @@ export function createWorkerFetch(
       env.CONTROL_PLANE !== undefined
         ? new RemoteControlPlaneClient(env.CONTROL_PLANE.getByName("global"))
         : undefined;
+    const reqPathname = new URL(request.url).pathname;
+    let github: GitHubAuthClient | undefined = options.github;
+    if (github === undefined && reqPathname === "/v1/auth/exchange") {
+      try {
+        github = createGitHubRestAuthClient({
+          ...(env.GITHUB_API_BASE_URL !== undefined && env.GITHUB_API_BASE_URL.trim().length > 0
+            ? { apiBaseUrl: env.GITHUB_API_BASE_URL.trim() }
+            : {}),
+          allowLoopbackHttp: env.WFG_ALLOW_LOOPBACK_GITHUB === "true",
+        });
+      } catch {
+        return Response.json(
+          { error: "github_auth_client_misconfigured" },
+          {
+            status: 503,
+            headers: {
+              "Cache-Control": "no-store",
+              Pragma: "no-cache",
+            },
+          },
+        );
+      }
+    }
+
+    const resolveKnownRepoInstallations = async (
+      record: MachineKeyRecord,
+    ): Promise<Record<string, readonly number[]>> => {
+      const merged: Record<string, readonly number[]> = {};
+      const mergeEntries = (source: Record<string, readonly number[]>): void => {
+        for (const [repoKey, ids] of Object.entries(source)) {
+          const norm = normalizeRepoSlug(repoKey);
+          if (norm !== null && ids.length > 0) {
+            setRecordEntry(merged, norm, ids);
+          }
+        }
+      };
+
+      if (record.allowedRepos.length > 0) {
+        if (controlPlane !== undefined) {
+          mergeEntries(await controlPlane.getBatch(record.allowedRepos));
+        } else {
+          for (const repo of record.allowedRepos) {
+            const norm = normalizeRepoSlug(repo);
+            if (norm !== null) {
+              const ids = sharedInstallationRegistry.getAll(norm);
+              if (ids.length > 0) {
+                setRecordEntry(merged, norm, ids);
+              }
+            }
+          }
+        }
+      }
+      if (record.allowedInstallations.length > 0) {
+        if (controlPlane !== undefined) {
+          mergeEntries(await controlPlane.getByInstallations(record.allowedInstallations));
+        } else {
+          mergeEntries(
+            sharedInstallationRegistry.getByInstallations(record.allowedInstallations),
+          );
+        }
+      }
+      return merged;
+    };
 
     const handler = createGatewayHandler({
       ...(env.GITHUB_WEBHOOK_SECRET !== undefined
         ? { webhookSecret: env.GITHUB_WEBHOOK_SECRET }
         : {}),
+      ...(github !== undefined ? { github } : {}),
       keyStore: controlPlane ?? sharedKeyStore,
       installationRegistry: sharedInstallationRegistry,
       ...(controlPlane !== undefined ? { installationStore: controlPlane } : {}),
@@ -431,6 +785,43 @@ export function createWorkerFetch(
         : sharedRelayChallenges !== undefined
           ? { relayChallenges: sharedRelayChallenges }
           : {}),
+      onKeyRevoked: async (keyId, record) => {
+        const shards = new Set<string>();
+        for (const repo of record.allowedRepos) {
+          const owner = extractOwnerFromRepo(repo);
+          if (owner !== null) {
+            shards.add(`owner:${owner}`);
+          }
+        }
+        if (record.allowedInstallations.length > 0) {
+          const byInst =
+            controlPlane !== undefined
+              ? await controlPlane.getByInstallations(record.allowedInstallations)
+              : sharedInstallationRegistry.getByInstallations(record.allowedInstallations);
+          for (const repoKey of Object.keys(byInst)) {
+            const owner = extractOwnerFromRepo(repoKey);
+            if (owner !== null) {
+              shards.add(`owner:${owner}`);
+            }
+          }
+        }
+        const ownerLogin = normalizeOwnerSlug(record.ownerLogin);
+        if (ownerLogin !== null) {
+          shards.add(`owner:${ownerLogin}`);
+        }
+        const revokeNowMs = nowMsFn();
+        await Promise.allSettled(
+          Array.from(shards).map(async (shard) => {
+            const stub = env.REPO_HUB.getByName(shard);
+            const resp = await stub.fetch("https://repo-hub.internal/internal/revoke-key", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ keyId, nowMs: revokeNowMs }),
+            });
+            await resp.body?.cancel().catch(() => undefined);
+          }),
+        );
+      },
       ...(options.relayFetchImpl !== undefined ? { relayFetchImpl: options.relayFetchImpl } : {}),
       ...(options.relaySsrfOptions !== undefined
         ? { relaySsrfOptions: options.relaySsrfOptions }
@@ -515,7 +906,7 @@ export function createWorkerFetch(
           }
         : {}),
       dispatchWebhook: async (repo, record, nowMs, installationId) => {
-        const stub = env.REPO_HUB.getByName(repo);
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
         const resp = await stub.fetch("https://repo-hub.internal/internal/webhook", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -537,7 +928,7 @@ export function createWorkerFetch(
         return parsed;
       },
       queryRepoState: async (repo, target) => {
-        const stub = env.REPO_HUB.getByName(repo);
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
         const targetUrl = new URL("https://repo-hub.internal/internal/state");
         targetUrl.searchParams.set("repo", repo);
         if (target !== undefined) {
@@ -573,25 +964,146 @@ export function createWorkerFetch(
           ...(parsed.evaluation !== undefined ? { evaluation: parsed.evaluation } : {}),
         };
       },
-      handleWebSocketUpgrade: async (_req, record) => {
-        const hubName = record.allowedRepos[0] ?? `user:${String(record.ownerUserId)}`;
-        const stub = env.REPO_HUB.getByName(hubName);
-        let repoInstallations: Record<string, readonly number[]> = {};
-        if (controlPlane !== undefined) {
-          repoInstallations = await controlPlane.getBatch(record.allowedRepos);
+      handleWebSocketUpgrade: async (req, record) => {
+        if (record.allowedRepos.length === 0 && record.allowedInstallations.length === 0) {
+          return Response.json({ error: "repo_forbidden" }, { status: 403 });
+        }
+
+        const reqUrl = new URL(req.url);
+        const rawOwner = reqUrl.searchParams.get("owner");
+        const rawRepo = reqUrl.searchParams.get("repo");
+
+        let requestedOwner: string | null = null;
+        if (rawOwner !== null) {
+          requestedOwner = normalizeOwnerSlug(rawOwner);
+          if (requestedOwner === null) {
+            return Response.json({ error: "invalid_owner" }, { status: 400 });
+          }
+        }
+
+        let requestedRepo: string | null = null;
+        if (rawRepo !== null) {
+          requestedRepo = normalizeRepoSlug(rawRepo);
+          if (requestedRepo === null) {
+            return Response.json({ error: "invalid_repo" }, { status: 400 });
+          }
+        }
+
+        if (requestedOwner !== null && requestedRepo !== null) {
+          const repoOwner = extractOwnerFromRepo(requestedRepo);
+          if (repoOwner !== requestedOwner) {
+            return Response.json({ error: "owner_repo_mismatch" }, { status: 400 });
+          }
+        }
+
+        const allMappings = await resolveKnownRepoInstallations(record);
+
+        if (requestedRepo !== null) {
+          const knownInstallations = Object.hasOwn(allMappings, requestedRepo)
+            ? (allMappings[requestedRepo] ?? [])
+            : [];
+          const authorized =
+            knownInstallations.length === 0
+              ? canSubscribeRepo(record, { repo: requestedRepo })
+              : knownInstallations.some((installationId) =>
+                  canSubscribeRepo(record, { repo: requestedRepo, installationId }),
+                );
+          if (!authorized) {
+            return Response.json({ error: "repo_forbidden" }, { status: 403 });
+          }
+        }
+
+        let targetOwner: string | null = null;
+        if (requestedRepo !== null) {
+          targetOwner = extractOwnerFromRepo(requestedRepo);
+        } else if (requestedOwner !== null) {
+          targetOwner = requestedOwner;
         } else {
           for (const repo of record.allowedRepos) {
-            const ids = sharedInstallationRegistry.getAll(repo);
-            if (ids.length > 0) {
-              Object.defineProperty(repoInstallations, repo, {
-                value: ids,
-                enumerable: true,
-                configurable: true,
-                writable: true,
-              });
+            const owner = extractOwnerFromRepo(repo);
+            if (owner !== null) {
+              targetOwner = owner;
+              break;
+            }
+          }
+          if (targetOwner === null) {
+            for (const repoKey of Object.keys(allMappings).sort()) {
+              const owner = extractOwnerFromRepo(repoKey);
+              if (owner !== null) {
+                targetOwner = owner;
+                break;
+              }
+            }
+          }
+          if (targetOwner === null) {
+            targetOwner = normalizeOwnerSlug(record.ownerLogin);
+          }
+        }
+
+        if (targetOwner === null) {
+          return Response.json({ error: "invalid_owner" }, { status: 400 });
+        }
+
+        const ownerPrefix = `${targetOwner}/`;
+        if (requestedOwner !== null) {
+          if (record.allowedRepos.length > 0) {
+            const hasAllowedInOwner = record.allowedRepos.some((repo) => {
+              const norm = normalizeRepoSlug(repo);
+              return norm !== null && norm.startsWith(ownerPrefix);
+            });
+            if (!hasAllowedInOwner) {
+              return Response.json({ error: "repo_forbidden" }, { status: 403 });
+            }
+          } else {
+            const hasMappedInOwner = Object.keys(allMappings).some((repoKey) =>
+              repoKey.startsWith(ownerPrefix),
+            );
+            const matchesOwnerLogin = targetOwner === normalizeOwnerSlug(record.ownerLogin);
+            if (!hasMappedInOwner && !matchesOwnerLogin) {
+              return Response.json({ error: "repo_forbidden" }, { status: 403 });
             }
           }
         }
+
+        const scopedAllowedRepos =
+          record.allowedRepos.length > 0
+            ? record.allowedRepos.filter((repo) => {
+                const norm = normalizeRepoSlug(repo);
+                return norm !== null && norm.startsWith(ownerPrefix);
+              })
+            : record.allowedRepos;
+
+        const repoInstallations: Record<string, readonly number[]> = {};
+        let seededCount = 0;
+        const addSeedEntry = (repoKey: string): void => {
+          if (
+            seededCount >= MAX_SEEDED_REPO_INSTALLATIONS ||
+            Object.hasOwn(repoInstallations, repoKey) ||
+            !repoKey.startsWith(ownerPrefix)
+          ) {
+            return;
+          }
+          const ids = Object.hasOwn(allMappings, repoKey) ? allMappings[repoKey] : undefined;
+          if (ids !== undefined && ids.length > 0) {
+            setRecordEntry(repoInstallations, repoKey, ids);
+            seededCount += 1;
+          }
+        };
+
+        if (requestedRepo !== null) {
+          addSeedEntry(requestedRepo);
+        }
+        for (const repo of scopedAllowedRepos) {
+          const norm = normalizeRepoSlug(repo);
+          if (norm !== null) {
+            addSeedEntry(norm);
+          }
+        }
+        for (const repoKey of Object.keys(allMappings).sort()) {
+          addSeedEntry(repoKey);
+        }
+
+        const stub = env.REPO_HUB.getByName(`owner:${targetOwner}`);
         return stub.fetch("https://repo-hub.internal/internal/connect", {
           method: "GET",
           headers: {
@@ -600,7 +1112,7 @@ export function createWorkerFetch(
               socketId: crypto.randomUUID(),
               principalId: `key:${record.id}`,
               keyId: record.id,
-              allowedRepos: record.allowedRepos,
+              allowedRepos: scopedAllowedRepos,
               allowedInstallations: record.allowedInstallations,
               repoInstallations,
             }),

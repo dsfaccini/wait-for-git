@@ -293,6 +293,11 @@ const InstallationBatchRequestSchema = z
     repos: z.array(z.string().min(1).max(200)).max(500),
   })
   .strict();
+const InstallationByInstallationsRequestSchema = z
+  .object({
+    installationIds: z.array(z.number().int().positive()).max(500),
+  })
+  .strict();
 
 async function parseJsonRequest(
   request: Request,
@@ -669,6 +674,16 @@ export class ControlPlaneDO implements DurableObject {
           const installations = this.installations.getBatch(parsed.data.repos);
           return Response.json({ installations }, { status: 200 });
         }
+        case "/internal/installations/by-installations": {
+          const parsed = InstallationByInstallationsRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const installations = this.installations.getByInstallations(
+            parsed.data.installationIds,
+          );
+          return Response.json({ installations }, { status: 200 });
+        }
 
         default: {
           return Response.json({ error: "not_found" }, { status: 404 });
@@ -1038,6 +1053,40 @@ export class RemoteControlPlaneClient
       const res = await this.postJson(
         "/internal/installations/batch",
         { repos: chunk },
+        InstallationsBatchResponseSchema,
+      );
+      for (const [repoKey, instIds] of Object.entries(res.installations)) {
+        Object.defineProperty(merged, repoKey, {
+          value: instIds,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return merged;
+  }
+
+  public async getByInstallations(
+    installationIds: readonly number[],
+  ): Promise<Record<string, readonly number[]>> {
+    const seen = new Set<number>();
+    const uniqueIds: number[] = [];
+    for (const id of installationIds) {
+      if (Number.isSafeInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+    if (uniqueIds.length === 0) {
+      return {};
+    }
+    const merged: Record<string, readonly number[]> = {};
+    for (let offset = 0; offset < uniqueIds.length; offset += REMOTE_INSTALL_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(offset, offset + REMOTE_INSTALL_BATCH_CHUNK_SIZE);
+      const res = await this.postJson(
+        "/internal/installations/by-installations",
+        { installationIds: chunk },
         InstallationsBatchResponseSchema,
       );
       for (const [repoKey, instIds] of Object.entries(res.installations)) {

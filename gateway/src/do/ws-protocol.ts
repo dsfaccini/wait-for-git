@@ -16,7 +16,7 @@ export const InterestSchema = z.object({
   repo: z
     .string()
     .min(1)
-    .max(128)
+    .max(200)
     .regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i),
   prNumbers: z.array(z.number().int().positive()).max(64).optional(),
   runIds: z.array(z.number().int().positive()).max(64).optional(),
@@ -109,7 +109,7 @@ export const SocketAttachmentSchema = z.object({
   maxAgeAtMs: z.number().int().nonnegative(),
   lastCursor: z.string().regex(/^seq_\d+$/),
   keyId: z.string().min(1).max(128).optional(),
-  allowedRepos: z.array(z.string().min(1).max(128)).optional(),
+  allowedRepos: z.array(z.string().min(1).max(200)).optional(),
   allowedInstallations: z.array(z.number().int().positive()).optional(),
 });
 export type SocketAttachment = z.infer<typeof SocketAttachmentSchema>;
