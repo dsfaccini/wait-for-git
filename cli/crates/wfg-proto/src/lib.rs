@@ -128,6 +128,7 @@ pub enum Verdict {
     Conflicting,
     ThreadsOpen,
     PendingDeployment,
+    UsageError,
     Timeout,
     Superseded,
     Unavailable,
@@ -150,6 +151,7 @@ impl Verdict {
             Self::CiFailed | Self::ChangesRequested | Self::Ejected | Self::ClosedUnmerged => {
                 ExitCode::NegativeVerdict
             }
+            Self::UsageError => ExitCode::UsageError,
             Self::Conflicting | Self::ThreadsOpen | Self::PendingDeployment => ExitCode::Blocked,
             Self::Timeout => ExitCode::Timeout,
             Self::Superseded => ExitCode::Superseded,
@@ -177,6 +179,7 @@ impl Verdict {
             Self::Conflicting => "CONFLICTING",
             Self::ThreadsOpen => "THREADS_OPEN",
             Self::PendingDeployment => "PENDING_DEPLOYMENT",
+            Self::UsageError => "USAGE_ERROR",
             Self::Timeout => "TIMEOUT",
             Self::Superseded => "SUPERSEDED",
             Self::Unavailable => "UNAVAILABLE",
@@ -252,7 +255,74 @@ pub struct VerdictOutput {
     pub next_hint: Option<String>,
 }
 
+impl WfgEvent {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.delivery_id.trim().is_empty() {
+            return Err(ProtoError::InvalidFrame("empty deliveryId".to_owned()));
+        }
+        parse::validate_repo_slug(&self.repo)?;
+        if self.event.trim().is_empty() {
+            return Err(ProtoError::InvalidFrame("empty event".to_owned()));
+        }
+        if !is_basic_rfc3339(&self.received_at) {
+            return Err(ProtoError::InvalidFrame(format!(
+                "invalid receivedAt timestamp '{}'",
+                self.received_at
+            )));
+        }
+        if let Some(url) = &self.url
+            && !is_safe_http_url(url)
+        {
+            return Err(ProtoError::InvalidFrame(format!("invalid url '{url}'")));
+        }
+        Ok(())
+    }
+}
+
+fn is_basic_rfc3339(raw: &str) -> bool {
+    let Some((date, time)) = raw.split_once('T') else {
+        return false;
+    };
+    let date_parts: Vec<&str> = date.split('-').collect();
+    if date_parts.len() != 3
+        || date_parts[0].len() != 4
+        || date_parts[1].len() != 2
+        || date_parts[2].len() != 2
+        || !date_parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    time.ends_with('Z') || time.contains('+') || time.contains('-')
+}
+
+fn is_safe_http_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    !(authority.is_empty() || authority.contains('@'))
+}
+
 impl VerdictOutput {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let _ = ExitCode::try_from(self.exit_code)?;
+        if let Some(url) = &self.url
+            && !is_safe_http_url(url)
+        {
+            return Err(ProtoError::InvalidFrame(format!("invalid url '{url}'")));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn simple(
         verdict: Verdict,
@@ -561,32 +631,443 @@ impl Default for WatchSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckDigestEntry {
+    pub key: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    pub seq: u64,
+    pub transitions: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChecksSummary {
+    pub passed_count: u64,
+    pub failed_checks: Vec<String>,
+    pub pending_count: u64,
+    pub neutral_count: u64,
+    pub cancelled_count: u64,
+    pub checks: Vec<CheckDigestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentDigestEntry {
+    pub key: String,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub seq: u64,
+    pub edit_count: u64,
+    pub transitions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DigestBatch {
     pub repo: String,
+    pub window_start_cursor: String,
+    pub window_end_cursor: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    pub next_cursor: String,
-    pub window_start: String,
-    pub window_end: String,
-    pub summary: String,
-    pub event_count: usize,
-    pub events: Vec<WfgEvent>,
+    pub latest_head_sha: Option<String>,
+    #[serde(default)]
+    pub superseded_shas: Vec<String>,
     pub urgent: bool,
-    pub suppressed_count: u64,
+    #[serde(default)]
+    pub urgent_triggers: Vec<String>,
+    #[serde(default)]
+    pub morning_digest: bool,
+    #[serde(default)]
+    pub dropped_count: u64,
+    #[serde(default)]
+    pub checks_summary: ChecksSummary,
+    #[serde(default)]
+    pub comment_summaries: Vec<CommentDigestEntry>,
+    pub events: Vec<WfgEvent>,
 }
 
 impl DigestBatch {
     #[must_use]
+    pub fn next_cursor(&self) -> &str {
+        &self.window_end_cursor
+    }
+
+    #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "BATCH_READY {} events={} cursor={} nextCursor={} urgent={} {}",
+            "BATCH_READY {} events={} cursor={} nextCursor={} urgent={} dropped={}",
             self.repo,
-            self.event_count,
-            self.cursor.as_deref().unwrap_or("none"),
-            self.next_cursor,
+            self.events.len(),
+            self.window_start_cursor,
+            self.window_end_cursor,
             self.urgent,
-            self.summary
+            self.dropped_count
         )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireWaitTarget {
+    #[serde(rename_all = "camelCase")]
+    PrReady {
+        pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allow_draft: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        require_mergeable: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        startup_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ignore: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        await_check: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrCi {
+        pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        startup_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ignore: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        await_check: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrReview {
+        pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        require_approval: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrComment {
+        pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrLabel {
+        pr_number: u64,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrQueue { pr_number: u64 },
+    #[serde(rename_all = "camelCase")]
+    PrClosed { pr_number: u64 },
+    #[serde(rename_all = "camelCase")]
+    Run {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run_id: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workflow_id: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workflow_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        startup_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_grace_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ignore: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        await_check: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Status {
+        #[serde(rename = "ref")]
+        git_ref: String,
+        context: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Issue {
+        issue_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Release {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tag_pattern: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        include_prerelease: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        include_draft: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Deploy {
+        environment: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Event {
+        event_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+    },
+}
+
+impl WireWaitTarget {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let check_pos = |n: u64, label: &str| {
+            if n == 0 {
+                Err(ProtoError::InvalidFrame(format!("{label} must be > 0")))
+            } else {
+                Ok(())
+            }
+        };
+        let check_non_empty = |s: &str, label: &str| {
+            if s.trim().is_empty() {
+                Err(ProtoError::InvalidFrame(format!(
+                    "{label} must be non-empty"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            Self::PrReady { pr_number, .. }
+            | Self::PrCi { pr_number, .. }
+            | Self::PrReview { pr_number, .. }
+            | Self::PrComment { pr_number, .. }
+            | Self::PrQueue { pr_number }
+            | Self::PrClosed { pr_number } => check_pos(*pr_number, "prNumber"),
+            Self::PrLabel {
+                pr_number, label, ..
+            } => {
+                check_pos(*pr_number, "prNumber")?;
+                check_non_empty(label, "label")
+            }
+            Self::Run {
+                run_id,
+                workflow_id,
+                ..
+            } => {
+                if let Some(id) = run_id {
+                    check_pos(*id, "runId")?;
+                }
+                if let Some(id) = workflow_id {
+                    check_pos(*id, "workflowId")?;
+                }
+                Ok(())
+            }
+            Self::Status {
+                git_ref, context, ..
+            } => {
+                check_non_empty(git_ref, "ref")?;
+                check_non_empty(context, "context")
+            }
+            Self::Issue { issue_number, .. } => check_pos(*issue_number, "issueNumber"),
+            Self::Release { .. } => Ok(()),
+            Self::Deploy {
+                environment,
+                pr_number,
+                ..
+            } => {
+                check_non_empty(environment, "environment")?;
+                if let Some(n) = pr_number {
+                    check_pos(*n, "prNumber")?;
+                }
+                Ok(())
+            }
+            Self::Event {
+                event_type,
+                pr_number,
+                ..
+            } => {
+                check_non_empty(event_type, "eventType")?;
+                if let Some(n) = pr_number {
+                    check_pos(*n, "prNumber")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireInterest {
+    pub id: String,
+    pub repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_numbers: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub mode: String,
+    pub window: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<String>,
+    #[serde(default)]
+    pub urgent_on: Vec<String>,
+    pub urgent_bypass_quiet_hours: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_self: Option<String>,
+    pub ignore_bots: bool,
+    #[serde(default)]
+    pub ignore_bot_patterns: Vec<String>,
+    pub max_wakes_per_hour: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_target: Option<WireWaitTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerErrorCode(pub u8);
+
+impl ServerErrorCode {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<u8> for ServerErrorCode {
+    fn from(value: u8) -> Self {
+        Self(value)
+    }
+}
+
+impl Serialize for ServerErrorCode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerErrorCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ServerErrorCode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a numeric exit code or string gateway error code")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let byte = u8::try_from(value).unwrap_or(ExitCode::Unavailable.as_u8());
+                Ok(ServerErrorCode(byte))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if let Ok(parsed) = value.parse::<u8>() {
+                    return Ok(ServerErrorCode(parsed));
+                }
+                let mapped = match value {
+                    "invalid_frame"
+                    | "invalid_json"
+                    | "invalid_quiet_hours"
+                    | "frame_too_large"
+                    | "interest_limit_exceeded"
+                    | "missing_attachment" => ExitCode::UsageError.as_u8(),
+                    "repo_forbidden" | "unauthorized" | "forbidden" | "revoked" => {
+                        ExitCode::Unavailable.as_u8()
+                    }
+                    _ => ExitCode::Unavailable.as_u8(),
+                };
+                Ok(ServerErrorCode(mapped))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -672,43 +1153,71 @@ pub struct InterestEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type")]
 pub enum GatewayClientFrame {
-    SyncInterests { interests: Vec<InterestEntry> },
+    #[serde(rename = "interest.sync")]
+    SyncInterests { interests: Vec<WireInterest> },
+    #[serde(rename = "interest.add")]
+    AddInterests { interests: Vec<WireInterest> },
+    #[serde(rename = "interest.remove", rename_all = "camelCase")]
+    RemoveInterests { interest_ids: Vec<String> },
+    #[serde(rename = "heartbeat", rename_all = "camelCase")]
     Heartbeat { client_time_ms: u64 },
-    Ack { delivery_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type")]
 pub enum GatewayServerFrame {
+    #[serde(rename = "armed", rename_all = "camelCase")]
+    Armed {
+        socket_id: String,
+        interest_ids: Vec<String>,
+        latest_cursor: String,
+        rotate_after_ms: u64,
+        max_age_ms: u64,
+        gap_detected: bool,
+    },
+    #[serde(rename = "event", rename_all = "camelCase")]
     Event {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interest_id: Option<String>,
         event: Box<WfgEvent>,
     },
+    #[serde(rename = "verdict", rename_all = "camelCase")]
     Verdict {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        waiter_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, alias = "waiterId", skip_serializing_if = "Option::is_none")]
+        interest_id: Option<String>,
         verdict: Box<VerdictOutput>,
     },
+    #[serde(rename = "digest", rename_all = "camelCase")]
     Digest {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        waiter_id: Option<String>,
-        batch: Box<DigestBatch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, alias = "waiterId", skip_serializing_if = "Option::is_none")]
+        interest_id: Option<String>,
+        #[serde(alias = "batch")]
+        digest: Box<DigestBatch>,
     },
-    HeartbeatAck {
-        server_time_ms: u64,
-    },
+    #[serde(rename = "heartbeatAck", rename_all = "camelCase")]
+    HeartbeatAck { server_time_ms: u64 },
+    #[serde(rename = "pong")]
     Pong,
+    #[serde(rename = "rotate", rename_all = "camelCase")]
     Rotate {
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         close_code: Option<u16>,
     },
+    #[serde(rename = "error", rename_all = "camelCase")]
     Error {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        waiter_id: Option<String>,
-        code: u8,
+        #[serde(default, alias = "waiterId", skip_serializing_if = "Option::is_none")]
+        interest_id: Option<String>,
+        code: ServerErrorCode,
         message: String,
     },
 }
@@ -788,10 +1297,33 @@ impl fmt::Debug for AuthExchangeRequest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthExchangeKeyMeta {
+    pub id: String,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub owner_user_id: Option<u64>,
+    #[serde(default)]
+    pub owner_login: Option<String>,
+    #[serde(default)]
+    pub allowed_installations: Vec<u64>,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthExchangeResponse {
-    pub api_key: String,
+    #[serde(alias = "apiKey")]
+    pub token: String,
+    #[serde(default)]
+    pub key: Option<AuthExchangeKeyMeta>,
     #[serde(default)]
     pub key_id: Option<String>,
     #[serde(default)]
@@ -802,12 +1334,28 @@ pub struct AuthExchangeResponse {
     pub gateway_url: Option<String>,
 }
 
+impl AuthExchangeResponse {
+    #[must_use]
+    pub fn effective_key_id(&self) -> Option<String> {
+        self.key_id
+            .clone()
+            .or_else(|| self.key.as_ref().map(|meta| meta.id.clone()))
+    }
+
+    #[must_use]
+    pub fn effective_login(&self) -> Option<String> {
+        self.login
+            .clone()
+            .or_else(|| self.key.as_ref().and_then(|meta| meta.owner_login.clone()))
+    }
+}
+
 impl fmt::Debug for AuthExchangeResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthExchangeResponse")
-            .field("api_key", &"[REDACTED]")
-            .field("key_id", &self.key_id)
-            .field("login", &self.login)
+            .field("token", &"[REDACTED]")
+            .field("key_id", &self.effective_key_id())
+            .field("login", &self.effective_login())
             .field("expires_at", &self.expires_at)
             .field("gateway_url", &self.gateway_url)
             .finish()
@@ -903,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn all_twenty_verdicts_roundtrip_and_map_exit_codes() {
+    fn all_twenty_one_verdicts_roundtrip_and_map_exit_codes() {
         let cases = [
             (Verdict::Ready, "READY", 0),
             (Verdict::Green, "GREEN", 0),
@@ -919,6 +1467,7 @@ mod tests {
             (Verdict::ChangesRequested, "CHANGES_REQUESTED", 1),
             (Verdict::Ejected, "EJECTED", 1),
             (Verdict::ClosedUnmerged, "CLOSED_UNMERGED", 1),
+            (Verdict::UsageError, "USAGE_ERROR", 2),
             (Verdict::Conflicting, "CONFLICTING", 3),
             (Verdict::ThreadsOpen, "THREADS_OPEN", 3),
             (Verdict::PendingDeployment, "PENDING_DEPLOYMENT", 3),
@@ -1008,12 +1557,139 @@ mod tests {
         };
         assert!(!format!("{ex_req:?}").contains("ghu_super_secret"));
         let ex_resp = AuthExchangeResponse {
-            api_key: "wfg_super_secret".to_owned(),
+            token: "wfg_super_secret".to_owned(),
+            key: None,
             key_id: Some("k1".to_owned()),
             login: Some("octocat".to_owned()),
             expires_at: None,
             gateway_url: None,
         };
         assert!(!format!("{ex_resp:?}").contains("wfg_super_secret"));
+
+        // Verify Gateway HTTP 201 shape parses cleanly alongside legacy apiKey alias.
+        let gateway_json = serde_json::json!({
+            "token": "wfg_gateway_token",
+            "key": {
+                "id": "mk_abc",
+                "prefix": "wfg_gatewa",
+                "label": "wfg-octocat",
+                "ownerUserId": 7,
+                "ownerLogin": "octocat",
+                "allowedInstallations": [101],
+                "allowedRepos": ["acme/app"],
+                "createdAt": "2026-12-26T00:00:00.000Z"
+            }
+        });
+        let parsed_gw: AuthExchangeResponse =
+            serde_json::from_value(gateway_json).expect("parse gateway exchange response");
+        assert_eq!(parsed_gw.token, "wfg_gateway_token");
+        assert_eq!(parsed_gw.effective_key_id().as_deref(), Some("mk_abc"));
+        assert_eq!(parsed_gw.effective_login().as_deref(), Some("octocat"));
+
+        let legacy_json = serde_json::json!({ "apiKey": "wfg_legacy_token" });
+        let parsed_legacy: AuthExchangeResponse =
+            serde_json::from_value(legacy_json).expect("parse legacy apiKey alias");
+        assert_eq!(parsed_legacy.token, "wfg_legacy_token");
+    }
+
+    #[test]
+    fn shared_protocol_vectors_roundtrip_and_reject_invalid() {
+        #[derive(Deserialize)]
+        struct VectorEntry {
+            name: String,
+            payload: serde_json::Value,
+        }
+        #[derive(Deserialize)]
+        struct VectorFile {
+            valid: Vec<VectorEntry>,
+            invalid: Vec<VectorEntry>,
+        }
+
+        let vectors_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/vectors");
+
+        let verdict_file: VectorFile = serde_json::from_str(
+            &std::fs::read_to_string(vectors_dir.join("verdict-output.vectors.json"))
+                .expect("read verdict vectors"),
+        )
+        .expect("parse verdict vector file");
+        for entry in verdict_file.valid {
+            let parsed: VerdictOutput = serde_json::from_value(entry.payload).unwrap_or_else(|e| {
+                panic!("valid verdict vector '{}' failed decode: {e}", entry.name)
+            });
+            parsed
+                .validate()
+                .unwrap_or_else(|e| panic!("valid verdict '{}' failed validate: {e}", entry.name));
+            let encoded = serde_json::to_value(&parsed).expect("re-encode verdict");
+            let back: VerdictOutput = serde_json::from_value(encoded).expect("re-decode verdict");
+            assert_eq!(back, parsed, "verdict vector '{}'", entry.name);
+        }
+        for entry in verdict_file.invalid {
+            let ok = serde_json::from_value::<VerdictOutput>(entry.payload)
+                .ok()
+                .is_some_and(|v| v.validate().is_ok());
+            assert!(!ok, "invalid verdict vector '{}' must fail", entry.name);
+        }
+
+        let event_file: VectorFile = serde_json::from_str(
+            &std::fs::read_to_string(vectors_dir.join("wfg-event.vectors.json"))
+                .expect("read event vectors"),
+        )
+        .expect("parse event vector file");
+        for entry in event_file.valid {
+            let parsed: WfgEvent = serde_json::from_value(entry.payload).unwrap_or_else(|e| {
+                panic!("valid event vector '{}' failed decode: {e}", entry.name)
+            });
+            parsed
+                .validate()
+                .unwrap_or_else(|e| panic!("valid event '{}' failed validate: {e}", entry.name));
+            let encoded = serde_json::to_value(&parsed).expect("re-encode event");
+            let back: WfgEvent = serde_json::from_value(encoded).expect("re-decode event");
+            assert_eq!(back, parsed, "event vector '{}'", entry.name);
+        }
+        for entry in event_file.invalid {
+            let ok = serde_json::from_value::<WfgEvent>(entry.payload)
+                .ok()
+                .is_some_and(|v| v.validate().is_ok());
+            assert!(!ok, "invalid event vector '{}' must fail", entry.name);
+        }
+
+        let target_file: VectorFile = serde_json::from_str(
+            &std::fs::read_to_string(vectors_dir.join("wait-target.vectors.json"))
+                .expect("read target vectors"),
+        )
+        .expect("parse target vector file");
+        for entry in target_file.valid {
+            let parsed: WireWaitTarget =
+                serde_json::from_value(entry.payload).unwrap_or_else(|e| {
+                    panic!("valid target vector '{}' failed decode: {e}", entry.name)
+                });
+            parsed
+                .validate()
+                .unwrap_or_else(|e| panic!("valid target '{}' failed validate: {e}", entry.name));
+            let encoded = serde_json::to_value(&parsed).expect("re-encode target");
+            let back: WireWaitTarget = serde_json::from_value(encoded).expect("re-decode target");
+            assert_eq!(back, parsed, "target vector '{}'", entry.name);
+        }
+        for entry in target_file.invalid {
+            let ok = serde_json::from_value::<WireWaitTarget>(entry.payload)
+                .ok()
+                .is_some_and(|v| v.validate().is_ok());
+            assert!(!ok, "invalid target vector '{}' must fail", entry.name);
+        }
+    }
+
+    #[test]
+    fn server_error_code_accepts_numeric_and_string_wire_codes() {
+        let num: ServerErrorCode = serde_json::from_value(serde_json::json!(6)).expect("num");
+        assert_eq!(num.as_u8(), 6);
+        let forbidden: ServerErrorCode =
+            serde_json::from_value(serde_json::json!("repo_forbidden")).expect("forbidden");
+        assert_eq!(forbidden.as_u8(), 6);
+        let invalid: ServerErrorCode =
+            serde_json::from_value(serde_json::json!("invalid_frame")).expect("invalid");
+        assert_eq!(invalid.as_u8(), 2);
+        let encoded = serde_json::to_value(forbidden).expect("serialize");
+        assert_eq!(encoded, serde_json::json!(6));
     }
 }

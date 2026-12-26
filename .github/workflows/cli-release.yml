@@ -1,0 +1,195 @@
+name: CLI Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (for dry-run builds)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            wheel_platform: manylinux_2_39_x86_64
+            native: true
+            macosx_deployment_target: ""
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            wheel_platform: manylinux_2_39_aarch64
+            native: true
+            macosx_deployment_target: ""
+          - label: darwin-x64
+            os: macos-15
+            target: x86_64-apple-darwin
+            wheel_platform: macosx_11_0_x86_64
+            native: false
+            macosx_deployment_target: "11.0"
+          - label: darwin-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            wheel_platform: macosx_11_0_arm64
+            native: true
+            macosx_deployment_target: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          key: ${{ matrix.target }}
+      - name: Resolve and validate version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            version="${INPUT_VERSION}"
+          else
+            version="0.1.0"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version format: ${version}"
+            exit 1
+          fi
+          cargo_version="$(python3 -I -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("cli/Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+          if [[ "${cargo_version}" != "${version}" ]]; then
+            echo "Version mismatch: release=${version} cli/Cargo.toml=${cargo_version}"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Build release binary
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo build --manifest-path cli/Cargo.toml --release --target "${CARGO_TARGET}"
+      - name: Verify embedded SKILL.md SHA-256 parity and binary version
+        if: matrix.native
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, os, pathlib, subprocess, sys
+
+          target = os.environ["CARGO_TARGET"]
+          version = os.environ["RELEASE_VERSION"]
+          binary = pathlib.Path("cli/target") / target / "release" / "wfg"
+          ver_out = subprocess.check_output([str(binary), "--version"], text=True)
+          expected_ver = f"wfg {version}"
+          if expected_ver not in ver_out:
+              print(f"Version check failed: expected {expected_ver!r} in {ver_out!r}", file=sys.stderr)
+              sys.exit(1)
+          expected_hash = hashlib.sha256(pathlib.Path("skills/wfg/SKILL.md").read_bytes()).hexdigest()
+          actual_bytes = subprocess.check_output([str(binary), "skill"])
+          actual_hash = hashlib.sha256(actual_bytes).hexdigest()
+          if expected_hash != actual_hash:
+              print(f"SKILL.md SHA-256 mismatch: expected {expected_hash}, got {actual_hash}", file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Build PyPI alias wheels (wfg, waitforgit, wait-for-git)
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          WHEEL_PLATFORM: ${{ matrix.wheel_platform }}
+          MATRIX_LABEL: ${{ matrix.label }}
+        run: |
+          python3 -I cli/packaging/build_wheels.py \
+            --binary "cli/target/${CARGO_TARGET}/release/wfg" \
+            --version "${RELEASE_VERSION}" \
+            --platform-tag "${WHEEL_PLATFORM}" \
+            --out-dir "dist/wheels-${MATRIX_LABEL}"
+      - name: Build npm alias tarballs (wfg, waitforgit, wait-for-git)
+        if: matrix.label == 'linux-x64'
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 -I cli/packaging/build_npm.py \
+            --binary "cli/target/${CARGO_TARGET}/release/wfg" \
+            --version "${RELEASE_VERSION}" \
+            --os linux \
+            --cpu x64 \
+            --out-dir dist/npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.label }}
+          path: dist/wheels-${{ matrix.label }}/*.whl
+      - uses: actions/upload-artifact@v4
+        if: matrix.label == 'linux-x64'
+        with:
+          name: npm-tarballs
+          path: dist/npm/*.tgz
+
+  publish-pypi:
+    name: Publish PyPI aliases (OIDC Trusted Publishing)
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist/wheels
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wheels
+
+  publish-npm:
+    name: Publish npm aliases (OIDC Trusted Publishing)
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarballs
+          path: dist/npm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Upgrade npm for OIDC Trusted Publishing support
+        run: npm install -g "npm@>=11.5.1"
+      - name: Publish wfg, waitforgit, and wait-for-git with provenance
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/npm/*.tgz)
+          if [[ "${#tarballs[@]}" -eq 0 ]]; then
+            echo "No npm tarballs found in dist/npm"
+            exit 1
+          fi
+          for tgz in "${tarballs[@]}"; do
+            npm publish "${tgz}" --provenance --access public
+          done

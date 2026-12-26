@@ -524,9 +524,10 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
 
 fn verdict_for_error_code(code: u8) -> Verdict {
     match code {
+        2 => Verdict::UsageError,
+        3 => Verdict::Conflicting,
         4 => Verdict::Timeout,
         5 => Verdict::Superseded,
-        3 => Verdict::Conflicting,
         _ => Verdict::Unavailable,
     }
 }
@@ -751,7 +752,11 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
             },
             default_sleep,
         ) {
-            Ok(resp) => (Zeroizing::new(resp.api_key), resp.key_id, resp.login),
+            Ok(resp) => {
+                let key_id = resp.effective_key_id();
+                let login = resp.effective_login();
+                (Zeroizing::new(resp.token), key_id, login)
+            }
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
@@ -1297,7 +1302,7 @@ mod tests {
     fn embeds_skill_and_all_seven_doc_topics() {
         assert!(docs::EMBEDDED_SKILL_MD.contains("name: wfg"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("headSha"));
-        assert!(docs::EMBEDDED_SKILL_MD.contains("nextCursor"));
+        assert!(docs::EMBEDDED_SKILL_MD.contains("windowEndCursor"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("wait-for-git"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("CHANGES_REQUESTED"));
         for slug in [

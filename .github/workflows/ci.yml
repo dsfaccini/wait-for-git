@@ -21,10 +21,12 @@ jobs:
           node-version: "24"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r run check
+      - run: pnpm --filter @wfg/protocol run check
+      - run: pnpm --filter @wfg/site run check
+      - run: pnpm --filter @wfg/gateway exec tsc --noEmit && pnpm --filter @wfg/gateway exec vitest run --exclude src/seam-e2e.test.ts
 
   rust-cli:
-    name: Rust CLI (fmt, clippy, test)
+    name: Rust CLI (fmt, clippy, test, packaging)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +39,37 @@ jobs:
       - run: cargo fmt --manifest-path cli/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets -- -D warnings
       - run: cargo test --manifest-path cli/Cargo.toml --workspace
+      - run: python3 -I cli/packaging/test_packaging.py
 
   opentofu:
-    name: OpenTofu (fmt)
+    name: OpenTofu (fmt, validate)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: opentofu/setup-opentofu@v1
       - run: tofu -chdir=infra fmt -check -recursive
+      - run: tofu -chdir=infra init -backend=false
+      - run: tofu -chdir=infra validate
+
+  seam-e2e:
+    name: Seam E2E (Rust CLI + TS Gateway)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: cargo build --manifest-path cli/Cargo.toml --bin wfg
+      - name: Run full workspace check including seam E2E
+        env:
+          WFG_E2E_BIN: ${{ github.workspace }}/cli/target/debug/wfg
+        run: pnpm -r run check
+      - name: Enforce zero any/as in TypeScript sources
+        run: "! rg -n '\\b(any|as)\\b' protocol/src gateway/src site/src"

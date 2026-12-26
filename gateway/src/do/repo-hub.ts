@@ -1,4 +1,9 @@
-import { WfgEventSchema, type WfgEvent } from "@wfg/protocol";
+import {
+  WfgEventSchema,
+  type PredicateEvaluation,
+  type WaitTarget,
+  type WfgEvent,
+} from "@wfg/protocol";
 import { z } from "zod";
 import {
   WakeBudgetTracker,
@@ -138,12 +143,29 @@ export interface RepoHubCoreOptions {
   readonly seeder?: SnapshotSeeder;
   readonly snapshotCacheTtlMs?: number;
   readonly nowMs?: () => number;
+  readonly authorizeRepo?: (
+    repo: string,
+    context: { readonly socketId: string; readonly principalId: string },
+  ) => boolean;
+  readonly evaluateWaitTarget?: (
+    repo: string,
+    target: WaitTarget,
+    nowMs: number,
+  ) => PredicateEvaluation;
+  readonly onInterestArmed?: (
+    socketId: string,
+    interestIds: readonly string[],
+    interests: readonly Interest[],
+  ) => void;
 }
 
 export interface AttachSocketOptions {
   readonly socketId: string;
   readonly principalId?: string;
   readonly nowMs?: number;
+  readonly keyId?: string;
+  readonly allowedRepos?: readonly string[];
+  readonly allowedInstallations?: readonly number[];
 }
 
 interface StoredSchedule {
@@ -156,21 +178,34 @@ interface StoredSchedule {
 const WakeTimestampsSchema = z.array(z.number().int().nonnegative());
 const utf8Encoder = new TextEncoder();
 
-function buildSubscriptionKey(principalId: string, interestId: string): string {
-  return `${encodeURIComponent(principalId)}::${encodeURIComponent(interestId)}`;
+function buildSubscriptionKey(
+  principalId: string,
+  interestId: string,
+  repo: string,
+): string {
+  return `${encodeURIComponent(principalId)}::${encodeURIComponent(repo.toLowerCase())}::${encodeURIComponent(interestId)}`;
 }
 
 function parseSubscriptionKey(
   subscriptionKey: string,
-): { readonly principalId: string; readonly interestId: string } | null {
-  const idx = subscriptionKey.indexOf("::");
-  if (idx === -1) {
+): {
+  readonly principalId: string;
+  readonly repo: string;
+  readonly interestId: string;
+} | null {
+  const firstIdx = subscriptionKey.indexOf("::");
+  if (firstIdx === -1) {
+    return null;
+  }
+  const secondIdx = subscriptionKey.indexOf("::", firstIdx + 2);
+  if (secondIdx === -1) {
     return null;
   }
   try {
     return {
-      principalId: decodeURIComponent(subscriptionKey.slice(0, idx)),
-      interestId: decodeURIComponent(subscriptionKey.slice(idx + 2)),
+      principalId: decodeURIComponent(subscriptionKey.slice(0, firstIdx)),
+      repo: decodeURIComponent(subscriptionKey.slice(firstIdx + 2, secondIdx)),
+      interestId: decodeURIComponent(subscriptionKey.slice(secondIdx + 2)),
     };
   } catch {
     return null;
@@ -276,6 +311,23 @@ export class RepoHubCore {
   private readonly maxInterestsPerSocket: number;
   private readonly nowMs: () => number;
   private readonly seedCoalescer: SnapshotSeedCoalescer | null;
+  private readonly authorizeRepo:
+    | ((
+        repo: string,
+        context: { readonly socketId: string; readonly principalId: string },
+      ) => boolean)
+    | undefined;
+  private readonly evaluateWaitTarget:
+    | ((repo: string, target: WaitTarget, nowMs: number) => PredicateEvaluation)
+    | undefined;
+  private readonly onInterestArmed:
+    | ((
+        socketId: string,
+        interestIds: readonly string[],
+        interests: readonly Interest[],
+      ) => void)
+    | undefined;
+  private readonly waitTargetCheckAtMs = new Map<string, number>();
 
   public constructor(
     sql: SqlStorageAdapter,
@@ -296,6 +348,9 @@ export class RepoHubCore {
     this.ttlMs = options.ttlMs ?? DEFAULT_RING_BUFFER_TTL_MS;
     this.maxInterestsPerSocket = maxInterestsPerSocket;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.authorizeRepo = options.authorizeRepo;
+    this.evaluateWaitTarget = options.evaluateWaitTarget;
+    this.onInterestArmed = options.onInterestArmed;
     this.ringBuffer = new EventRingBuffer(sql, {
       ttlMs: this.ttlMs,
       maxEvents: options.maxEvents ?? DEFAULT_RING_BUFFER_MAX_EVENTS,
@@ -336,6 +391,11 @@ export class RepoHubCore {
     const nowMs =
       nowMsArg ?? (typeof target === "string" ? this.nowMs() : (target.nowMs ?? this.nowMs()));
 
+    const keyId = typeof target === "string" ? undefined : target.keyId;
+    const allowedRepos = typeof target === "string" ? undefined : target.allowedRepos;
+    const allowedInstallations =
+      typeof target === "string" ? undefined : target.allowedInstallations;
+
     const attachment = serializeSocketAttachment({
       socketId,
       principalId,
@@ -343,6 +403,11 @@ export class RepoHubCore {
       rotateAtMs: nowMs + WS_ROTATE_HINT_MS,
       maxAgeAtMs: nowMs + WS_MAX_AGE_MS,
       lastCursor: this.ringBuffer.getLatestCursor(),
+      ...(keyId !== undefined ? { keyId } : {}),
+      ...(allowedRepos !== undefined ? { allowedRepos: [...allowedRepos] } : {}),
+      ...(allowedInstallations !== undefined
+        ? { allowedInstallations: [...allowedInstallations] }
+        : {}),
     });
     socket.serializeAttachment(attachment);
     await this.scheduleNextAlarm(nowMs);
@@ -404,17 +469,27 @@ export class RepoHubCore {
       }
 
       const frame = parsedFrame.data;
+      if (frame.type === "heartbeat") {
+        trySendFrame(socket, {
+          type: "heartbeatAck",
+          serverTimeMs: nowMs,
+        });
+        return;
+      }
+
       const existingInterests = this.loadSocketInterests(attachment.socketId);
       let nextInterests: Interest[];
       let addedInterests: Interest[] = [];
-      let removedIds: string[] = [];
+      let removedInterests: Interest[] = [];
 
       if (frame.type === "interest.sync") {
         const deduped = deduplicateInterests(frame.interests);
-        const nextIds = new Set(deduped.map((item) => item.id));
-        removedIds = existingInterests
-          .filter((item) => !nextIds.has(item.id))
-          .map((item) => item.id);
+        const nextPairKeys = new Set(
+          deduped.map((item) => `${item.id}\0${item.repo.toLowerCase()}`),
+        );
+        removedInterests = existingInterests.filter(
+          (item) => !nextPairKeys.has(`${item.id}\0${item.repo.toLowerCase()}`),
+        );
         nextInterests = deduped;
         addedInterests = deduped;
       } else if (frame.type === "interest.add") {
@@ -424,15 +499,17 @@ export class RepoHubCore {
           merged.set(existing.id, existing);
         }
         for (const incoming of dedupedIncoming) {
+          const prev = merged.get(incoming.id);
+          if (prev !== undefined && prev.repo.toLowerCase() !== incoming.repo.toLowerCase()) {
+            removedInterests.push(prev);
+          }
           merged.set(incoming.id, incoming);
         }
         nextInterests = Array.from(merged.values());
         addedInterests = dedupedIncoming;
       } else {
         const removeSet = new Set<string>(frame.interestIds);
-        removedIds = existingInterests
-          .filter((item) => removeSet.has(item.id))
-          .map((item) => item.id);
+        removedInterests = existingInterests.filter((item) => removeSet.has(item.id));
         nextInterests = existingInterests.filter((item) => !removeSet.has(item.id));
       }
 
@@ -443,6 +520,24 @@ export class RepoHubCore {
           message: `Socket exceeded maximum interest limit of ${String(this.maxInterestsPerSocket)}`,
         });
         return;
+      }
+
+      if (this.authorizeRepo !== undefined) {
+        const authContext = {
+          socketId: attachment.socketId,
+          principalId: attachment.principalId,
+        };
+        for (const interest of addedInterests) {
+          if (!this.authorizeRepo(interest.repo, authContext)) {
+            trySendFrame(socket, {
+              type: "error",
+              code: "repo_forbidden",
+              message: `Machine Key is not authorized for repository ${interest.repo}`,
+              interestId: interest.id,
+            });
+            return;
+          }
+        }
       }
 
       for (const interest of addedInterests) {
@@ -466,9 +561,17 @@ export class RepoHubCore {
         nextInterests,
       );
 
-      for (const removedId of removedIds) {
-        const subKey = buildSubscriptionKey(attachment.principalId, removedId);
-        if (!this.hasLiveSocketForSubscription(attachment.principalId, removedId, nowMs)) {
+      for (const removed of removedInterests) {
+        this.waitTargetCheckAtMs.delete(`${attachment.socketId}\0${removed.id}`);
+        const subKey = buildSubscriptionKey(attachment.principalId, removed.id, removed.repo);
+        if (
+          !this.hasLiveSocketForSubscription(
+            attachment.principalId,
+            removed.id,
+            removed.repo,
+            nowMs,
+          )
+        ) {
           this.clearPendingEvents(subKey);
           this.removeSchedule(subKey);
           this.removeWakeHistory(subKey);
@@ -497,6 +600,9 @@ export class RepoHubCore {
         }
 
         for (const interest of addedInterests) {
+          if (interest.waitTarget !== undefined) {
+            continue;
+          }
           if (interest.since === undefined) {
             continue;
           }
@@ -513,7 +619,11 @@ export class RepoHubCore {
           if (matching.length === 0) {
             continue;
           }
-          const subKey = buildSubscriptionKey(attachment.principalId, interest.id);
+          const subKey = buildSubscriptionKey(
+            attachment.principalId,
+            interest.id,
+            interest.repo,
+          );
           if (interest.mode === "realtime") {
             for (const event of matching) {
               const cursor = formatSequenceCursor(event.seq);
@@ -575,15 +685,57 @@ export class RepoHubCore {
         );
       }
 
+      const armedIds = nextInterests.map((item) => item.id);
       trySendFrame(socket, {
         type: "armed",
         socketId: attachment.socketId,
-        interestIds: nextInterests.map((item) => item.id),
+        interestIds: armedIds,
         latestCursor,
         rotateAfterMs: Math.max(1, attachment.rotateAtMs - nowMs),
         maxAgeMs: Math.max(1, attachment.maxAgeAtMs - nowMs),
         gapDetected,
       });
+
+      if (this.evaluateWaitTarget !== undefined) {
+        let evalCursorUpdated = lastCursor;
+        for (const interest of addedInterests) {
+          if (interest.waitTarget === undefined) {
+            continue;
+          }
+          const checkKey = `${attachment.socketId}\0${interest.id}`;
+          const evaluation = this.evaluateWaitTarget(
+            interest.repo,
+            interest.waitTarget,
+            nowMs,
+          );
+          if (evaluation.status === "terminal") {
+            this.removeSocketInterest(attachment.socketId, interest.id);
+            const sent = trySendFrame(socket, {
+              type: "verdict",
+              cursor: latestCursor,
+              interestId: interest.id,
+              verdict: evaluation.output,
+            });
+            if (sent) {
+              evalCursorUpdated = latestCursor;
+            }
+          } else if (evaluation.nextCheckAtMs !== undefined) {
+            this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+          } else {
+            this.waitTargetCheckAtMs.delete(checkKey);
+          }
+        }
+        if (evalCursorUpdated !== lastCursor) {
+          socket.serializeAttachment(
+            serializeSocketAttachment({
+              ...attachment,
+              lastCursor: evalCursorUpdated,
+            }),
+          );
+        }
+      }
+
+      this.onInterestArmed?.(attachment.socketId, armedIds, nextInterests);
     } finally {
       await this.scheduleNextAlarm(nowMs);
     }
@@ -629,6 +781,39 @@ export class RepoHubCore {
         let cursorUpdated = attachment.lastCursor;
 
         for (const interest of interests) {
+          if (interest.waitTarget !== undefined) {
+            if (
+              event.repo.toLowerCase() !== interest.repo.toLowerCase() ||
+              this.evaluateWaitTarget === undefined
+            ) {
+              continue;
+            }
+            const checkKey = `${attachment.socketId}\0${interest.id}`;
+            const evaluation = this.evaluateWaitTarget(
+              interest.repo,
+              interest.waitTarget,
+              nowMs,
+            );
+            if (evaluation.status === "terminal") {
+              this.removeSocketInterest(attachment.socketId, interest.id);
+              const sent = trySendFrame(socket, {
+                type: "verdict",
+                cursor: appendResult.cursor,
+                interestId: interest.id,
+                verdict: evaluation.output,
+              });
+              if (sent) {
+                cursorUpdated = appendResult.cursor;
+                deliveredRealtimeCount += 1;
+              }
+            } else if (evaluation.nextCheckAtMs !== undefined) {
+              this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+            } else {
+              this.waitTargetCheckAtMs.delete(checkKey);
+            }
+            continue;
+          }
+
           if (!matchesInterest(event, interest)) {
             continue;
           }
@@ -650,7 +835,11 @@ export class RepoHubCore {
             continue;
           }
 
-          const subKey = buildSubscriptionKey(attachment.principalId, interest.id);
+          const subKey = buildSubscriptionKey(
+            attachment.principalId,
+            interest.id,
+            interest.repo,
+          );
           const qhSpec =
             interest.quietHours !== undefined
               ? parseQuietHours(interest.quietHours)
@@ -729,6 +918,7 @@ export class RepoHubCore {
 
     try {
       closedRotatedSockets = this.closeExpiredSockets(nowMs);
+      this.evaluatePendingWaitTargets(nowMs);
       const schedules = this.loadAllSchedules();
 
       for (const schedule of schedules) {
@@ -771,6 +961,7 @@ export class RepoHubCore {
         const hasLiveRecipient = this.hasLiveSocketForSubscription(
           decodedKey.principalId,
           decodedKey.interestId,
+          decodedKey.repo,
           nowMs,
         );
         if (!hasLiveRecipient) {
@@ -824,16 +1015,92 @@ export class RepoHubCore {
     };
   }
 
+  public detachSocket(socketId: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
+      socketId,
+    );
+    const prefix = `${socketId}\0`;
+    for (const key of Array.from(this.waitTargetCheckAtMs.keys())) {
+      if (key.startsWith(prefix)) {
+        this.waitTargetCheckAtMs.delete(key);
+      }
+    }
+  }
+
+  private removeSocketInterest(socketId: string, interestId: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_socket_interests WHERE socket_id = ? AND interest_id = ?",
+      socketId,
+      interestId,
+    );
+    this.waitTargetCheckAtMs.delete(`${socketId}\0${interestId}`);
+  }
+
+  public evaluatePendingWaitTargets(nowMs: number = this.nowMs()): number {
+    if (this.evaluateWaitTarget === undefined) {
+      return 0;
+    }
+    let verdictsSent = 0;
+    const latestCursor = this.ringBuffer.getLatestCursor();
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+        continue;
+      }
+      const interests = this.loadSocketInterests(attachment.socketId);
+      let cursorUpdated = attachment.lastCursor;
+      for (const interest of interests) {
+        if (interest.waitTarget === undefined) {
+          continue;
+        }
+        const checkKey = `${attachment.socketId}\0${interest.id}`;
+        const scheduledAt = this.waitTargetCheckAtMs.get(checkKey);
+        if (scheduledAt === undefined || scheduledAt > nowMs) {
+          continue;
+        }
+        const evaluation = this.evaluateWaitTarget(
+          interest.repo,
+          interest.waitTarget,
+          nowMs,
+        );
+        if (evaluation.status === "terminal") {
+          this.removeSocketInterest(attachment.socketId, interest.id);
+          const sent = trySendFrame(socket, {
+            type: "verdict",
+            cursor: latestCursor,
+            interestId: interest.id,
+            verdict: evaluation.output,
+          });
+          if (sent) {
+            cursorUpdated = latestCursor;
+            verdictsSent += 1;
+          }
+        } else if (evaluation.nextCheckAtMs !== undefined) {
+          this.waitTargetCheckAtMs.set(checkKey, evaluation.nextCheckAtMs);
+        } else {
+          this.waitTargetCheckAtMs.delete(checkKey);
+        }
+      }
+      if (cursorUpdated !== attachment.lastCursor) {
+        socket.serializeAttachment(
+          serializeSocketAttachment({
+            ...attachment,
+            lastCursor: cursorUpdated,
+          }),
+        );
+      }
+    }
+    return verdictsSent;
+  }
+
   private closeExpiredSockets(nowMs: number): number {
     let closed = 0;
     for (const socket of this.sockets.getWebSockets()) {
       const attachment = parseSocketAttachment(socket.deserializeAttachment());
       if (attachment && nowMs >= attachment.maxAgeAtMs) {
         socket.close(WS_CLOSE_ROTATE, "max_age_reached");
-        this.sql.exec(
-          "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
-          attachment.socketId,
-        );
+        this.detachSocket(attachment.socketId);
         closed += 1;
       }
     }
@@ -843,8 +1110,10 @@ export class RepoHubCore {
   private hasLiveSocketForSubscription(
     principalId: string,
     interestId: string,
+    repo: string,
     nowMs: number,
   ): boolean {
+    const repoLower = repo.toLowerCase();
     for (const socket of this.sockets.getWebSockets()) {
       const attachment = parseSocketAttachment(socket.deserializeAttachment());
       if (!attachment || nowMs >= attachment.maxAgeAtMs) {
@@ -853,8 +1122,21 @@ export class RepoHubCore {
       if (attachment.principalId !== principalId) {
         continue;
       }
+      if (
+        this.authorizeRepo !== undefined &&
+        !this.authorizeRepo(repo, {
+          socketId: attachment.socketId,
+          principalId: attachment.principalId,
+        })
+      ) {
+        continue;
+      }
       const interests = this.loadSocketInterests(attachment.socketId);
-      if (interests.some((item) => item.id === interestId)) {
+      if (
+        interests.some(
+          (item) => item.id === interestId && item.repo.toLowerCase() === repoLower,
+        )
+      ) {
         return true;
       }
     }
@@ -868,6 +1150,7 @@ export class RepoHubCore {
     nowMs: number,
   ): number {
     let recipients = 0;
+    const batchRepoLower = batch.repo.toLowerCase();
     for (const socket of this.sockets.getWebSockets()) {
       const attachment = parseSocketAttachment(socket.deserializeAttachment());
       if (!attachment || nowMs >= attachment.maxAgeAtMs) {
@@ -876,8 +1159,21 @@ export class RepoHubCore {
       if (attachment.principalId !== principalId) {
         continue;
       }
+      if (
+        this.authorizeRepo !== undefined &&
+        !this.authorizeRepo(batch.repo, {
+          socketId: attachment.socketId,
+          principalId: attachment.principalId,
+        })
+      ) {
+        continue;
+      }
       const interests = this.loadSocketInterests(attachment.socketId);
-      if (!interests.some((item) => item.id === interestId)) {
+      if (
+        !interests.some(
+          (item) => item.id === interestId && item.repo.toLowerCase() === batchRepoLower,
+        )
+      ) {
         continue;
       }
       const sent = trySendFrame(socket, {
@@ -1156,6 +1452,13 @@ export class RepoHubCore {
         if (earliest === null || attachment.maxAgeAtMs < earliest) {
           earliest = attachment.maxAgeAtMs;
         }
+      }
+    }
+
+    for (const checkAtMs of this.waitTargetCheckAtMs.values()) {
+      const clamped = Math.max(nowMs, checkAtMs);
+      if (earliest === null || clamped < earliest) {
+        earliest = clamped;
       }
     }
 

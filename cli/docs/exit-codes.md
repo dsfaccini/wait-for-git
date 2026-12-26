@@ -22,6 +22,7 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 
 - Exit `0`: `READY`, `GREEN`, `COMPLETE`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY`
 - Exit `1`: `CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`
+- Exit `2`: `USAGE_ERROR`
 - Exit `3`: `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`
 - Exit `4`: `TIMEOUT`
 - Exit `5`: `SUPERSEDED`
@@ -46,4 +47,4 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 
 `wfg watch --json` emits `DigestBatch` objects instead of `VerdictOutput`:
 
-- `repo`, `cursor`, `nextCursor`, `windowStart`, `windowEnd`, `summary`, `eventCount`, `events`, `urgent`, `suppressedCount`
+- `repo`, `windowStartCursor`, `windowEndCursor`, `latestHeadSha`, `supersededShas`, `urgent`, `urgentTriggers`, `morningDigest`, `droppedCount`, `checksSummary`, `commentSummaries`, `events`

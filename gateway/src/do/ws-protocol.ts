@@ -1,4 +1,4 @@
-import { VerdictOutputSchema, WfgEventSchema } from "@wfg/protocol";
+import { VerdictOutputSchema, WaitTargetSchema, WfgEventSchema } from "@wfg/protocol";
 import { z } from "zod";
 import { DigestBatchSchema, DigestWindowSchema } from "./digest-coalescer.js";
 
@@ -31,6 +31,7 @@ export const InterestSchema = z.object({
   ignoreBots: z.boolean().default(false),
   ignoreBotPatterns: z.array(z.string().min(1).max(64)).max(16).default([]),
   maxWakesPerHour: z.number().int().positive().max(3600).default(12),
+  waitTarget: WaitTargetSchema.optional(),
 });
 export type Interest = z.infer<typeof InterestSchema>;
 
@@ -46,6 +47,10 @@ export const ClientFrameSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("interest.remove"),
     interestIds: z.array(z.string().min(1).max(128)).max(DEFAULT_MAX_INTERESTS_PER_SOCKET),
+  }),
+  z.object({
+    type: z.literal("heartbeat"),
+    clientTimeMs: z.number().int().nonnegative(),
   }),
 ]);
 export type ClientFrame = z.infer<typeof ClientFrameSchema>;
@@ -79,6 +84,15 @@ export const ServerFrameSchema = z.discriminatedUnion("type", [
     digest: DigestBatchSchema,
   }),
   z.object({
+    type: z.literal("heartbeatAck"),
+    serverTimeMs: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("rotate"),
+    reason: z.string().optional(),
+    closeCode: z.number().int().optional(),
+  }),
+  z.object({
     type: z.literal("error"),
     code: z.string().min(1),
     message: z.string().min(1),
@@ -94,6 +108,9 @@ export const SocketAttachmentSchema = z.object({
   rotateAtMs: z.number().int().nonnegative(),
   maxAgeAtMs: z.number().int().nonnegative(),
   lastCursor: z.string().regex(/^seq_\d+$/),
+  keyId: z.string().min(1).max(128).optional(),
+  allowedRepos: z.array(z.string().min(1).max(128)).optional(),
+  allowedInstallations: z.array(z.number().int().positive()).optional(),
 });
 export type SocketAttachment = z.infer<typeof SocketAttachmentSchema>;
 

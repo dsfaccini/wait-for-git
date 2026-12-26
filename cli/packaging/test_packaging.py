@@ -173,6 +173,8 @@ class PackagingTest(unittest.TestCase):
                 self.assertEqual(gzip_header_filename(tgz_path.read_bytes()), b"")
                 pkg_json = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
                 self.assertEqual(pkg_json["name"], pkg)
+                self.assertEqual(pkg_json["os"], ["linux"])
+                self.assertEqual(pkg_json["cpu"], ["x64"])
                 self.assertEqual(
                     set(pkg_json["bin"].keys()),
                     set(self.names_cfg["aliases"]),

@@ -299,9 +299,10 @@ describe("GitHub OAuth Device Flow and /v1/auth/exchange", () => {
         expectedCodeChallenge: challenge.codeChallenge,
       }),
     ).toBe(true);
+    const mutatedVerifier = `${challenge.codeVerifier.slice(0, -1)}${challenge.codeVerifier.endsWith("A") ? "B" : "A"}`;
     expect(
       await verifyPkceVerifier({
-        codeVerifier: `${challenge.codeVerifier.slice(0, -1)}A`,
+        codeVerifier: mutatedVerifier,
         expectedCodeChallenge: challenge.codeChallenge,
       }),
     ).toBe(false);
@@ -368,10 +369,11 @@ describe("GitHub OAuth Device Flow and /v1/auth/exchange", () => {
         nowMs: NOW_MS + 1000,
       }),
     ).toEqual({ ok: false, reason: "state_mismatch" });
+    const mutatedState = `${challenge.state.slice(0, -1)}${challenge.state.endsWith("Z") ? "Y" : "Z"}`;
     expect(
       verifyOAuthCallback({
         challenge,
-        receivedState: `${challenge.state.slice(0, -1)}Z`,
+        receivedState: mutatedState,
         nowMs: NOW_MS + 1000,
       }),
     ).toEqual({ ok: false, reason: "state_mismatch" });

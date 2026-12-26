@@ -12,9 +12,9 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
 - Run `wfg` directly without piping stdout into `tail`, `head`, or `grep`: `wfg` stays silent while waiting, writes one structured line on completion, and signals the outcome through its exit code.
 - Pass `--json` when a script or downstream step reads structured fields:
   - One-Shot Wait (`VerdictOutput`): `verdict`, `exitCode`, `repo`, `target`, `headSha`, `cursor`, `failingChecks`, `pendingChecks`, `unresolvedThreads`, `reason`, `url`, `nextHint`.
-  - Continuous Watch (`DigestBatch`): `repo`, `cursor`, `nextCursor`, `windowStart`, `windowEnd`, `summary`, `eventCount`, `events`, `urgent`, `suppressedCount`.
+  - Continuous Watch (`DigestBatch`): `repo`, `windowStartCursor`, `windowEndCursor`, `latestHeadSha`, `supersededShas`, `urgent`, `urgentTriggers`, `morningDigest`, `droppedCount`, `checksSummary`, `commentSummaries`, `events`.
 - For background tasks in your coding harness, launch `wfg` as a single blocking foreground command inside a background task so its exit wakes your session once.
-- When monitoring ongoing repository or multi-PR activity (`wfg watch`), keep `--window 5m` (or `1m` / `15m`) with `--exit-on-batch` and re-arm using `--since <nextCursor>` rather than `--realtime`, unless immediate per-webhook wakes are explicitly required.
+- When monitoring ongoing repository or multi-PR activity (`wfg watch`), keep `--window 5m` (or `1m` / `15m`) with `--exit-on-batch` and re-arm using `--since <windowEndCursor>` rather than `--realtime`, unless immediate per-webhook wakes are explicitly required.
 - Run `wfg docs` (or `wfg docs <topic>`) to read full offline CLI and event reference pages without fetching external URLs.
 
 ## Common waits

@@ -890,7 +890,7 @@ export function evaluatePredicate(
 
       if (target.kind === "pr_ready") {
         if (pr.mergeable === "CONFLICTING") {
-          return terminal(state, targetLabel, "CONFLICTING", EXIT_CODE.NEGATIVE_VERDICT, {
+          return terminal(state, targetLabel, "CONFLICTING", EXIT_CODE.BLOCKED, {
             headSha: pr.headSha,
             reason: "pull request has merge conflicts",
             ...(pr.url !== undefined ? { url: pr.url } : {}),
