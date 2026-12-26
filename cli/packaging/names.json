@@ -1,0 +1,6 @@
+{
+  "primary_command": "wfg",
+  "aliases": ["wfg", "waitforgit", "wait-for-git"],
+  "pypi_packages": ["wfg", "waitforgit", "wait-for-git"],
+  "npm_packages": ["wfg", "waitforgit", "wait-for-git"]
+}

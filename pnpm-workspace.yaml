@@ -1,0 +1,8 @@
+packages:
+  - "protocol"
+  - "gateway"
+  - "site"
+
+allowBuilds:
+  esbuild: true
+  workerd: true

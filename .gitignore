@@ -1,0 +1,15 @@
+target/
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.DS_Store
+.claude/scheduled_tasks.lock
+.claude/settings.local.json
+.claude/worktrees/

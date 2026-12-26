@@ -1,0 +1,43 @@
+---
+name: wfg
+description: "Wait on GitHub pull requests, CI checks, workflow runs, reviews, merge queues, deployments, and coalesced repository activity via push instead of polling (`wfg` / `waitforgit`). Load before running `gh pr checks --watch`, `gh run watch`, `sleep` + `gh` loops, or recurring CI polling timers."
+---
+
+# Waiting on GitHub events with `wfg`
+
+Use `wfg` (also installed as `waitforgit`) whenever you wait for a GitHub pull request, check run, workflow run, review, label, merge-queue state, release, or repository event. Run `wfg` instead of polling `gh` in a `while`/`sleep` loop or scheduling recurring timer turns.
+
+## Rules
+
+- Run `wfg` directly without piping stdout into `tail`, `head`, or `grep`: `wfg` stays silent while waiting, writes one structured verdict line on completion, and signals the outcome through its exit code.
+- Pass `--json` when a script or downstream step reads fields (`verdict`, `head_sha`, `failing_checks`, `unresolved_threads`, `cursor`, `url`).
+- For background tasks in your coding harness, launch `wfg` as a single blocking foreground command inside a background task so its exit wakes your session once.
+- When monitoring ongoing repository or multi-PR activity (`wfg watch`), keep `--window 5m` (or `1m` / `15m`) with `--exit-on-batch` and re-arm using `--since <next_cursor>` rather than `--realtime`, unless immediate per-webhook wakes are explicitly required.
+- Run `wfg docs` (or `wfg docs <topic>`) to read full offline CLI and event reference pages without fetching external URLs.
+
+## Common waits
+
+- Pull request merge-readiness (checks + commit statuses + zero unresolved threads + non-conflicting):
+  `wfg pr <number> ready --timeout 1h`
+- Pull request CI only (ignore specific non-blocking gates):
+  `wfg pr <number> ci --ignore "Gate: *" --timeout 45m`
+- Specific workflow run or latest run for a commit SHA:
+  `wfg run <run-id> --timeout 45m`
+  `wfg run --workflow ci.yml --sha <commit-sha> --timeout 45m`
+- New review or comment since a cursor or timestamp:
+  `wfg pr <number> review --timeout 1h`
+  `wfg pr <number> comment --since <iso-or-seq> --exclude-author <login>`
+- Merge-queue outcome (merged or ejected with reason):
+  `wfg pr <number> queue --timeout 2h`
+- Coalesced continuous watch batch:
+  `wfg watch --repo <owner/name> --window 5m --exit-on-batch`
+
+## Exit codes
+
+- `0` — target condition satisfied (or non-empty watch batch ready)
+- `1` — terminal negative verdict (`CI_FAILED`, `EJECTED`, `CLOSED_UNMERGED`)
+- `2` — invalid arguments or target not found
+- `3` — blocked (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`)
+- `4` — `--timeout` reached before terminal state
+- `5` — pinned `head_sha` superseded by a newer push
+- `6` — authentication or Gateway connection unavailable

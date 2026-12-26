@@ -1,0 +1,32 @@
+# wait-for-git (`wfg`)
+
+`wait-for-git` replaces GitHub API polling loops with webhook-driven push notifications, server-side GitHub state reconciliation, and inference-safe digest windows for AI coding agents and developers.
+
+Use the terms defined in [GLOSSARY.md](GLOSSARY.md) across code, CLI flags, tests, and documentation. Record durable architectural rules in [DECISIONS.md](DECISIONS.md).
+
+## Non-negotiable constraints
+
+- Write zero `any` types and zero `as` typecasts in TypeScript. Validate external payloads (`unknown`) with runtime schemas (`zod`) at every trust boundary.
+- Add, update, or remove dependencies exclusively through the package manager CLI (`pnpm` for TypeScript workspaces, `cargo` for Rust crates). Edit `package.json` or `Cargo.toml` by hand only for fields the CLI cannot write, then re-lock with the CLI.
+- Run Wrangler through the workspace dependency (`pnpm --filter @wfg/gateway exec wrangler ...` or `pnpm --filter @wfg/site exec wrangler ...`), never via `npx`, `pnpx`, or `bunx`.
+- Keep `workers_dev` and `preview_urls` set to `false` in every Wrangler and OpenTofu configuration.
+- Update the route table in `gateway/src/routes.ts` and the OpenTofu WAF allowlist together whenever adding or changing an HTTP endpoint; CI enforces exact route-to-WAF parity so unknown paths drop at the Cloudflare edge before invoking metered Workers.
+- Never store repository source code or raw user OAuth tokens (`ghu_...`) in RepoHub SQLite or logs. Hash `wfg_` Machine Keys with SHA-256 before storage.
+- Keep CLI stdout quiet during waits: emit progress diagnostics only on stderr when requested, and write exactly one structured verdict or digest record to stdout on completion.
+
+## Workspace checks
+
+Run the check suite of every directory your change touches before committing:
+
+- `protocol/`: `pnpm --filter @wfg/protocol run check`
+- `gateway/`: `pnpm --filter @wfg/gateway run check`
+- `site/`: `pnpm --filter @wfg/site run check`
+- `cli/`: `cargo fmt --manifest-path cli/Cargo.toml --all -- --check && cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets -- -D warnings && cargo test --manifest-path cli/Cargo.toml --workspace`
+- `infra/`: `tofu -chdir=infra fmt -check -recursive` (plus `tofu -chdir=infra validate` after `init -backend=false`)
+
+## Workflow
+
+- Cut one branch per concern from `main` and open a pull request against `main`.
+- Merge `origin/main` to resolve conflicts on a pushed branch; never force push.
+- Push over HTTPS only. Use `git fetch` and `git rebase origin/main` rather than `git pull`.
+- Have a fresh-context reviewer inspect documentation edits against [GLOSSARY.md](GLOSSARY.md), [DECISIONS.md](DECISIONS.md), and the implementation before merging.
