@@ -11,12 +11,17 @@ resource "cloudflare_workers_script" "gateway" {
       name       = "REPO_HUB"
       type       = "durable_object_namespace"
       class_name = "RepoHubDO"
+    },
+    {
+      name       = "CONTROL_PLANE"
+      type       = "durable_object_namespace"
+      class_name = "ControlPlaneDO"
     }
   ]
 
   migrations = {
     new_tag            = "v1"
-    new_sqlite_classes = ["RepoHubDO"]
+    new_sqlite_classes = ["RepoHubDO", "ControlPlaneDO"]
   }
 }
 

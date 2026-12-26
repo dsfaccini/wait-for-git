@@ -175,7 +175,7 @@ function extractResourcesByType(source: string, resourceType: string): Map<strin
 }
 
 describe("Wrangler and OpenTofu Worker invariants", () => {
-  it("keeps workers_dev and preview_urls disabled with SQLite RepoHubDO in gateway/wrangler.jsonc", () => {
+  it("keeps workers_dev and preview_urls disabled with SQLite RepoHubDO and ControlPlaneDO in gateway/wrangler.jsonc", () => {
     const parsed = GatewayWranglerSchema.parse(
       parseJsonc(resolve(REPO_ROOT, "gateway/wrangler.jsonc")),
     );
@@ -185,8 +185,17 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
       name: "REPO_HUB",
       class_name: "RepoHubDO",
     });
+    expect(parsed.durable_objects.bindings).toContainEqual({
+      name: "CONTROL_PLANE",
+      class_name: "ControlPlaneDO",
+    });
     expect(
       parsed.migrations.some((migration) => migration.new_sqlite_classes?.includes("RepoHubDO")),
+    ).toBe(true);
+    expect(
+      parsed.migrations.some((migration) =>
+        migration.new_sqlite_classes?.includes("ControlPlaneDO"),
+      ),
     ).toBe(true);
   });
 
@@ -244,7 +253,13 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(gatewayBody).toBeDefined();
     expect(gatewayBody).toMatch(/\bcontent_file\s*=/);
     expect(gatewayBody).toMatch(/\bcontent_sha256\s*=/);
-    expect(gatewayBody).toMatch(/new_sqlite_classes\s*=\s*\[\s*"RepoHubDO"\s*\]/);
+    expect(gatewayBody).toMatch(/\bname\s*=\s*"REPO_HUB"/);
+    expect(gatewayBody).toMatch(/\bclass_name\s*=\s*"RepoHubDO"/);
+    expect(gatewayBody).toMatch(/\bname\s*=\s*"CONTROL_PLANE"/);
+    expect(gatewayBody).toMatch(/\bclass_name\s*=\s*"ControlPlaneDO"/);
+    expect(gatewayBody).toMatch(
+      /new_sqlite_classes\s*=\s*\[\s*"RepoHubDO"\s*,\s*"ControlPlaneDO"\s*\]/,
+    );
 
     const adminBody = scripts.get("admin");
     expect(adminBody).toBeDefined();

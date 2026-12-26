@@ -1,3 +1,6 @@
+/// <reference types="node" />
+
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
@@ -6,7 +9,7 @@ import {
   mintMachineKey,
   type GitHubAuthClient,
 } from "./auth/index.js";
-import type { HibernatableSocketLike, SocketAttachment } from "./do/index.js";
+import type { HibernatableSocketLike, SocketAttachment, SqlParam, SqlRow } from "./do/index.js";
 import {
   InMemoryOAuthChallengeStore,
   InMemoryRelayChallengeStore,
@@ -16,7 +19,8 @@ import {
   RepoInstallationRegistry,
   createGatewayHandler,
 } from "./hub-runtime.js";
-import worker, { RepoHubDO } from "./index.js";
+import worker, { ControlPlaneDO, RepoHubDO, buildRelayTargetId, createWorkerFetch } from "./index.js";
+import { RemoteControlPlaneClient } from "./registry/index.js";
 import { GATEWAY_ROUTES } from "./routes.js";
 import { normalizeGitHubWebhook } from "./webhooks/index.js";
 
@@ -820,5 +824,472 @@ describe("@wfg/gateway trunk routing", () => {
     });
     const res = await doInstance.fetch(new Request("https://repo-hub.internal/unknown-path"));
     expect(res.status).toBe(404);
+  });
+
+  it("persists keys, installations, OAuth single-use consume, relay targets, quota cap, and circuit breaker across Worker/DO restarts", async () => {
+    const db = new DatabaseSync(":memory:");
+    let txDepth = 0;
+
+    const toParam = (value: unknown): SqlParam => {
+      if (value === null || typeof value === "string" || typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      if (value instanceof Uint8Array) {
+        const buf = new ArrayBuffer(value.byteLength);
+        new Uint8Array(buf).set(value);
+        return buf;
+      }
+      if (value instanceof ArrayBuffer) {
+        return value;
+      }
+      return null;
+    };
+
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((item) =>
+        item instanceof ArrayBuffer ? new Uint8Array(item) : item,
+      );
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (typeof raw === "object" && raw !== null) {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value: toParam(v),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const createControlPlane = () =>
+      new ControlPlaneDO(
+        {
+          storage: {
+            sql: {
+              exec: (query: string, ...bindings: readonly SqlParam[]) => ({
+                toArray: () => execRows(query, ...bindings),
+              }),
+            },
+            transactionSync: <T>(fn: () => T): T => {
+              const isOuter = txDepth === 0;
+              const sp = `sp_${String(txDepth)}`;
+              db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+              txDepth += 1;
+              try {
+                const out = fn();
+                txDepth -= 1;
+                db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+                return out;
+              } catch (err: unknown) {
+                txDepth -= 1;
+                db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+                throw err;
+              }
+            },
+          },
+        },
+        {},
+      );
+
+    const makeRepoHubBinding = () => ({
+      getByName: () => ({
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = new Request(input, init);
+          const u = new URL(req.url);
+          if (u.pathname === "/internal/webhook") {
+            return Response.json({ seq: 1, cursor: "seq_1", deduplicated: false });
+          }
+          return Response.json({
+            repo: "acme/app",
+            seq: 1,
+            cursor: "seq_1",
+            stateSummary: {
+              lastSeq: 1,
+              pullRequests: 0,
+              issues: 0,
+              checkRuns: 0,
+              workflowRuns: 0,
+              commitStatuses: 1,
+              deployments: 0,
+              pendingDeployments: 0,
+              releases: 0,
+              advisories: 0,
+            },
+          });
+        },
+      }),
+    });
+
+    const cp1 = createControlPlane();
+    const cpClient1 = new RemoteControlPlaneClient({
+      fetch: (input, init) => cp1.fetch(new Request(input, init)),
+    });
+
+    const seededKey = await mintMachineKey({
+      ownerUserId: 42,
+      ownerLogin: "octocat",
+      allowedInstallations: [101],
+      allowedRepos: ["acme/app"],
+      label: "persisted",
+    });
+    await cpClient1.put(seededKey.record);
+    await cpClient1.record("acme/app", 101);
+
+    // Atomic single-use OAuth callback replay fails closed through ControlPlaneDO.
+    const fixedNow = Date.parse("2026-12-26T12:00:00.000Z");
+    const oauthChallenge = await createOAuthLoginChallenge({ nowMs: fixedNow, ttlMs: 60_000 });
+    await cpClient1.set("sess_cp_1", oauthChallenge, fixedNow);
+
+    let challengeToken = "";
+    const relayCalls: { readonly headers: Headers; readonly body: string }[] = [];
+    let relayResponseStatus = 200;
+
+    const worker1 = createWorkerFetch({
+      nowMs: () => fixedNow,
+      relayFetchImpl: async (input, init) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl.includes("/.well-known/wfg-challenge")) {
+          return new Response(challengeToken, { status: 200 });
+        }
+        const headers = new Headers(init?.headers);
+        const bodyText =
+          init?.body instanceof Uint8Array
+            ? new TextDecoder().decode(init.body)
+            : typeof init?.body === "string"
+              ? init.body
+              : "";
+        relayCalls.push({ headers, body: bodyText });
+        return new Response("ok", { status: relayResponseStatus });
+      },
+    });
+
+    const env1 = {
+      REPO_HUB: makeRepoHubBinding(),
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => cp1.fetch(new Request(input, init)),
+        }),
+      },
+      GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      RELAY_SIGNING_SECRET: "relay-hmac-secret-xyz",
+      RELAY_DEFAULT_MONTHLY_LIMIT: "6",
+    };
+
+    const callbackResults = await Promise.all([
+      worker1(
+        new Request(
+          `https://api.waitforgit.dev/v1/auth/github/callback?code=c1&state=${encodeURIComponent(oauthChallenge.state)}`,
+          { headers: { Cookie: `${OAUTH_SESSION_COOKIE_NAME}=sess_cp_1` } },
+        ),
+        env1,
+      ),
+      worker1(
+        new Request(
+          `https://api.waitforgit.dev/v1/auth/github/callback?code=c1&state=${encodeURIComponent(oauthChallenge.state)}`,
+          { headers: { Cookie: `${OAUTH_SESSION_COOKIE_NAME}=sess_cp_1` } },
+        ),
+        env1,
+      ),
+    ]);
+    expect(callbackResults.filter((r) => r.status === 200).length).toBe(1);
+    expect(callbackResults.filter((r) => r.status === 400).length).toBe(1);
+
+    // Mint a second key and verify a relay domain in isolate 1.
+    const mintRes = await worker1(
+      new Request("https://api.waitforgit.dev/v1/keys", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${seededKey.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ label: "child-key", repos: ["acme/app"] }),
+      }),
+      env1,
+    );
+    expect(mintRes.status).toBe(201);
+    const childToken = z.object({ token: z.string() }).parse(await mintRes.json()).token;
+
+    const issueRes = await worker1(
+      new Request("https://api.waitforgit.dev/v1/relay/verify", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${childToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "challenge", targetUrl: "https://relay.example.org/hook" }),
+      }),
+      env1,
+    );
+    expect(issueRes.status).toBe(201);
+    challengeToken = z.object({ challengeToken: z.string() }).parse(await issueRes.json()).challengeToken;
+
+    const verifyRes = await worker1(
+      new Request("https://api.waitforgit.dev/v1/relay/verify", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${childToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ targetUrl: "https://relay.example.org/hook", repo: "acme/app" }),
+      }),
+      env1,
+    );
+    expect(verifyRes.status).toBe(200);
+
+    // Simulate full Worker + ControlPlaneDO restart over the same SQLite DB.
+    const cp2 = createControlPlane();
+    const worker2 = createWorkerFetch({
+      nowMs: () => fixedNow + 1000,
+      relayFetchImpl: async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        const bodyText =
+          init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        relayCalls.push({ headers, body: bodyText });
+        return new Response("resp", { status: relayResponseStatus });
+      },
+    });
+    const env2 = {
+      ...env1,
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => cp2.fetch(new Request(input, init)),
+        }),
+      },
+    };
+
+    // Child key still authenticates after restart.
+    expect(
+      (
+        await worker2(
+          new Request("https://api.waitforgit.dev/v1/state?repo=acme/app", {
+            headers: { Authorization: `Bearer ${childToken}` },
+          }),
+          env2,
+        )
+      ).status,
+    ).toBe(200);
+
+    const sendStatusWebhook = async (deliveryId: string, instId: number) => {
+      const payload = JSON.stringify({
+        installation: { id: instId },
+        repository: { full_name: "acme/app" },
+        sha: SHA_A,
+        context: "ci/relay",
+        state: "success",
+      });
+      const sig = await signGitHubBody(WEBHOOK_SECRET, payload);
+      return worker2(
+        new Request("https://api.waitforgit.dev/webhooks/github", {
+          method: "POST",
+          headers: {
+            "X-GitHub-Event": "status",
+            "X-GitHub-Delivery": deliveryId,
+            "X-Hub-Signature-256": sig,
+          },
+          body: payload,
+        }),
+        env2,
+      );
+    };
+
+    // First webhook delivers via Official App Relay with HMAC headers.
+    expect((await sendStatusWebhook("del-relay-1", 101)).status).toBe(202);
+    expect(relayCalls.length).toBe(1);
+    expect(relayCalls[0]?.headers.get("X-Wfg-Relay-Signature")).toMatch(/^sha256=[0-9a-f]{64}$/);
+    expect(relayCalls[0]?.headers.get("X-Wfg-Relay-Timestamp")).toBeTruthy();
+
+    // 5 consecutive 500s open the durable circuit breaker.
+    relayResponseStatus = 500;
+    for (let i = 2; i <= 6; i += 1) {
+      expect((await sendStatusWebhook(`del-relay-${String(i)}`, 101)).status).toBe(202);
+    }
+    expect(relayCalls.length).toBe(6);
+
+    // 7th webhook is blocked by open circuit (and would also hit quota cap 6).
+    const cp3 = createControlPlane();
+    const env3 = {
+      ...env2,
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => cp3.fetch(new Request(input, init)),
+        }),
+      },
+    };
+    const payload7 = JSON.stringify({
+      installation: { id: 202 },
+      repository: { full_name: "acme/app" },
+      sha: SHA_A,
+      context: "ci/migrated",
+      state: "success",
+    });
+    const sig7 = await signGitHubBody(WEBHOOK_SECRET, payload7);
+    expect(
+      (
+        await worker2(
+          new Request("https://api.waitforgit.dev/webhooks/github", {
+            method: "POST",
+            headers: {
+              "X-GitHub-Event": "status",
+              "X-GitHub-Delivery": "del-relay-7",
+              "X-Hub-Signature-256": sig7,
+            },
+            body: payload7,
+          }),
+          env3,
+        )
+      ).status,
+    ).toBe(202);
+    expect(relayCalls.length).toBe(6);
+
+    // Authoritative installation overwrite persisted to 202, denying old key scoped to 101.
+    expect(
+      (
+        await worker2(
+          new Request("https://api.waitforgit.dev/v1/state?repo=acme/app", {
+            headers: { Authorization: `Bearer ${seededKey.token}` },
+          }),
+          env3,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Repo-restricted key cannot escalate to installation-only relay binding.
+    const escalateRelay = await worker2(
+      new Request("https://api.waitforgit.dev/v1/relay/verify", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${childToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          targetUrl: "https://relay.example.org/hook",
+          installationId: 101,
+        }),
+      }),
+      env3,
+    );
+    expect(escalateRelay.status).toBe(403);
+
+    // Omitted scope after repo migration fails closed with 403.
+    const staleOmittedScope = await worker2(
+      new Request("https://api.waitforgit.dev/v1/relay/verify", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${childToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ targetUrl: "https://relay.example.org/hook" }),
+      }),
+      env3,
+    );
+    expect(staleOmittedScope.status).toBe(403);
+
+    // Repo-scoped relay binding created before migration retained installationId pin 101.
+    const cpClient3 = new RemoteControlPlaneClient({
+      fetch: (input, init) => cp3.fetch(new Request(input, init)),
+    });
+    const boundTargets = await cpClient3.listRelayTargetsByOwner(42);
+    expect(boundTargets.length).toBe(1);
+    expect(boundTargets[0]?.repo).toBe("acme/app");
+    expect(boundTargets[0]?.installationId).toBe(101);
+    expect(
+      await cpClient3.lookupRelayTargets({ repo: "acme/app", installationId: 202 }),
+    ).toEqual([]);
+
+    // Secret-bearing label on POST /v1/keys returns 400.
+    const secretLabelRes = await worker2(
+      new Request("https://api.waitforgit.dev/v1/keys", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${seededKey.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ label: "bad ghu_1234567890abcdef" }),
+      }),
+      env3,
+    );
+    expect(secretLabelRes.status).toBe(400);
+
+    // buildRelayTargetId produces fixed-length safe IDs for 200-char repos and IPv6 hosts.
+    const longRepo = `${"a".repeat(99)}/${"b".repeat(100)}`;
+    const idLong = await buildRelayTargetId(42, "relay.example.org", longRepo, 101);
+    const idIpv6 = await buildRelayTargetId(42, "2001:db8::1", "acme/app", 101);
+    expect(idLong).toMatch(/^relay_[0-9a-f]{64}$/);
+    expect(idIpv6).toMatch(/^relay_[0-9a-f]{64}$/);
+    expect(idLong.length).toBeLessThan(256);
+
+    db.close();
+  });
+
+  it("returns 429 key_limit_exceeded on POST /v1/auth/exchange when owner cap is reached", async () => {
+    const keyStore = new InMemoryMachineKeyStore();
+    const { handler } = createTestHarness();
+    const limitedKeyStore = {
+      put: async () => {
+        const err = new Error("limit reached");
+        Object.defineProperty(err, "code", { value: "key_limit_exceeded" });
+        throw err;
+      },
+      findByHash: (h: string) => keyStore.findByHash(h),
+      listByOwner: (o: number) => keyStore.listByOwner(o),
+      revoke: (id: string, o: number, at: string) => keyStore.revoke(id, o, at),
+      touchLastUsed: (id: string, at: string) => keyStore.touchLastUsed(id, at),
+    };
+    const exchangeHandler = createGatewayHandler({
+      keyStore: limitedKeyStore,
+      installationRegistry: new RepoInstallationRegistry(),
+      github: {
+        getAuthenticatedUser: async () => ({ id: 42, login: "octocat" }),
+        listUserInstallations: async () => ({
+          total_count: 1,
+          installations: [{ id: 101 }],
+        }),
+        listInstallationRepositories: async () => ({
+          total_count: 1,
+          repositories: [{ id: 1, full_name: "acme/app" }],
+        }),
+      },
+      dispatchWebhook: async () => ({ seq: 1, cursor: "seq_1", deduplicated: false }),
+      queryRepoState: async (repo) => ({
+        repo,
+        seq: 0,
+        cursor: "seq_0",
+        stateSummary: {
+          lastSeq: 0,
+          pullRequests: 0,
+          issues: 0,
+          checkRuns: 0,
+          workflowRuns: 0,
+          commitStatuses: 0,
+          deployments: 0,
+          pendingDeployments: 0,
+          releases: 0,
+          advisories: 0,
+        },
+      }),
+      handleWebSocketUpgrade: async () => new Response(null, { status: 204 }),
+    });
+    const res = await exchangeHandler(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_valid_test_token_123456" }),
+      }),
+    );
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ error: "key_limit_exceeded" });
+    expect(handler).toBeDefined();
   });
 });

@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   GitHubInstallationReposResponseSchema,
   canSubscribeRepo,
+  constantTimeEqual,
   handleAuthExchange,
   mintMachineKey,
   normalizeRepoSlug,
@@ -84,6 +85,8 @@ const RelayVerifyBodySchema = z.union([
     .object({
       action: z.literal("verify").optional(),
       targetUrl: z.string().trim().min(1).max(2048),
+      repo: z.string().trim().min(3).max(200).optional(),
+      installationId: z.number().int().positive().optional(),
     })
     .strict(),
 ]);
@@ -263,6 +266,11 @@ export class RepoInstallationRegistry {
   }
 }
 
+export interface AsyncRepoInstallationStore {
+  record(repo: string, installationId: number): Promise<void> | void;
+  getAll(repo: string): Promise<readonly number[]> | readonly number[];
+}
+
 export function authorizeMachineKeyRepo(
   record: MachineKeyRecord,
   repo: string,
@@ -281,9 +289,29 @@ export function authorizeMachineKeyRepo(
   );
 }
 
+async function authorizeMachineKeyRepoAsync(
+  record: MachineKeyRecord,
+  repo: string,
+  store: AsyncRepoInstallationStore,
+): Promise<boolean> {
+  const normalized = normalizeRepoSlug(repo);
+  if (normalized === null) {
+    return false;
+  }
+  const knownInstallations = await store.getAll(normalized);
+  if (knownInstallations.length === 0) {
+    return canSubscribeRepo(record, { repo: normalized });
+  }
+  return knownInstallations.some((installationId) =>
+    canSubscribeRepo(record, { repo: normalized, installationId }),
+  );
+}
+
 export interface OAuthChallengeStore {
-  get(sessionId: string): Promise<OAuthLoginChallenge | null>;
+  set?(sessionId: string, challenge: OAuthLoginChallenge): Promise<void> | void;
+  get(sessionId: string, nowMs?: number): Promise<OAuthLoginChallenge | null>;
   delete(sessionId: string): Promise<void>;
+  consume?(sessionId: string, nowMs: number): Promise<OAuthLoginChallenge | null>;
 }
 
 export class InMemoryOAuthChallengeStore implements OAuthChallengeStore {
@@ -293,8 +321,28 @@ export class InMemoryOAuthChallengeStore implements OAuthChallengeStore {
     this.challenges.set(sessionId, challenge);
   }
 
-  public async get(sessionId: string): Promise<OAuthLoginChallenge | null> {
-    return this.challenges.get(sessionId) ?? null;
+  public async get(sessionId: string, nowMs?: number): Promise<OAuthLoginChallenge | null> {
+    const entry = this.challenges.get(sessionId);
+    if (entry === undefined) {
+      return null;
+    }
+    if (nowMs !== undefined && nowMs >= entry.expiresAtMs) {
+      this.challenges.delete(sessionId);
+      return null;
+    }
+    return entry;
+  }
+
+  public async consume(sessionId: string, nowMs: number): Promise<OAuthLoginChallenge | null> {
+    const entry = this.challenges.get(sessionId);
+    if (entry === undefined) {
+      return null;
+    }
+    this.challenges.delete(sessionId);
+    if (nowMs >= entry.expiresAtMs) {
+      return null;
+    }
+    return entry;
   }
 
   public async delete(sessionId: string): Promise<void> {
@@ -309,22 +357,35 @@ export interface StoredRelayChallenge {
 }
 
 export interface RelayChallengeStore {
-  set(ownerUserId: number, host: string, challenge: StoredRelayChallenge): Promise<void>;
+  set(
+    ownerUserId: number,
+    host: string,
+    challenge: StoredRelayChallenge,
+    nowMs?: number,
+  ): Promise<void>;
   get(ownerUserId: number, host: string, nowMs: number): Promise<StoredRelayChallenge | null>;
   delete(ownerUserId: number, host: string): Promise<void>;
+  consume?(ownerUserId: number, host: string, nowMs: number): Promise<StoredRelayChallenge | null>;
+  consumeMatching?(
+    ownerUserId: number,
+    host: string,
+    expectedToken: string,
+    nowMs: number,
+  ): Promise<boolean>;
 }
 
 export class InMemoryRelayChallengeStore implements RelayChallengeStore {
   private readonly challenges = new Map<string, StoredRelayChallenge>();
 
   private makeKey(ownerUserId: number, host: string): string {
-    return `${String(ownerUserId)}\0${host.trim().toLowerCase()}`;
+    return `${String(ownerUserId)}\0${host.trim().toLowerCase().replace(/\.+$/, "")}`;
   }
 
   public async set(
     ownerUserId: number,
     host: string,
     challenge: StoredRelayChallenge,
+    _nowMs?: number,
   ): Promise<void> {
     this.challenges.set(this.makeKey(ownerUserId, host), challenge);
   }
@@ -344,6 +405,45 @@ export class InMemoryRelayChallengeStore implements RelayChallengeStore {
       return null;
     }
     return entry;
+  }
+
+  public async consume(
+    ownerUserId: number,
+    host: string,
+    nowMs: number,
+  ): Promise<StoredRelayChallenge | null> {
+    const key = this.makeKey(ownerUserId, host);
+    const entry = this.challenges.get(key);
+    if (entry === undefined) {
+      return null;
+    }
+    this.challenges.delete(key);
+    if (nowMs >= entry.expiresAtMs) {
+      return null;
+    }
+    return entry;
+  }
+
+  public async consumeMatching(
+    ownerUserId: number,
+    host: string,
+    expectedToken: string,
+    nowMs: number,
+  ): Promise<boolean> {
+    const key = this.makeKey(ownerUserId, host);
+    const entry = this.challenges.get(key);
+    if (entry === undefined) {
+      return false;
+    }
+    if (nowMs >= entry.expiresAtMs) {
+      this.challenges.delete(key);
+      return false;
+    }
+    if (!constantTimeEqual(entry.token, expectedToken)) {
+      return false;
+    }
+    this.challenges.delete(key);
+    return true;
   }
 
   public async delete(ownerUserId: number, host: string): Promise<void> {
@@ -411,10 +511,26 @@ export function toHubIncomingEvent(record: NormalizedWebhookRecord): Record<stri
   return incomingEvent;
 }
 
+export interface ResolvedRelayScope {
+  readonly repo?: string;
+  readonly installationId?: number;
+}
+
+export interface RelayVerifiedContext {
+  readonly record: MachineKeyRecord;
+  readonly host: string;
+  readonly targetUrl: string;
+  readonly repo?: string;
+  readonly installationId?: number;
+  readonly resolvedScopes: readonly ResolvedRelayScope[];
+  readonly nowIso: string;
+}
+
 export interface GatewayRuntimeDeps {
   readonly webhookSecret?: string;
   readonly keyStore: MachineKeyStore;
   readonly installationRegistry: RepoInstallationRegistry;
+  readonly installationStore?: AsyncRepoInstallationStore;
   readonly github?: GitHubAuthClient;
   readonly oauthChallenges?: OAuthChallengeStore;
   readonly relayChallenges?: RelayChallengeStore;
@@ -422,6 +538,7 @@ export interface GatewayRuntimeDeps {
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
   readonly onKeyRevoked?: (keyId: string) => void | Promise<void>;
+  readonly onRelayVerified?: (ctx: RelayVerifiedContext) => Promise<void> | void;
   readonly onWebhookRelay?: (ctx: WebhookRelayContext) => Promise<void>;
   readonly dispatchWebhook: (
     repo: string,
@@ -463,6 +580,8 @@ function mapVerificationFailure(code: string): { readonly status: number; readon
 export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Request) => Promise<Response> {
   const nowMsFn = deps.nowMs ?? (() => Date.now());
   const maxWebhookBytes = deps.maxWebhookPayloadBytes ?? DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES;
+  const installationStore: AsyncRepoInstallationStore =
+    deps.installationStore ?? deps.installationRegistry;
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -550,7 +669,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         }
 
         if (installationId !== undefined) {
-          deps.installationRegistry.record(repo, installationId);
+          await installationStore.record(repo, installationId);
         }
 
         const dispatched = await deps.dispatchWebhook(
@@ -602,7 +721,10 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         if (sessionId === null) {
           return jsonNoStore({ error: "missing_oauth_session" }, 400);
         }
-        const challenge = await deps.oauthChallenges.get(sessionId);
+        const challenge =
+          deps.oauthChallenges.consume !== undefined
+            ? await deps.oauthChallenges.consume(sessionId, nowMs)
+            : await deps.oauthChallenges.get(sessionId, nowMs);
         if (challenge === null) {
           return jsonNoStore({ error: "invalid_state" }, 400);
         }
@@ -611,7 +733,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           receivedState: state,
           nowMs,
         });
-        await deps.oauthChallenges.delete(sessionId);
+        if (deps.oauthChallenges.consume === undefined) {
+          await deps.oauthChallenges.delete(sessionId);
+        }
         const clearCookie = buildOAuthSessionCookie("", 0);
         if (!checked.ok) {
           return jsonNoStore({ error: checked.reason }, 400, { "Set-Cookie": clearCookie });
@@ -643,14 +767,35 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           },
         };
 
-        const response = await handleAuthExchange(request, {
-          github: trackingGithub,
-          store: deps.keyStore,
-          nowIso,
-        });
+        let response: Response;
+        try {
+          response = await handleAuthExchange(request, {
+            github: trackingGithub,
+            store: deps.keyStore,
+            nowIso,
+          });
+        } catch (error: unknown) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "key_limit_exceeded"
+          ) {
+            return jsonNoStore({ error: "key_limit_exceeded" }, 429);
+          }
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "custody_violation"
+          ) {
+            return jsonNoStore({ error: "invalid_request" }, 400);
+          }
+          throw error;
+        }
         if (response.status === 201) {
           for (const mapping of candidateMappings) {
-            deps.installationRegistry.record(mapping.repo, mapping.installationId);
+            await installationStore.record(mapping.repo, mapping.installationId);
           }
         }
         return response;
@@ -722,7 +867,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             }
             const uniqueRepos = Array.from(new Set(normalizedRepos));
             for (const repo of uniqueRepos) {
-              if (!authorizeMachineKeyRepo(auth.record, repo, deps.installationRegistry)) {
+              if (!(await authorizeMachineKeyRepoAsync(auth.record, repo, installationStore))) {
                 return jsonNoStore({ error: "repo_scope_denied" }, 403);
               }
             }
@@ -743,7 +888,27 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             label: parsed.data.label,
             nowIso,
           });
-          await deps.keyStore.put(minted.record);
+          try {
+            await deps.keyStore.put(minted.record);
+          } catch (error: unknown) {
+            if (
+              typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              error.code === "key_limit_exceeded"
+            ) {
+              return jsonNoStore({ error: "key_limit_exceeded" }, 429);
+            }
+            if (
+              typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              error.code === "custody_violation"
+            ) {
+              return jsonNoStore({ error: "invalid_request" }, 400);
+            }
+            throw error;
+          }
 
           return jsonNoStore(
             {
@@ -834,11 +999,28 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           const challengeToken = generateChallengeToken();
           const ttlMs = deps.relayChallengeTtlMs ?? DEFAULT_RELAY_CHALLENGE_TTL_MS;
           const expiresAtMs = nowMs + ttlMs;
-          await deps.relayChallenges.set(auth.record.ownerUserId, built.host, {
-            token: challengeToken,
-            host: built.host,
-            expiresAtMs,
-          });
+          try {
+            await deps.relayChallenges.set(
+              auth.record.ownerUserId,
+              built.host,
+              {
+                token: challengeToken,
+                host: built.host,
+                expiresAtMs,
+              },
+              nowMs,
+            );
+          } catch (error: unknown) {
+            if (
+              typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              error.code === "relay_challenge_limit_exceeded"
+            ) {
+              return jsonNoStore({ error: "relay_challenge_limit_exceeded" }, 429);
+            }
+            throw error;
+          }
           return jsonNoStore(
             {
               challengeToken,
@@ -848,6 +1030,89 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             },
             201,
           );
+        }
+
+        let verifiedRepo: string | undefined;
+        let verifiedInstallationId: number | undefined = parsed.data.installationId;
+        const resolvedScopes: ResolvedRelayScope[] = [];
+
+        if (parsed.data.repo === undefined && parsed.data.installationId !== undefined) {
+          if (auth.record.allowedRepos.length > 0) {
+            return jsonNoStore({ error: "repo_scope_denied" }, 403);
+          }
+          if (!auth.record.allowedInstallations.includes(parsed.data.installationId)) {
+            return jsonNoStore({ error: "installation_scope_denied" }, 403);
+          }
+          resolvedScopes.push({ installationId: parsed.data.installationId });
+        } else if (parsed.data.repo !== undefined) {
+          const normalized = normalizeRepoSlug(parsed.data.repo);
+          if (normalized === null) {
+            return jsonNoStore({ error: "invalid_repo_format" }, 400);
+          }
+          if (!(await authorizeMachineKeyRepoAsync(auth.record, normalized, installationStore))) {
+            return jsonNoStore({ error: "repo_scope_denied" }, 403);
+          }
+          verifiedRepo = normalized;
+          const knownInstallations = await installationStore.getAll(normalized);
+          if (parsed.data.installationId !== undefined) {
+            if (!auth.record.allowedInstallations.includes(parsed.data.installationId)) {
+              return jsonNoStore({ error: "installation_scope_denied" }, 403);
+            }
+            if (
+              knownInstallations.length > 0 &&
+              !knownInstallations.includes(parsed.data.installationId)
+            ) {
+              return jsonNoStore({ error: "installation_scope_denied" }, 403);
+            }
+            resolvedScopes.push({
+              repo: normalized,
+              installationId: parsed.data.installationId,
+            });
+          } else if (auth.record.allowedInstallations.length > 0) {
+            const matchedInstallation = knownInstallations.find((instId) =>
+              auth.record.allowedInstallations.includes(instId),
+            );
+            verifiedInstallationId = matchedInstallation;
+            resolvedScopes.push({
+              repo: normalized,
+              ...(matchedInstallation !== undefined ? { installationId: matchedInstallation } : {}),
+            });
+          } else {
+            resolvedScopes.push({ repo: normalized });
+          }
+        } else if (auth.record.allowedRepos.length > 0) {
+          for (const candidateRepo of auth.record.allowedRepos) {
+            const normalized = normalizeRepoSlug(candidateRepo);
+            if (normalized === null) {
+              continue;
+            }
+            if (!(await authorizeMachineKeyRepoAsync(auth.record, normalized, installationStore))) {
+              continue;
+            }
+            if (auth.record.allowedInstallations.length > 0) {
+              const knownInstallations = await installationStore.getAll(normalized);
+              const matchedInstallation = knownInstallations.find((instId) =>
+                auth.record.allowedInstallations.includes(instId),
+              );
+              resolvedScopes.push({
+                repo: normalized,
+                ...(matchedInstallation !== undefined
+                  ? { installationId: matchedInstallation }
+                  : {}),
+              });
+            } else {
+              resolvedScopes.push({ repo: normalized });
+            }
+          }
+          if (resolvedScopes.length === 0) {
+            return jsonNoStore({ error: "repo_scope_denied" }, 403);
+          }
+        } else if (auth.record.allowedInstallations.length > 0) {
+          for (const instId of auth.record.allowedInstallations) {
+            resolvedScopes.push({ installationId: instId });
+          }
+        } else {
+          return jsonNoStore({ error: "empty_scope" }, 403);
         }
 
         const storedChallenge = await deps.relayChallenges.get(
@@ -866,7 +1131,53 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           ...(deps.relaySsrfOptions !== undefined ? { ssrfOptions: deps.relaySsrfOptions } : {}),
         });
         if (result.verified) {
-          await deps.relayChallenges.delete(auth.record.ownerUserId, built.host);
+          const consumeNowMs = nowMsFn();
+          if (deps.relayChallenges.consumeMatching !== undefined) {
+            const consumed = await deps.relayChallenges.consumeMatching(
+              auth.record.ownerUserId,
+              built.host,
+              storedChallenge.token,
+              consumeNowMs,
+            );
+            if (!consumed) {
+              return jsonNoStore({ error: "challenge_not_found" }, 404);
+            }
+          } else {
+            await deps.relayChallenges.delete(auth.record.ownerUserId, built.host);
+          }
+          if (deps.onRelayVerified !== undefined) {
+            try {
+              await deps.onRelayVerified({
+                record: auth.record,
+                host: result.host,
+                targetUrl: parsed.data.targetUrl,
+                ...(verifiedRepo !== undefined ? { repo: verifiedRepo } : {}),
+                ...(verifiedInstallationId !== undefined
+                  ? { installationId: verifiedInstallationId }
+                  : {}),
+                resolvedScopes,
+                nowIso,
+              });
+            } catch (error: unknown) {
+              if (
+                typeof error === "object" &&
+                error !== null &&
+                "code" in error &&
+                error.code === "relay_target_limit_exceeded"
+              ) {
+                return jsonNoStore({ error: "relay_target_limit_exceeded" }, 429);
+              }
+              if (
+                typeof error === "object" &&
+                error !== null &&
+                "code" in error &&
+                error.code === "custody_violation"
+              ) {
+                return jsonNoStore({ error: "invalid_request" }, 400);
+              }
+              throw error;
+            }
+          }
           return jsonNoStore(result, 200);
         }
         return jsonNoStore(result, 422);
@@ -888,7 +1199,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           return jsonNoStore({ error: "invalid_repo" }, 400);
         }
 
-        if (!authorizeMachineKeyRepo(auth.record, repo, deps.installationRegistry)) {
+        if (!(await authorizeMachineKeyRepoAsync(auth.record, repo, installationStore))) {
           return jsonNoStore({ error: "repo_forbidden" }, 403);
         }
 

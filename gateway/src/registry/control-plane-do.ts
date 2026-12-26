@@ -1,0 +1,1382 @@
+import { z } from "zod";
+import {
+  MachineKeyRecordSchema,
+  OAuthLoginChallengeSchema,
+  normalizeRepoSlug,
+  type MachineKeyRecord,
+  type MachineKeyStore,
+  type OAuthLoginChallenge,
+} from "../auth/index.js";
+import type { SqlParam, SqlRow, SqlStorageAdapter } from "../do/index.js";
+import type {
+  AsyncRepoInstallationStore,
+  OAuthChallengeStore,
+  RelayChallengeStore,
+  StoredRelayChallenge,
+} from "../hub-runtime.js";
+import type { RepoHubStub } from "../index.js";
+import {
+  RelayCircuitBreaker,
+  forwardWebhookRelay,
+  validateRelayUrl,
+  type CircuitState,
+  type RelayForwardResult,
+  type RelayQuotaResult,
+  type RelayQuotaUsage,
+  type SsrfGuardOptions,
+} from "../relay/index.js";
+import {
+  CustodyViolationError,
+  DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER,
+  DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER,
+  DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
+  DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE,
+  MachineKeyLimitError,
+  RelayChallengeLimitError,
+  RelayTargetBindingSchema,
+  RelayTargetLimitError,
+  SqlMachineKeyStore,
+  SqlOAuthChallengeStore,
+  SqlRelayChallengeStore,
+  SqlRelayRegistry,
+  SqlRepoInstallationStore,
+  UpsertRelayTargetInputSchema,
+  isCustodyViolationError,
+  isMachineKeyLimitError,
+  isRelayChallengeLimitError,
+  isRelayTargetLimitError,
+  type RelayTargetBinding,
+  type UpsertRelayTargetInput,
+} from "./sql-stores.js";
+
+export const MAX_CONTROL_PLANE_BODY_BYTES = 256 * 1024;
+export const MAX_RELAY_TARGETS_PER_EVENT = 8;
+const REMOTE_INSTALL_BATCH_CHUNK_SIZE = 500;
+
+export interface ControlPlaneSqlLike {
+  exec(query: string, ...bindings: readonly SqlParam[]): { toArray(): SqlRow[] };
+}
+
+export interface ControlPlaneStorageLike {
+  readonly sql: ControlPlaneSqlLike;
+  transactionSync<T>(fn: () => T): T;
+}
+
+export interface ControlPlaneContextLike {
+  readonly storage: ControlPlaneStorageLike;
+}
+
+function adaptControlPlaneSql(
+  sqlLike: ControlPlaneSqlLike,
+  transactionSync: <T>(fn: () => T) => T,
+): SqlStorageAdapter {
+  return {
+    exec(query: string, ...bindings: readonly SqlParam[]): readonly SqlRow[] {
+      return sqlLike.exec(query, ...bindings).toArray();
+    },
+    transactionSync,
+  };
+}
+
+function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().replace(/\.+$/, "");
+}
+
+const StoredRelayChallengeSchema = z
+  .object({
+    token: z.string().min(1),
+    host: z.string().min(1),
+    expiresAtMs: z.number().int().positive(),
+  })
+  .strict();
+
+const CircuitStateSchema = z.enum(["closed", "open", "half_open"]);
+
+const CircuitCheckResultSchema = z.union([
+  z.object({ allowed: z.literal(true) }).strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      retryAfterMs: z.number().nonnegative(),
+    })
+    .strict(),
+]);
+
+const RelayQuotaUsageSchema = z
+  .object({
+    month: z.string().min(7).max(7),
+    used: z.number().int().nonnegative(),
+    resetAt: z.string().datetime(),
+  })
+  .strict();
+
+const RelayQuotaResultSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(true),
+      used: z.number().int().nonnegative(),
+      limit: z.number().int().positive(),
+      remaining: z.number().int().nonnegative(),
+      month: z.string().min(7).max(7),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      status: z.literal("quota_exceeded"),
+      used: z.number().int().nonnegative(),
+      limit: z.number().int().nonnegative(),
+      remaining: z.literal(0),
+      month: z.string().min(7).max(7),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+]);
+
+const OkResponseSchema = z.object({ ok: z.literal(true) }).strict();
+const RecordResponseSchema = z
+  .object({ record: MachineKeyRecordSchema.nullable() })
+  .strict();
+const KeysListResponseSchema = z
+  .object({ keys: z.array(MachineKeyRecordSchema) })
+  .strict();
+const OAuthChallengeResponseSchema = z
+  .object({ challenge: OAuthLoginChallengeSchema.nullable() })
+  .strict();
+const RelayChallengeResponseSchema = z
+  .object({ challenge: StoredRelayChallengeSchema.nullable() })
+  .strict();
+const ConsumedResponseSchema = z.object({ consumed: z.boolean() }).strict();
+const TargetResponseSchema = z
+  .object({ target: RelayTargetBindingSchema })
+  .strict();
+const NullableTargetResponseSchema = z
+  .object({ target: RelayTargetBindingSchema.nullable() })
+  .strict();
+const TargetsListResponseSchema = z
+  .object({ targets: z.array(RelayTargetBindingSchema) })
+  .strict();
+const CircuitStateResponseSchema = z
+  .object({ state: CircuitStateSchema })
+  .strict();
+const InstallationIdResponseSchema = z
+  .object({ installationId: z.number().int().positive().nullable() })
+  .strict();
+const InstallationsBatchResponseSchema = z
+  .object({
+    installations: z.record(z.string(), z.array(z.number().int().positive())),
+  })
+  .strict();
+
+const KeysPutRequestSchema = z
+  .object({ record: MachineKeyRecordSchema })
+  .strict();
+const KeysFindByHashRequestSchema = z
+  .object({ tokenHash: z.string().min(1).max(256) })
+  .strict();
+const OwnerRequestSchema = z
+  .object({ ownerUserId: z.number().int().positive() })
+  .strict();
+const KeysRevokeRequestSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    ownerUserId: z.number().int().positive(),
+    revokedAt: z.string().datetime(),
+  })
+  .strict();
+const KeysTouchRequestSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    lastUsedAt: z.string().datetime(),
+  })
+  .strict();
+
+const OAuthSetRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    challenge: OAuthLoginChallengeSchema,
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const OAuthSessionRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const RelayChallengeSetRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    host: z.string().min(1).max(255),
+    challenge: StoredRelayChallengeSchema,
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const RelayChallengeLookupRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    host: z.string().min(1).max(255),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+const RelayChallengeConsumeMatchingRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    host: z.string().min(1).max(255),
+    expectedToken: z.string().min(1).max(256),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+const RelayChallengeDeleteRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    host: z.string().min(1).max(255),
+  })
+  .strict();
+
+const RelayTargetsLookupRequestSchema = z
+  .object({
+    repo: z.string().min(1).max(200).optional(),
+    installationId: z.number().int().positive().optional(),
+  })
+  .strict();
+const RelayTargetsDisableRequestSchema = z
+  .object({
+    targetId: z.string().min(1).max(256),
+    ownerUserId: z.number().int().positive(),
+    nowIso: z.string().datetime(),
+  })
+  .strict();
+
+const RelayQuotaConsumeRequestSchema = z
+  .object({
+    targetId: z.string().min(1).max(256),
+    limit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const RelayQuotaUsageRequestSchema = z
+  .object({
+    targetId: z.string().min(1).max(256),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const RelayCircuitTargetRequestSchema = z
+  .object({
+    targetId: z.string().min(1).max(256),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const RelayCircuitIdOnlyRequestSchema = z
+  .object({
+    targetId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const InstallationRecordRequestSchema = z
+  .object({
+    repo: z.string().min(1).max(200),
+    installationId: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const InstallationGetRequestSchema = z
+  .object({
+    repo: z.string().min(1).max(200),
+  })
+  .strict();
+const InstallationBatchRequestSchema = z
+  .object({
+    repos: z.array(z.string().min(1).max(200)).max(500),
+  })
+  .strict();
+
+async function parseJsonRequest(
+  request: Request,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly reason: "too_large" | "invalid_json" }
+> {
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null) {
+    const parsedLength = Number(declared);
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_CONTROL_PLANE_BODY_BYTES) {
+      return { ok: false, reason: "too_large" };
+    }
+  }
+  if (request.body === null) {
+    return { ok: false, reason: "invalid_json" };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) {
+        break;
+      }
+      total += next.value.byteLength;
+      if (total > MAX_CONTROL_PLANE_BODY_BYTES) {
+        await reader.cancel();
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(next.value);
+    }
+  } catch {
+    return { ok: false, reason: "invalid_json" };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const data: unknown = JSON.parse(new TextDecoder("utf-8").decode(merged));
+    return { ok: true, data };
+  } catch {
+    return { ok: false, reason: "invalid_json" };
+  }
+}
+
+export class ControlPlaneDO implements DurableObject {
+  public readonly keys: SqlMachineKeyStore;
+  public readonly oauthChallenges: SqlOAuthChallengeStore;
+  public readonly relayChallenges: SqlRelayChallengeStore;
+  public readonly relayRegistry: SqlRelayRegistry;
+  public readonly installations: SqlRepoInstallationStore;
+
+  public constructor(ctx: ControlPlaneContextLike, _env: unknown) {
+    const sql = adaptControlPlaneSql(ctx.storage.sql, (fn) =>
+      ctx.storage.transactionSync(fn),
+    );
+    this.keys = new SqlMachineKeyStore(sql);
+    this.oauthChallenges = new SqlOAuthChallengeStore(sql);
+    this.relayChallenges = new SqlRelayChallengeStore(sql);
+    this.relayRegistry = new SqlRelayRegistry(sql);
+    this.installations = new SqlRepoInstallationStore(sql);
+  }
+
+  public async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method !== "POST") {
+      return Response.json({ error: "not_found" }, { status: 404 });
+    }
+
+    const bodyRead = await parseJsonRequest(request);
+    if (!bodyRead.ok) {
+      if (bodyRead.reason === "too_large") {
+        return Response.json({ error: "payload_too_large" }, { status: 413 });
+      }
+      return Response.json({ error: "invalid_json" }, { status: 400 });
+    }
+    const raw = bodyRead.data;
+
+    try {
+      switch (url.pathname) {
+        case "/internal/keys/put": {
+          const parsed = KeysPutRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.keys.put(parsed.data.record);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/keys/find-by-hash": {
+          const parsed = KeysFindByHashRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const record = await this.keys.findByHash(parsed.data.tokenHash);
+          return Response.json({ record }, { status: 200 });
+        }
+        case "/internal/keys/list-by-owner": {
+          const parsed = OwnerRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const keys = await this.keys.listByOwner(parsed.data.ownerUserId);
+          return Response.json({ keys }, { status: 200 });
+        }
+        case "/internal/keys/revoke": {
+          const parsed = KeysRevokeRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const record = await this.keys.revoke(
+            parsed.data.id,
+            parsed.data.ownerUserId,
+            parsed.data.revokedAt,
+          );
+          return Response.json({ record }, { status: 200 });
+        }
+        case "/internal/keys/touch-last-used": {
+          const parsed = KeysTouchRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.keys.touchLastUsed(parsed.data.id, parsed.data.lastUsedAt);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+
+        case "/internal/oauth/set": {
+          const parsed = OAuthSetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.oauthChallenges.set(
+            parsed.data.sessionId,
+            parsed.data.challenge,
+            parsed.data.nowMs,
+          );
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/oauth/get": {
+          const parsed = OAuthSessionRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const challenge = await this.oauthChallenges.get(
+            parsed.data.sessionId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ challenge }, { status: 200 });
+        }
+        case "/internal/oauth/consume": {
+          const parsed = OAuthSessionRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const challenge = await this.oauthChallenges.consume(
+            parsed.data.sessionId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ challenge }, { status: 200 });
+        }
+        case "/internal/oauth/delete": {
+          const parsed = OAuthSessionRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.oauthChallenges.delete(parsed.data.sessionId);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+
+        case "/internal/relay/challenge/set": {
+          const parsed = RelayChallengeSetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.relayChallenges.set(
+            parsed.data.ownerUserId,
+            parsed.data.host,
+            parsed.data.challenge,
+            parsed.data.nowMs,
+          );
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/relay/challenge/get": {
+          const parsed = RelayChallengeLookupRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const challenge = await this.relayChallenges.get(
+            parsed.data.ownerUserId,
+            parsed.data.host,
+            parsed.data.nowMs,
+          );
+          return Response.json({ challenge }, { status: 200 });
+        }
+        case "/internal/relay/challenge/consume": {
+          const parsed = RelayChallengeLookupRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const challenge = await this.relayChallenges.consume(
+            parsed.data.ownerUserId,
+            parsed.data.host,
+            parsed.data.nowMs,
+          );
+          return Response.json({ challenge }, { status: 200 });
+        }
+        case "/internal/relay/challenge/consume-matching": {
+          const parsed = RelayChallengeConsumeMatchingRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const consumed = await this.relayChallenges.consumeMatching(
+            parsed.data.ownerUserId,
+            parsed.data.host,
+            parsed.data.expectedToken,
+            parsed.data.nowMs,
+          );
+          return Response.json({ consumed }, { status: 200 });
+        }
+        case "/internal/relay/challenge/delete": {
+          const parsed = RelayChallengeDeleteRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          await this.relayChallenges.delete(parsed.data.ownerUserId, parsed.data.host);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+
+        case "/internal/relay/targets/upsert": {
+          const parsed = UpsertRelayTargetInputSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const target = this.relayRegistry.upsertTarget(parsed.data);
+          return Response.json({ target }, { status: 200 });
+        }
+        case "/internal/relay/targets/lookup": {
+          const parsed = RelayTargetsLookupRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const targets = this.relayRegistry.findTargetsForEvent({
+            ...(parsed.data.repo !== undefined ? { repo: parsed.data.repo } : {}),
+            ...(parsed.data.installationId !== undefined
+              ? { installationId: parsed.data.installationId }
+              : {}),
+          });
+          return Response.json({ targets }, { status: 200 });
+        }
+        case "/internal/relay/targets/list-by-owner": {
+          const parsed = OwnerRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const targets = this.relayRegistry.listByOwner(parsed.data.ownerUserId);
+          return Response.json({ targets }, { status: 200 });
+        }
+        case "/internal/relay/targets/disable": {
+          const parsed = RelayTargetsDisableRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const target = this.relayRegistry.disableTarget(
+            parsed.data.targetId,
+            parsed.data.ownerUserId,
+            parsed.data.nowIso,
+          );
+          return Response.json({ target }, { status: 200 });
+        }
+
+        case "/internal/relay/quota/consume": {
+          const parsed = RelayQuotaConsumeRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const quota = this.relayRegistry.consumeQuota(
+            parsed.data.targetId,
+            parsed.data.limit,
+            parsed.data.nowMs,
+          );
+          return Response.json(quota, { status: 200 });
+        }
+        case "/internal/relay/quota/usage": {
+          const parsed = RelayQuotaUsageRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const usage = this.relayRegistry.getQuotaUsage(
+            parsed.data.targetId,
+            parsed.data.nowMs,
+          );
+          return Response.json(usage, { status: 200 });
+        }
+
+        case "/internal/relay/circuit/check": {
+          const parsed = RelayCircuitTargetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const result = this.relayRegistry.checkCircuit(
+            parsed.data.targetId,
+            parsed.data.nowMs,
+          );
+          return Response.json(result, { status: 200 });
+        }
+        case "/internal/relay/circuit/success": {
+          const parsed = RelayCircuitIdOnlyRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          this.relayRegistry.recordCircuitSuccess(parsed.data.targetId);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/relay/circuit/probe-settled": {
+          const parsed = RelayCircuitIdOnlyRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          this.relayRegistry.recordCircuitProbeSettled(parsed.data.targetId);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/relay/circuit/failure": {
+          const parsed = RelayCircuitTargetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const state = this.relayRegistry.recordCircuitFailure(
+            parsed.data.targetId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ state }, { status: 200 });
+        }
+        case "/internal/relay/circuit/state": {
+          const parsed = RelayCircuitTargetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const state = this.relayRegistry.getCircuitState(
+            parsed.data.targetId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ state }, { status: 200 });
+        }
+
+        case "/internal/installations/record": {
+          const parsed = InstallationRecordRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          this.installations.record(
+            parsed.data.repo,
+            parsed.data.installationId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        case "/internal/installations/get": {
+          const parsed = InstallationGetRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const installationId = this.installations.get(parsed.data.repo) ?? null;
+          return Response.json({ installationId }, { status: 200 });
+        }
+        case "/internal/installations/batch": {
+          const parsed = InstallationBatchRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const installations = this.installations.getBatch(parsed.data.repos);
+          return Response.json({ installations }, { status: 200 });
+        }
+
+        default: {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+      }
+    } catch (error: unknown) {
+      if (isMachineKeyLimitError(error)) {
+        return Response.json({ error: "key_limit_exceeded" }, { status: 429 });
+      }
+      if (isRelayTargetLimitError(error)) {
+        return Response.json(
+          { error: "relay_target_limit_exceeded", scope: error.scope },
+          { status: 429 },
+        );
+      }
+      if (isRelayChallengeLimitError(error)) {
+        return Response.json(
+          { error: "relay_challenge_limit_exceeded" },
+          { status: 429 },
+        );
+      }
+      if (isCustodyViolationError(error)) {
+        return Response.json(
+          { error: "custody_violation", detail: error.message },
+          { status: 400 },
+        );
+      }
+      return Response.json(
+        { error: error instanceof Error ? error.message : "invalid_request" },
+        { status: 400 },
+      );
+    }
+  }
+}
+
+export class RemoteControlPlaneClient
+  implements
+    MachineKeyStore,
+    OAuthChallengeStore,
+    RelayChallengeStore,
+    AsyncRepoInstallationStore
+{
+  private readonly stub: RepoHubStub;
+
+  public constructor(stub: RepoHubStub) {
+    this.stub = stub;
+  }
+
+  private async postJson<T>(
+    path: string,
+    payload: unknown,
+    schema: z.ZodType<T>,
+  ): Promise<T> {
+    const response = await this.stub.fetch(`https://control-plane.internal${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (response.status === 429) {
+      if (path === "/internal/keys/put") {
+        throw new MachineKeyLimitError(DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER);
+      }
+      if (path === "/internal/relay/targets/upsert") {
+        let scope: "owner" | "scope" = "owner";
+        try {
+          const errBody: unknown = await response.json();
+          const parsedErr = z.object({ scope: z.enum(["owner", "scope"]).optional() }).safeParse(errBody);
+          if (parsedErr.success && parsedErr.data.scope !== undefined) {
+            scope = parsedErr.data.scope;
+          }
+        } catch {
+          // keep default scope
+        }
+        throw new RelayTargetLimitError(
+          scope,
+          scope === "scope"
+            ? DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE
+            : DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
+        );
+      }
+      if (path === "/internal/relay/challenge/set") {
+        throw new RelayChallengeLimitError(DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER);
+      }
+    }
+    if (response.status === 400) {
+      let errMessage = "Custody violation rejected";
+      let isCustody = false;
+      try {
+        const errBody: unknown = await response.json();
+        const parsedErr = z
+          .object({
+            error: z.string().optional(),
+            detail: z.string().optional(),
+          })
+          .safeParse(errBody);
+        if (parsedErr.success && parsedErr.data.error === "custody_violation") {
+          isCustody = true;
+          if (parsedErr.data.detail !== undefined) {
+            errMessage = parsedErr.data.detail;
+          }
+        }
+      } catch {
+        // fall through to generic RPC error
+      }
+      if (isCustody) {
+        throw new CustodyViolationError(errMessage);
+      }
+    }
+    if (!response.ok) {
+      throw new Error(`ControlPlane RPC ${path} failed with HTTP ${String(response.status)}`);
+    }
+    const raw: unknown = await response.json();
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error(`ControlPlane RPC ${path} returned invalid response payload`);
+    }
+    return parsed.data;
+  }
+
+  public async put(record: MachineKeyRecord): Promise<void> {
+    await this.postJson("/internal/keys/put", { record }, OkResponseSchema);
+  }
+
+  public async findByHash(tokenHash: string): Promise<MachineKeyRecord | null> {
+    const res = await this.postJson(
+      "/internal/keys/find-by-hash",
+      { tokenHash },
+      RecordResponseSchema,
+    );
+    return res.record;
+  }
+
+  public async listByOwner(ownerUserId: number): Promise<readonly MachineKeyRecord[]> {
+    const res = await this.postJson(
+      "/internal/keys/list-by-owner",
+      { ownerUserId },
+      KeysListResponseSchema,
+    );
+    return res.keys;
+  }
+
+  public async revoke(
+    id: string,
+    ownerUserId: number,
+    revokedAt: string,
+  ): Promise<MachineKeyRecord | null> {
+    const res = await this.postJson(
+      "/internal/keys/revoke",
+      { id, ownerUserId, revokedAt },
+      RecordResponseSchema,
+    );
+    return res.record;
+  }
+
+  public async touchLastUsed(id: string, lastUsedAt: string): Promise<void> {
+    await this.postJson(
+      "/internal/keys/touch-last-used",
+      { id, lastUsedAt },
+      OkResponseSchema,
+    );
+  }
+
+  public set(
+    sessionId: string,
+    challenge: OAuthLoginChallenge,
+    nowMs?: number,
+  ): Promise<void>;
+  public set(
+    ownerUserId: number,
+    host: string,
+    challenge: StoredRelayChallenge,
+    nowMs?: number,
+  ): Promise<void>;
+  public async set(
+    sessionIdOrOwnerId: string | number,
+    challengeOrHost: OAuthLoginChallenge | string,
+    nowMsOrChallenge?: number | StoredRelayChallenge,
+    nowMs?: number,
+  ): Promise<void> {
+    if (typeof sessionIdOrOwnerId === "string" && typeof challengeOrHost !== "string") {
+      await this.postJson(
+        "/internal/oauth/set",
+        {
+          sessionId: sessionIdOrOwnerId,
+          challenge: challengeOrHost,
+          ...(typeof nowMsOrChallenge === "number" ? { nowMs: nowMsOrChallenge } : {}),
+        },
+        OkResponseSchema,
+      );
+      return;
+    }
+    if (
+      typeof sessionIdOrOwnerId === "number" &&
+      typeof challengeOrHost === "string" &&
+      typeof nowMsOrChallenge === "object" &&
+      nowMsOrChallenge !== null
+    ) {
+      await this.postJson(
+        "/internal/relay/challenge/set",
+        {
+          ownerUserId: sessionIdOrOwnerId,
+          host: challengeOrHost,
+          challenge: nowMsOrChallenge,
+          ...(nowMs !== undefined ? { nowMs } : {}),
+        },
+        OkResponseSchema,
+      );
+      return;
+    }
+    throw new Error("Invalid arguments to RemoteControlPlaneClient.set");
+  }
+
+  public get(sessionId: string, nowMs?: number): Promise<OAuthLoginChallenge | null>;
+  public get(
+    ownerUserId: number,
+    host: string,
+    nowMs: number,
+  ): Promise<StoredRelayChallenge | null>;
+  public async get(
+    sessionIdOrOwnerId: string | number,
+    nowMsOrHost?: number | string,
+    nowMs?: number,
+  ): Promise<OAuthLoginChallenge | StoredRelayChallenge | null> {
+    if (typeof sessionIdOrOwnerId === "string") {
+      const res = await this.postJson(
+        "/internal/oauth/get",
+        {
+          sessionId: sessionIdOrOwnerId,
+          ...(typeof nowMsOrHost === "number" ? { nowMs: nowMsOrHost } : {}),
+        },
+        OAuthChallengeResponseSchema,
+      );
+      return res.challenge;
+    }
+    if (typeof nowMsOrHost === "string" && typeof nowMs === "number") {
+      const res = await this.postJson(
+        "/internal/relay/challenge/get",
+        { ownerUserId: sessionIdOrOwnerId, host: nowMsOrHost, nowMs },
+        RelayChallengeResponseSchema,
+      );
+      return res.challenge;
+    }
+    throw new Error("Invalid arguments to RemoteControlPlaneClient.get");
+  }
+
+  public consume(sessionId: string, nowMs: number): Promise<OAuthLoginChallenge | null>;
+  public consume(
+    ownerUserId: number,
+    host: string,
+    nowMs: number,
+  ): Promise<StoredRelayChallenge | null>;
+  public async consume(
+    sessionIdOrOwnerId: string | number,
+    nowMsOrHost: number | string,
+    nowMs?: number,
+  ): Promise<OAuthLoginChallenge | StoredRelayChallenge | null> {
+    if (typeof sessionIdOrOwnerId === "string" && typeof nowMsOrHost === "number") {
+      const res = await this.postJson(
+        "/internal/oauth/consume",
+        { sessionId: sessionIdOrOwnerId, nowMs: nowMsOrHost },
+        OAuthChallengeResponseSchema,
+      );
+      return res.challenge;
+    }
+    if (
+      typeof sessionIdOrOwnerId === "number" &&
+      typeof nowMsOrHost === "string" &&
+      typeof nowMs === "number"
+    ) {
+      const res = await this.postJson(
+        "/internal/relay/challenge/consume",
+        { ownerUserId: sessionIdOrOwnerId, host: nowMsOrHost, nowMs },
+        RelayChallengeResponseSchema,
+      );
+      return res.challenge;
+    }
+    throw new Error("Invalid arguments to RemoteControlPlaneClient.consume");
+  }
+
+  public async consumeMatching(
+    ownerUserId: number,
+    host: string,
+    expectedToken: string,
+    nowMs: number,
+  ): Promise<boolean> {
+    const res = await this.postJson(
+      "/internal/relay/challenge/consume-matching",
+      { ownerUserId, host, expectedToken, nowMs },
+      ConsumedResponseSchema,
+    );
+    return res.consumed;
+  }
+
+  public delete(sessionId: string): Promise<void>;
+  public delete(ownerUserId: number, host: string): Promise<void>;
+  public async delete(
+    sessionIdOrOwnerId: string | number,
+    host?: string,
+  ): Promise<void> {
+    if (typeof sessionIdOrOwnerId === "string") {
+      await this.postJson(
+        "/internal/oauth/delete",
+        { sessionId: sessionIdOrOwnerId },
+        OkResponseSchema,
+      );
+      return;
+    }
+    if (typeof host === "string") {
+      await this.postJson(
+        "/internal/relay/challenge/delete",
+        { ownerUserId: sessionIdOrOwnerId, host },
+        OkResponseSchema,
+      );
+      return;
+    }
+    throw new Error("Invalid arguments to RemoteControlPlaneClient.delete");
+  }
+
+  public async record(
+    repo: string,
+    installationId: number,
+    nowMs?: number,
+  ): Promise<void> {
+    await this.postJson(
+      "/internal/installations/record",
+      {
+        repo,
+        installationId,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      OkResponseSchema,
+    );
+  }
+
+  public async getInstallation(repo: string): Promise<number | undefined> {
+    const res = await this.postJson(
+      "/internal/installations/get",
+      { repo },
+      InstallationIdResponseSchema,
+    );
+    return res.installationId ?? undefined;
+  }
+
+  public async getAll(repo: string): Promise<readonly number[]> {
+    const id = await this.getInstallation(repo);
+    return id === undefined ? [] : [id];
+  }
+
+  public async getBatch(
+    repos: readonly string[],
+  ): Promise<Record<string, readonly number[]>> {
+    const seen = new Set<string>();
+    const uniqueRepos: string[] = [];
+    for (const repo of repos) {
+      const normalized = normalizeRepoSlug(repo);
+      if (normalized !== null && !seen.has(normalized)) {
+        seen.add(normalized);
+        uniqueRepos.push(normalized);
+      }
+    }
+    if (uniqueRepos.length === 0) {
+      return {};
+    }
+    const merged: Record<string, readonly number[]> = {};
+    for (let offset = 0; offset < uniqueRepos.length; offset += REMOTE_INSTALL_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueRepos.slice(offset, offset + REMOTE_INSTALL_BATCH_CHUNK_SIZE);
+      const res = await this.postJson(
+        "/internal/installations/batch",
+        { repos: chunk },
+        InstallationsBatchResponseSchema,
+      );
+      for (const [repoKey, instIds] of Object.entries(res.installations)) {
+        Object.defineProperty(merged, repoKey, {
+          value: instIds,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return merged;
+  }
+
+  public async upsertRelayTarget(
+    input: UpsertRelayTargetInput,
+  ): Promise<RelayTargetBinding> {
+    const res = await this.postJson(
+      "/internal/relay/targets/upsert",
+      input,
+      TargetResponseSchema,
+    );
+    return res.target;
+  }
+
+  public async lookupRelayTargets(query: {
+    readonly repo?: string;
+    readonly installationId?: number;
+  }): Promise<readonly RelayTargetBinding[]> {
+    const res = await this.postJson(
+      "/internal/relay/targets/lookup",
+      {
+        ...(query.repo !== undefined ? { repo: query.repo } : {}),
+        ...(query.installationId !== undefined
+          ? { installationId: query.installationId }
+          : {}),
+      },
+      TargetsListResponseSchema,
+    );
+    return res.targets;
+  }
+
+  public async listRelayTargetsByOwner(
+    ownerUserId: number,
+  ): Promise<readonly RelayTargetBinding[]> {
+    const res = await this.postJson(
+      "/internal/relay/targets/list-by-owner",
+      { ownerUserId },
+      TargetsListResponseSchema,
+    );
+    return res.targets;
+  }
+
+  public async disableRelayTarget(
+    targetId: string,
+    ownerUserId: number,
+    nowIso: string,
+  ): Promise<RelayTargetBinding | null> {
+    const res = await this.postJson(
+      "/internal/relay/targets/disable",
+      { targetId, ownerUserId, nowIso },
+      NullableTargetResponseSchema,
+    );
+    return res.target;
+  }
+
+  public async consumeRelayQuota(
+    targetId: string,
+    limit: number,
+    nowMs?: number,
+  ): Promise<RelayQuotaResult> {
+    return this.postJson(
+      "/internal/relay/quota/consume",
+      {
+        targetId,
+        limit,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      RelayQuotaResultSchema,
+    );
+  }
+
+  public async getRelayQuotaUsage(
+    targetId: string,
+    nowMs?: number,
+  ): Promise<RelayQuotaUsage> {
+    return this.postJson(
+      "/internal/relay/quota/usage",
+      {
+        targetId,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      RelayQuotaUsageSchema,
+    );
+  }
+
+  public async checkRelayCircuit(
+    targetId: string,
+    nowMs?: number,
+  ): Promise<
+    { readonly allowed: true } | { readonly allowed: false; readonly retryAfterMs: number }
+  > {
+    return this.postJson(
+      "/internal/relay/circuit/check",
+      {
+        targetId,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      CircuitCheckResultSchema,
+    );
+  }
+
+  public async recordRelaySuccess(targetId: string): Promise<void> {
+    await this.postJson(
+      "/internal/relay/circuit/success",
+      { targetId },
+      OkResponseSchema,
+    );
+  }
+
+  public async recordRelayProbeSettled(targetId: string): Promise<void> {
+    await this.postJson(
+      "/internal/relay/circuit/probe-settled",
+      { targetId },
+      OkResponseSchema,
+    );
+  }
+
+  public async recordRelayFailure(
+    targetId: string,
+    nowMs?: number,
+  ): Promise<CircuitState> {
+    const res = await this.postJson(
+      "/internal/relay/circuit/failure",
+      {
+        targetId,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      CircuitStateResponseSchema,
+    );
+    return res.state;
+  }
+
+  public async getRelayCircuitState(
+    targetId: string,
+    nowMs?: number,
+  ): Promise<CircuitState> {
+    const res = await this.postJson(
+      "/internal/relay/circuit/state",
+      {
+        targetId,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      CircuitStateResponseSchema,
+    );
+    return res.state;
+  }
+}
+
+export interface ForwardOfficialAppRelayInput {
+  readonly targets: readonly RelayTargetBinding[];
+  readonly rawBody: Uint8Array;
+  readonly relaySecret: string;
+  readonly githubSignature256?: string | null;
+  readonly githubEvent?: string;
+  readonly githubDelivery?: string;
+  readonly contentType?: string;
+  readonly nowMs?: number;
+}
+
+export interface DurableRelayOperations {
+  readonly checkRelayCircuit: (
+    targetId: string,
+    nowMs: number,
+  ) => Promise<
+    { readonly allowed: true } | { readonly allowed: false; readonly retryAfterMs: number }
+  >;
+  readonly consumeRelayQuota: (
+    targetId: string,
+    limit: number,
+    nowMs: number,
+  ) => Promise<RelayQuotaResult>;
+  readonly recordRelaySuccess: (targetId: string) => Promise<void>;
+  readonly recordRelayProbeSettled: (targetId: string) => Promise<void>;
+  readonly recordRelayFailure: (targetId: string, nowMs: number) => Promise<CircuitState>;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly ssrfOptions?: SsrfGuardOptions;
+}
+
+export interface OfficialAppRelayTargetOutcome {
+  readonly targetId: string;
+  readonly result: RelayForwardResult;
+}
+
+export async function forwardOfficialAppRelay(
+  input: ForwardOfficialAppRelayInput,
+  ops: DurableRelayOperations,
+): Promise<readonly OfficialAppRelayTargetOutcome[]> {
+  const nowMs = input.nowMs ?? Date.now();
+  const outcomes: OfficialAppRelayTargetOutcome[] = [];
+  const boundedTargets = input.targets.slice(0, MAX_RELAY_TARGETS_PER_EVENT);
+
+  for (const target of boundedTargets) {
+    if (!target.enabled) {
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "domain_unverified",
+          detail: "Relay target is disabled",
+        },
+      });
+      continue;
+    }
+
+    const validated = validateRelayUrl(target.targetUrl, ops.ssrfOptions);
+    if (!validated.ok) {
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "ssrf_blocked",
+          reason: validated.reason,
+          detail: validated.detail,
+        },
+      });
+      continue;
+    }
+
+    if (normalizeHost(target.verifiedHost) !== validated.hostname) {
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "domain_unverified",
+          detail: "Relay target host does not match verified domain",
+        },
+      });
+      continue;
+    }
+
+    if (typeof input.relaySecret !== "string" || input.relaySecret.length === 0) {
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "invalid_config",
+          detail: "Relay signing secret must be non-empty",
+        },
+      });
+      continue;
+    }
+
+    const circuit = await ops.checkRelayCircuit(target.targetId, nowMs);
+    if (!circuit.allowed) {
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "circuit_open",
+          detail: "Relay target circuit breaker is open",
+          retryAfterMs: circuit.retryAfterMs,
+        },
+      });
+      continue;
+    }
+
+    const quota = await ops.consumeRelayQuota(
+      target.targetId,
+      target.monthlyLimit,
+      nowMs,
+    );
+    if (!quota.allowed) {
+      await ops.recordRelayProbeSettled(target.targetId);
+      outcomes.push({
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "quota_exceeded",
+          detail: `Monthly relay delivery limit of ${String(quota.limit)} reached for ${quota.month}`,
+          resetAt: quota.resetAt,
+        },
+      });
+      continue;
+    }
+
+    const result = await forwardWebhookRelay(
+      {
+        targetId: target.targetId,
+        targetUrl: validated.url.toString(),
+        domainVerified: true,
+        verifiedHost: target.verifiedHost,
+        monthlyLimit: target.monthlyLimit,
+        rawBody: input.rawBody,
+        relaySecret: input.relaySecret,
+        ...(input.githubSignature256 !== undefined && input.githubSignature256 !== null
+          ? { githubSignature256: input.githubSignature256 }
+          : {}),
+        ...(input.githubEvent !== undefined ? { githubEvent: input.githubEvent } : {}),
+        ...(input.githubDelivery !== undefined
+          ? { githubDelivery: input.githubDelivery }
+          : {}),
+        ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
+        nowMs,
+      },
+      {
+        quotaStore: {
+          consume: () => quota,
+          getUsage: () => ({
+            month: quota.month,
+            used: quota.used,
+            resetAt: quota.resetAt,
+          }),
+        },
+        circuitBreaker: new RelayCircuitBreaker(),
+        ...(ops.fetchImpl !== undefined ? { fetchImpl: ops.fetchImpl } : {}),
+        ...(ops.timeoutMs !== undefined ? { timeoutMs: ops.timeoutMs } : {}),
+        ...(ops.ssrfOptions !== undefined ? { ssrfOptions: ops.ssrfOptions } : {}),
+      },
+    );
+
+    if (result.ok) {
+      await ops.recordRelaySuccess(target.targetId);
+    } else if (
+      result.status === "redirect_blocked" ||
+      result.status === "timeout" ||
+      result.status === "network_error" ||
+      (result.status === "upstream_error" &&
+        result.httpStatus !== undefined &&
+        result.httpStatus >= 500)
+    ) {
+      await ops.recordRelayFailure(target.targetId, nowMs);
+    } else {
+      await ops.recordRelayProbeSettled(target.targetId);
+    }
+
+    outcomes.push({ targetId: target.targetId, result });
+  }
+
+  return outcomes;
+}
