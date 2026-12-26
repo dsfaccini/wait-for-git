@@ -29,6 +29,13 @@ Canonical online documentation: https://waitforgit.dev/docs/overview
    wfg watch --repo owner/name --window 5m --exit-on-batch --json
    ```
 
+## Management Commands
+
+- `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon.
+- `wfg doctor [--json]` — verify credential permissions, `scro` detection, installed skill drift, and Local Multiplexer health.
+- `wfg update` — print installed version and upgrade instructions (`uv tool upgrade wfg`, `pip install -U wfg`, `npm install -g wfg`).
+- `wfg uninstall [--purge]` — stop the Local Multiplexer, remove non-symlink skill files, and remove config/credentials when `--purge` is passed.
+
 ## Quiet Stdout Contract
 
-While waiting, `wfg` emits nothing on stdout. Optional progress lines appear on stderr only when `--progress` is passed. On completion, `wfg` prints exactly one structured verdict or Digest Batch line on stdout (JSON with `--json`) and exits with a code from `0` to `6`.
+While waiting, `wfg` emits nothing on stdout. Optional progress lines appear on stderr only when `--progress` is passed. On completion, `wfg` prints exactly one structured verdict or digest batch line on stdout (JSON with `--json`) and exits with a code from `0` to `6`.

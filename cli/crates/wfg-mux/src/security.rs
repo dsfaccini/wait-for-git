@@ -1,6 +1,7 @@
-use std::fs::{self, OpenOptions};
-use std::io::{BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,20 +17,23 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// Register signal handlers for `SIGINT` and `SIGTERM` and reset the shutdown flag.
+/// Register `SIGINT` and `SIGTERM` handlers via `sigaction` and reset the shutdown flag.
 pub fn install_shutdown_handlers() -> &'static AtomicBool {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     unsafe {
-        libc::signal(
-            libc::SIGINT,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
     &SHUTDOWN_REQUESTED
+}
+
+#[must_use]
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
 }
 
 #[must_use]
@@ -60,17 +64,23 @@ pub fn default_socket_path() -> PathBuf {
         .join("wfg.sock")
 }
 
-/// Verify an existing directory is a real directory (not a symlink), owned by
-/// the current effective UID, and not group- or world-writable.
+/// Open a directory with `O_DIRECTORY | O_NOFOLLOW | O_RDONLY` and verify via `fstat`
+/// that it is owned by the current effective UID and not group- or world-writable.
 pub fn verify_secure_dir(dir: &Path) -> Result<(), MuxError> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| MuxError::Security(format!("stat directory {}: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(MuxError::Security(format!(
-            "refusing symlink directory {}",
-            dir.display()
-        )));
-    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                MuxError::NotFound(format!("directory {} not found", dir.display()))
+            } else {
+                MuxError::Security(format!("open directory {}: {e}", dir.display()))
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat directory {}: {e}", dir.display())))?;
     if !meta.file_type().is_dir() {
         return Err(MuxError::Security(format!(
             "expected directory at {}",
@@ -95,43 +105,40 @@ pub fn verify_secure_dir(dir: &Path) -> Result<(), MuxError> {
     Ok(())
 }
 
-/// Ensure a directory exists with `0700` permissions, refusing symlinks at the target.
+/// Ensure a private directory exists with `0700` permissions, creating the leaf
+/// directory atomically with `DirBuilder::new().mode(0o700)` and verifying via
+/// `O_DIRECTORY | O_NOFOLLOW` + `fstat`. Refuses symlinks at target.
 pub fn ensure_secure_dir(dir: &Path) -> Result<(), MuxError> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(MuxError::Security(format!(
-                "refusing symlink directory {}",
-                dir.display()
-            )));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(MuxError::Security(format!(
-                "expected directory at {}",
-                dir.display()
-            )));
-        }
-        let euid = current_euid();
-        if meta.uid() != euid {
-            return Err(MuxError::Security(format!(
-                "directory {} owned by uid {} (expected {euid})",
-                dir.display(),
-                meta.uid()
-            )));
-        }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| MuxError::Security(format!("chmod 0700 {}: {e}", dir.display())))?;
-        return verify_secure_dir(dir);
+    match verify_secure_dir(dir) {
+        Ok(()) => return Ok(()),
+        Err(MuxError::NotFound(_)) => {}
+        Err(err) => return Err(err),
     }
 
-    fs::create_dir_all(dir)
-        .map_err(|e| MuxError::Io(format!("create directory {}: {e}", dir.display())))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| MuxError::Security(format!("chmod 0700 {}: {e}", dir.display())))?;
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| MuxError::Io(format!("create parent {}: {e}", parent.display())))?;
+    }
+
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(MuxError::Io(format!(
+                "create directory {}: {e}",
+                dir.display()
+            )));
+        }
+    }
     verify_secure_dir(dir)
 }
 
 /// Verify an existing socket file is a real Unix socket (not a symlink), owned by
-/// the current effective UID, and not group- or world-writable (and optionally `0600`).
+/// the current effective UID, and not group- or world-writable (and strictly `0600`
+/// when `require_strict_mode` is `true`).
 pub fn verify_socket_file(path: &Path, require_strict_mode: bool) -> Result<(), MuxError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| MuxError::Security(format!("stat socket {}: {e}", path.display())))?;
@@ -171,6 +178,29 @@ pub fn verify_socket_file(path: &Path, require_strict_mode: bool) -> Result<(), 
     Ok(())
 }
 
+/// Return `(st_dev, st_ino)` for a verified socket file.
+pub fn socket_identity(path: &Path) -> Result<(u64, u64), MuxError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| MuxError::Security(format!("stat socket {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(MuxError::Security(format!(
+            "expected Unix socket at {}",
+            path.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Unlink `path` only if it still refers to the exact `(st_dev, st_ino)` socket we bound.
+pub fn unlink_if_same_socket(path: &Path, expected_dev: u64, expected_ino: u64) {
+    if let Ok((dev, ino)) = socket_identity(path)
+        && dev == expected_dev
+        && ino == expected_ino
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Set Unix socket permissions to `0600`.
 pub fn set_socket_permissions_0600(path: &Path) -> Result<(), MuxError> {
     let meta = fs::symlink_metadata(path)
@@ -185,14 +215,118 @@ pub fn set_socket_permissions_0600(path: &Path) -> Result<(), MuxError> {
         .map_err(|e| MuxError::Security(format!("chmod 0600 {}: {e}", path.display())))
 }
 
+/// Verify the peer effective UID of an accepted Unix domain socket matches `current_euid()`.
+#[cfg(target_os = "linux")]
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<(), MuxError> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(MuxError::Security(format!(
+            "SO_PEERCRED failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let euid = current_euid();
+    if cred.uid != euid {
+        return Err(MuxError::Security(format!(
+            "rejected foreign peer uid {} (expected {euid})",
+            cred.uid
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<(), MuxError> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc != 0 {
+        return Err(MuxError::Security(format!(
+            "getpeereid failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let euid = current_euid();
+    if uid != euid {
+        return Err(MuxError::Security(format!(
+            "rejected foreign peer uid {uid} (expected {euid})"
+        )));
+    }
+    Ok(())
+}
+
+/// Advisory `flock` guard held across socket bind and stale-socket cleanup.
+pub struct SocketLockGuard {
+    _file: File,
+}
+
+fn lock_socket_sibling(socket_path: &Path) -> Result<SocketLockGuard, MuxError> {
+    let file_name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wfg.sock");
+    let lock_path = socket_path
+        .parent()
+        .ok_or_else(|| MuxError::Security("socket path has no parent directory".to_owned()))?
+        .join(format!("{file_name}.lock"));
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| MuxError::Security(format!("open lockfile {}: {e}", lock_path.display())))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat lockfile {}: {e}", lock_path.display())))?;
+    let euid = current_euid();
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(MuxError::Security(format!(
+            "invalid lockfile owner or type at {}",
+            lock_path.display()
+        )));
+    }
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(MuxError::AlreadyRunning(socket_path.display().to_string()));
+        }
+        return Err(MuxError::Io(format!(
+            "flock {}: {err}",
+            lock_path.display()
+        )));
+    }
+    Ok(SocketLockGuard { _file: file })
+}
+
 /// Probe whether a live Local Multiplexer daemon is answering `Ping` at `path`.
 pub fn ping_socket(path: &Path, timeout: Duration) -> Result<MuxResponse, MuxError> {
     if let Some(parent) = path.parent() {
         verify_secure_dir(parent)?;
     }
-    verify_socket_file(path, false)?;
+    verify_socket_file(path, true)?;
     let mut stream = UnixStream::connect(path)
-        .map_err(|e| MuxError::Io(format!("connect {}: {e}", path.display())))?;
+        .map_err(|e| MuxError::IoKind(e.kind(), format!("connect {}: {e}", path.display())))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     write_ipc_frame(&mut stream, &MuxRequest::Ping, MAX_IPC_FRAME_BYTES)
@@ -206,33 +340,56 @@ pub fn ping_socket(path: &Path, timeout: Duration) -> Result<MuxResponse, MuxErr
     }
 }
 
-/// Prepare a socket path for binding: ensure secure parent directory, refuse
-/// symlinks/non-sockets/foreign UIDs, refuse to unlink a live daemon, and unlink
-/// only verified stale socket files.
-pub fn prepare_bind_socket(path: &Path) -> Result<(), MuxError> {
+/// Prepare a socket path for binding under an exclusive advisory `flock`:
+/// never `chmod`s `$XDG_RUNTIME_DIR`, refuses symlinks/non-sockets/foreign UIDs,
+/// refuses to unlink a live or busy daemon, and unlinks only stale sockets
+/// whose probe returned `ConnectionRefused` or `NotFound`.
+pub fn prepare_bind_socket(path: &Path) -> Result<SocketLockGuard, MuxError> {
     let parent = path
         .parent()
         .ok_or_else(|| MuxError::Security("socket path has no parent directory".to_owned()))?;
-    ensure_secure_dir(parent)?;
+
+    let is_xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|dir| Path::new(&dir) == parent);
+
+    if is_xdg_runtime {
+        verify_secure_dir(parent)?;
+    } else {
+        ensure_secure_dir(parent)?;
+    }
+
+    let lock = lock_socket_sibling(path)?;
 
     if fs::symlink_metadata(path).is_ok() {
         verify_socket_file(path, false)?;
-        if matches!(
-            ping_socket(path, Duration::from_millis(250)),
-            Ok(MuxResponse::Pong { .. })
-        ) {
-            return Err(MuxError::AlreadyRunning(path.display().to_string()));
+        match ping_socket(path, Duration::from_millis(250)) {
+            Ok(MuxResponse::Pong { .. }) => {
+                return Err(MuxError::AlreadyRunning(path.display().to_string()));
+            }
+            Err(MuxError::IoKind(
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound,
+                _,
+            )) => {
+                fs::remove_file(path).map_err(|e| {
+                    MuxError::Io(format!("remove stale socket {}: {e}", path.display()))
+                })?;
+            }
+            Err(MuxError::Security(msg)) => return Err(MuxError::Security(msg)),
+            _ => {
+                // Busy daemon timed out or answered unexpectedly — refuse to unlink!
+                return Err(MuxError::AlreadyRunning(path.display().to_string()));
+            }
         }
-        fs::remove_file(path)
-            .map_err(|e| MuxError::Io(format!("remove stale socket {}: {e}", path.display())))?;
     }
-    Ok(())
+    Ok(lock)
 }
 
 /// Check that a target path is not a symlink (and neither is its parent directory),
 /// returning `Ok(true)` if the file already exists as a regular file, `Ok(false)` if absent.
 pub fn check_not_symlink_target(path: &Path) -> Result<bool, MuxError> {
     if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
         && let Ok(meta) = fs::symlink_metadata(parent)
         && meta.file_type().is_symlink()
     {
@@ -257,9 +414,93 @@ pub fn check_not_symlink_target(path: &Path) -> Result<bool, MuxError> {
             }
             Ok(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(MuxError::Io(format!("stat {}: {e}", path.display()))),
     }
+}
+
+/// Verify parent directory, open a regular file with `O_NOFOLLOW`, `fstat` the fd
+/// for current effective UID and strict `0600` permissions, and return its contents.
+pub fn read_secure_file_0600(path: &Path) -> Result<Vec<u8>, MuxError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| MuxError::Security("file path has no parent directory".to_owned()))?;
+    verify_secure_dir(parent)?;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                MuxError::NotFound(format!("file {} not found", path.display()))
+            } else {
+                MuxError::Security(format!("open {}: {e}", path.display()))
+            }
+        })?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(MuxError::Security(format!(
+            "refusing non-regular file {}",
+            path.display()
+        )));
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return Err(MuxError::Security(format!(
+            "file {} owned by uid {} (expected {euid})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(MuxError::Security(format!(
+            "file {} has insecure mode {mode:04o} (expected 0600)",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| MuxError::Io(format!("read {}: {e}", path.display())))?;
+    Ok(buf)
+}
+
+/// Append bytes to a non-symlink file opened with `O_CREAT | O_APPEND | O_WRONLY | O_NOFOLLOW`
+/// and mode `0600`.
+pub fn append_file_0600(path: &Path, data: &[u8]) -> Result<(), MuxError> {
+    let _ = check_not_symlink_target(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| MuxError::Io(format!("create directory {}: {e}", parent.display())))?;
+    }
+    let _ = check_not_symlink_target(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| MuxError::Security(format!("open inbox file {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat inbox file {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(MuxError::Security(format!(
+            "refusing non-regular inbox file {}",
+            path.display()
+        )));
+    }
+    file.write_all(data)
+        .map_err(|e| MuxError::Io(format!("write inbox file {}: {e}", path.display())))?;
+    file.flush()
+        .map_err(|e| MuxError::Io(format!("flush inbox file {}: {e}", path.display())))
 }
 
 /// Atomically write `contents` to `path` with mode `0600`, refusing symlinks at
@@ -289,16 +530,6 @@ pub fn write_file_atomic_mode(path: &Path, contents: &[u8], mode: u32) -> Result
     );
     let tmp_path = parent.join(tmp_name);
 
-    struct TempCleanup(PathBuf);
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-    }
-    let guard = TempCleanup(tmp_path.clone());
-
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -307,13 +538,20 @@ pub fn write_file_atomic_mode(path: &Path, contents: &[u8], mode: u32) -> Result
         .open(&tmp_path)
         .map_err(|e| MuxError::Io(format!("create temp file {}: {e}", tmp_path.display())))?;
 
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let guard = TempCleanup(tmp_path.clone());
+
     file.write_all(contents)
         .map_err(|e| MuxError::Io(format!("write temp file {}: {e}", tmp_path.display())))?;
     file.sync_all()
         .map_err(|e| MuxError::Io(format!("sync temp file {}: {e}", tmp_path.display())))?;
     drop(file);
 
-    // Re-check target immediately before rename.
     let _ = check_not_symlink_target(path)?;
     fs::rename(&tmp_path, path).map_err(|e| {
         MuxError::Io(format!(
@@ -323,7 +561,6 @@ pub fn write_file_atomic_mode(path: &Path, contents: &[u8], mode: u32) -> Result
         ))
     })?;
 
-    // Disarm cleanup after successful rename.
     std::mem::forget(guard);
     Ok(())
 }
@@ -345,7 +582,9 @@ mod tests {
         let link = secure_sub.join("wfg.sock");
         symlink(&real_file, &link).expect("symlink");
 
-        let err = prepare_bind_socket(&link).expect_err("must reject symlink");
+        let err = prepare_bind_socket(&link)
+            .err()
+            .expect("must reject symlink");
         assert!(matches!(err, MuxError::Security(_)));
 
         let err = check_not_symlink_target(&link).expect_err("must reject symlink target");
@@ -367,7 +606,10 @@ mod tests {
         let f_meta = fs::symlink_metadata(&creds).expect("stat file");
         assert_eq!(d_meta.permissions().mode() & 0o777, 0o700);
         assert_eq!(f_meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::read_to_string(&creds).expect("read"), r#"{"ok":true}"#);
+        assert_eq!(
+            String::from_utf8(read_secure_file_0600(&creds).expect("secure read")).expect("utf8"),
+            r#"{"ok":true}"#
+        );
     }
 
     #[test]
@@ -379,5 +621,23 @@ mod tests {
 
         let err = verify_secure_dir(&bad_dir).expect_err("must reject 0775");
         assert!(matches!(err, MuxError::Security(_)));
+    }
+
+    #[test]
+    fn refuses_symlink_inbox_file_and_writes_0600_regular_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let target = dir.path().join("real.jsonl");
+        fs::write(&target, b"").expect("create");
+        let link = dir.path().join("inbox.jsonl");
+        symlink(&target, &link).expect("symlink");
+        assert!(matches!(
+            append_file_0600(&link, b"{}\n"),
+            Err(MuxError::Security(_))
+        ));
+
+        let regular = dir.path().join("sub").join("inbox.jsonl");
+        append_file_0600(&regular, b"{\"ok\":true}\n").expect("append");
+        let meta = fs::symlink_metadata(&regular).expect("stat");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

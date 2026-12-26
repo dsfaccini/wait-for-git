@@ -68,21 +68,6 @@ pub fn evaluate_wait_event(spec: &WaitSpec, event: &WfgEvent) -> Option<VerdictO
         return None;
     }
 
-    if let Some(pinned_head) = &spec.head
-        && !spec.follow_head
-        && let Some(event_sha) = &event.head_sha
-        && event.event == "pull_request"
-        && event.action.as_deref() == Some("synchronize")
-        && event_sha != pinned_head
-    {
-        return Some(verdict_from_event(
-            Verdict::Superseded,
-            spec,
-            event,
-            Some(format!("head moved from {pinned_head} to {event_sha}")),
-        ));
-    }
-
     match spec.target {
         WaitTarget::Pr(mode) => evaluate_pr_event(spec, mode, event),
         WaitTarget::Run => evaluate_run_event(spec, event),
@@ -156,6 +141,15 @@ pub fn evaluate_wait_event(spec: &WaitSpec, event: &WfgEvent) -> Option<VerdictO
     }
 }
 
+fn label_matches_filters(action: &str, label: &str, added: &[String], removed: &[String]) -> bool {
+    let wildcard = added.is_empty() && removed.is_empty();
+    match action {
+        "labeled" => wildcard || added.iter().any(|l| l == label),
+        "unlabeled" => wildcard || removed.iter().any(|l| l == label),
+        _ => false,
+    }
+}
+
 fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<VerdictOutput> {
     if !spec.pr_numbers.is_empty()
         && !event
@@ -164,6 +158,24 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
             .any(|pr| spec.pr_numbers.contains(pr))
     {
         return None;
+    }
+
+    if let Some(pinned_head) = &spec.head
+        && !spec.follow_head
+        && let Some(event_sha) = &event.head_sha
+        && event_sha != pinned_head
+    {
+        if event.event == "pull_request" && event.action.as_deref() == Some("synchronize") {
+            return Some(verdict_from_event(
+                Verdict::Superseded,
+                spec,
+                event,
+                Some(format!("head moved from {pinned_head} to {event_sha}")),
+            ));
+        }
+        if matches!(event.event.as_str(), "check_run" | "check_suite" | "status") {
+            return None;
+        }
     }
 
     match mode {
@@ -188,12 +200,7 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                 match event.conclusion.as_deref() {
                     Some("failure") | Some("timed_out") | Some("action_required") => {
                         if matches!(spec.until, CiUntil::Complete) && !spec.fail_fast {
-                            return Some(verdict_from_event(
-                                Verdict::Complete,
-                                spec,
-                                event,
-                                event.conclusion.clone(),
-                            ));
+                            return None;
                         }
                         return Some(verdict_from_event(
                             Verdict::CiFailed,
@@ -203,6 +210,13 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                         ));
                     }
                     Some("success") => {
+                        if !spec.await_check.is_empty()
+                            && !event.context.as_deref().is_some_and(|ctx| {
+                                spec.await_check.iter().any(|pat| glob_match(pat, ctx))
+                            })
+                        {
+                            return None;
+                        }
                         let v = if mode == PrMode::Ready {
                             Verdict::Ready
                         } else if matches!(spec.until, CiUntil::Complete) {
@@ -225,6 +239,12 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                     )),
                     Some("THREADS_OPEN") if !spec.allow_threads => Some(verdict_from_event(
                         Verdict::ThreadsOpen,
+                        spec,
+                        event,
+                        event.marker.clone(),
+                    )),
+                    Some("COMPLETE") => Some(verdict_from_event(
+                        Verdict::Complete,
                         spec,
                         event,
                         event.marker.clone(),
@@ -292,24 +312,13 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
             }
             let action = event.action.as_deref()?;
             let label = event.label.as_deref()?;
-            if action == "labeled"
-                && (spec.added.is_empty() || spec.added.iter().any(|l| l == label))
-            {
+            if label_matches_filters(action, label, &spec.added, &spec.removed) {
+                let sign = if action == "labeled" { "+" } else { "-" };
                 return Some(verdict_from_event(
                     Verdict::LabelMatched,
                     spec,
                     event,
-                    Some(format!("+{label}")),
-                ));
-            }
-            if action == "unlabeled"
-                && (spec.removed.is_empty() || spec.removed.iter().any(|l| l == label))
-            {
-                return Some(verdict_from_event(
-                    Verdict::LabelMatched,
-                    spec,
-                    event,
-                    Some(format!("-{label}")),
+                    Some(format!("{sign}{label}")),
                 ));
             }
             None
@@ -434,7 +443,6 @@ fn evaluate_issue_event(
     event: &WfgEvent,
 ) -> Option<VerdictOutput> {
     if let Some(issue_no) = spec.issue_number
-        && !event.pr_numbers.is_empty()
         && !event.pr_numbers.contains(&issue_no)
     {
         return None;
@@ -460,11 +468,7 @@ fn evaluate_issue_event(
             }
             let action = event.action.as_deref()?;
             let label = event.label.as_deref()?;
-            if (action == "labeled"
-                && (spec.added.is_empty() || spec.added.iter().any(|l| l == label)))
-                || (action == "unlabeled"
-                    && (spec.removed.is_empty() || spec.removed.iter().any(|l| l == label)))
-            {
+            if label_matches_filters(action, label, &spec.added, &spec.removed) {
                 return Some(verdict_from_event(
                     Verdict::LabelMatched,
                     spec,
@@ -477,7 +481,7 @@ fn evaluate_issue_event(
         IssueEventMode::Closed => {
             if event.event == "issues" && event.action.as_deref() == Some("closed") {
                 return Some(verdict_from_event(
-                    Verdict::ClosedUnmerged,
+                    Verdict::EventMatched,
                     spec,
                     event,
                     event.state.clone(),
@@ -630,5 +634,93 @@ mod tests {
         let human = sample_event(7, "pull_request", Some("closed"));
         assert!(event_matches_watch(&spec, &human));
         assert!(is_urgent_event(&spec, &human));
+    }
+
+    #[test]
+    fn scopes_head_supersede_to_pr_and_ignores_stale_sha_checks() {
+        let spec = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ci),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            head: Some("pinned".to_owned()),
+            ..WaitSpec::default()
+        };
+
+        let mut other_pr_sync = sample_event(1, "pull_request", Some("synchronize"));
+        other_pr_sync.pr_numbers = vec![99];
+        other_pr_sync.head_sha = Some("other".to_owned());
+        assert!(evaluate_wait_event(&spec, &other_pr_sync).is_none());
+
+        let mut stale_check = sample_event(2, "check_run", Some("completed"));
+        stale_check.head_sha = Some("old".to_owned());
+        assert!(evaluate_wait_event(&spec, &stale_check).is_none());
+    }
+
+    #[test]
+    fn honors_label_added_only_and_issue_number_and_closed_exit_zero() {
+        let pr_spec = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Label),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            added: vec!["ready".to_owned()],
+            ..WaitSpec::default()
+        };
+        let mut unlabeled = sample_event(1, "pull_request", Some("unlabeled"));
+        unlabeled.label = Some("anything".to_owned());
+        assert!(evaluate_wait_event(&pr_spec, &unlabeled).is_none());
+
+        let mut labeled = sample_event(2, "pull_request", Some("labeled"));
+        labeled.label = Some("ready".to_owned());
+        assert_eq!(
+            evaluate_wait_event(&pr_spec, &labeled)
+                .expect("match")
+                .verdict,
+            Verdict::LabelMatched
+        );
+
+        let issue_spec = WaitSpec {
+            target: WaitTarget::Issue(IssueEventMode::Closed),
+            repo: "owner/repo".to_owned(),
+            issue_number: Some(77),
+            ..WaitSpec::default()
+        };
+        let mut empty_num = sample_event(3, "issues", Some("closed"));
+        empty_num.pr_numbers = Vec::new();
+        assert!(evaluate_wait_event(&issue_spec, &empty_num).is_none());
+
+        let mut matched = sample_event(4, "issues", Some("closed"));
+        matched.pr_numbers = vec![77];
+        let v = evaluate_wait_event(&issue_spec, &matched).expect("issue closed");
+        assert_eq!(v.verdict, Verdict::EventMatched);
+        assert_eq!(v.exit_code, 0);
+    }
+
+    #[test]
+    fn respects_until_complete_without_fail_fast_and_await_check() {
+        let spec = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Ci),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            until: CiUntil::Complete,
+            fail_fast: false,
+            await_check: vec!["build/*".to_owned()],
+            ..WaitSpec::default()
+        };
+        let mut failing = sample_event(1, "check_run", Some("completed"));
+        failing.conclusion = Some("failure".to_owned());
+        assert!(evaluate_wait_event(&spec, &failing).is_none());
+
+        let mut unrelated_ok = sample_event(2, "check_run", Some("completed"));
+        unrelated_ok.context = Some("lint".to_owned());
+        assert!(evaluate_wait_event(&spec, &unrelated_ok).is_none());
+
+        let mut awaited_ok = sample_event(3, "check_run", Some("completed"));
+        awaited_ok.context = Some("build/linux".to_owned());
+        assert_eq!(
+            evaluate_wait_event(&spec, &awaited_ok)
+                .expect("awaited")
+                .verdict,
+            Verdict::Complete
+        );
     }
 }

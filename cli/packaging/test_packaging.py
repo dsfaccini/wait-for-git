@@ -15,6 +15,8 @@ import tempfile
 import unittest
 import zipfile
 
+sys.dont_write_bytecode = True
+
 PACKAGING_DIR = pathlib.Path(__file__).resolve().parent
 CLI_DIR = PACKAGING_DIR.parent
 REPO_ROOT = CLI_DIR.parent
@@ -44,6 +46,20 @@ def find_or_build_binary() -> pathlib.Path:
 def expected_sha256(data: bytes) -> str:
     digest = hashlib.sha256(data).digest()
     return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def gzip_header_filename(tgz_bytes: bytes) -> bytes:
+    if len(tgz_bytes) < 10 or tgz_bytes[:2] != b"\x1f\x8b":
+        raise ValueError("not a gzip stream")
+    flags = tgz_bytes[3]
+    if not (flags & 0x08):  # FNAME
+        return b""
+    idx = 10
+    if flags & 0x04:  # FEXTRA
+        xlen = int.from_bytes(tgz_bytes[idx : idx + 2], "little")
+        idx += 2 + xlen
+    end = tgz_bytes.index(b"\x00", idx)
+    return tgz_bytes[idx:end]
 
 
 class PackagingTest(unittest.TestCase):
@@ -111,6 +127,7 @@ class PackagingTest(unittest.TestCase):
                         data = zf.read(member_name)
                         if alias != "wfg":
                             self.assertLess(len(data), 100, "alias wrapper must not duplicate binary")
+                            self.assertIn(b'dirname -- "$0"', data)
                         target = extract_dir / str(alias)
                         target.write_bytes(data)
                         target.chmod(mode)
@@ -121,7 +138,7 @@ class PackagingTest(unittest.TestCase):
                         [str(extract_dir / "wait-for-git"), "--version"],
                     ):
                         res = subprocess.run(cmd, check=True, capture_output=True, text=True)
-                        self.assertIn("wfg 0.1.0", res.stdout)
+                        self.assertIn(f"wfg {self.version}", res.stdout)
 
                     skill = subprocess.run(
                         [str(extract_dir / "waitforgit"), "skill"],
@@ -153,6 +170,7 @@ class PackagingTest(unittest.TestCase):
                     out_dir=out_dir,
                 )
                 self.assertTrue(tgz_path.is_file())
+                self.assertEqual(gzip_header_filename(tgz_path.read_bytes()), b"")
                 pkg_json = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
                 self.assertEqual(pkg_json["name"], pkg)
                 self.assertEqual(
@@ -178,7 +196,64 @@ class PackagingTest(unittest.TestCase):
                         capture_output=True,
                         text=True,
                     )
-                    self.assertIn("wfg 0.1.0", res.stdout)
+                    self.assertIn(f"wfg {self.version}", res.stdout)
+
+    def test_wheel_and_npm_outputs_are_byte_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            w1 = build_wheels.build_wheel(
+                dist_name="wfg",
+                version=self.version,
+                platform_tag=self.platform_tag,
+                binary_path=self.binary,
+                names_cfg=self.names_cfg,
+                license_bytes=self.license_bytes,
+                notice_bytes=self.notice_bytes,
+                out_dir=pathlib.Path(tmp1),
+            )
+            w2 = build_wheels.build_wheel(
+                dist_name="wfg",
+                version=self.version,
+                platform_tag=self.platform_tag,
+                binary_path=self.binary,
+                names_cfg=self.names_cfg,
+                license_bytes=self.license_bytes,
+                notice_bytes=self.notice_bytes,
+                out_dir=pathlib.Path(tmp2),
+            )
+            self.assertEqual(
+                hashlib.sha256(w1.read_bytes()).hexdigest(),
+                hashlib.sha256(w2.read_bytes()).hexdigest(),
+            )
+
+            _, t1 = build_npm.build_npm_package(
+                pkg_name="wfg",
+                version=self.version,
+                binary_path=self.binary,
+                names_cfg=self.names_cfg,
+                license_bytes=self.license_bytes,
+                notice_bytes=self.notice_bytes,
+                out_dir=pathlib.Path(tmp1),
+            )
+            _, t2 = build_npm.build_npm_package(
+                pkg_name="wfg",
+                version=self.version,
+                binary_path=self.binary,
+                names_cfg=self.names_cfg,
+                license_bytes=self.license_bytes,
+                notice_bytes=self.notice_bytes,
+                out_dir=pathlib.Path(tmp2),
+            )
+            self.assertEqual(
+                hashlib.sha256(t1.read_bytes()).hexdigest(),
+                hashlib.sha256(t2.read_bytes()).hexdigest(),
+            )
+
+    def test_rejects_unsafe_tokens(self) -> None:
+        for bad in ("../evil", "a/b", "a\\b", "a,b", "a\nb", ""):
+            with self.assertRaises(ValueError):
+                build_wheels.validate_token("test", bad)
+            with self.assertRaises(ValueError):
+                build_npm.validate_token("test", bad)
 
 
 if __name__ == "__main__":

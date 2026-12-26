@@ -4,14 +4,36 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import io
 import json
 import pathlib
+import re
 import sys
 import tarfile
 
-WRAPPER_SCRIPT = b'#!/bin/sh\nexec "$(dirname "$0")/wfg" "$@"\n'
 DETERMINISTIC_MTIME = 1767225600  # 2026-01-01T00:00:00Z
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_token(label: str, value: str) -> str:
+    if (
+        not value
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or "," in value
+        or "\n" in value
+        or "\r" in value
+        or not SAFE_TOKEN_RE.match(value)
+    ):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def make_wrapper_script(primary: str) -> bytes:
+    validate_token("primary_command", primary)
+    return f'#!/bin/sh\nexec "$(dirname -- "$0")/{primary}" "$@"\n'.encode("utf-8")
 
 
 def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> None:
@@ -51,8 +73,14 @@ def build_npm_package(
     notice_bytes: bytes,
     out_dir: pathlib.Path,
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    primary = str(names_cfg["primary_command"])
-    aliases = [str(a) for a in names_cfg["aliases"]]  # type: ignore[union-attr]
+    validate_token("pkg_name", pkg_name)
+    validate_token("version", version)
+    primary = validate_token("primary_command", str(names_cfg["primary_command"]))
+    raw_aliases = names_cfg["aliases"]
+    if not isinstance(raw_aliases, list):
+        raise ValueError("aliases must be a list")
+    aliases = [validate_token("alias", str(a)) for a in raw_aliases]
+    wrapper = make_wrapper_script(primary)
     binary_bytes = binary_path.read_bytes()
 
     pkg_dir = out_dir / pkg_name
@@ -68,7 +96,7 @@ def build_npm_package(
     ]
     for alias in aliases:
         if alias != primary:
-            files.append((f"bin/{alias}", WRAPPER_SCRIPT, 0o755))
+            files.append((f"bin/{alias}", wrapper, 0o755))
     files.sort(key=lambda item: item[0])
 
     for rel, data, mode in files:
@@ -78,9 +106,18 @@ def build_npm_package(
         dest.chmod(mode)
 
     tgz_path = out_dir / f"{pkg_name}-{version}.tgz"
-    with tarfile.open(tgz_path, mode="w:gz") as tf:
-        for rel, data, mode in files:
-            add_tar_bytes(tf, f"package/{rel}", data, mode)
+    # Write gzip with empty filename and fixed mtime so .tgz is byte-deterministic
+    # and never embeds local build paths in the gzip header.
+    with tgz_path.open("wb") as raw_out:
+        with gzip.GzipFile(
+            filename="",
+            mode="wb",
+            fileobj=raw_out,
+            mtime=DETERMINISTIC_MTIME,
+        ) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                for rel, data, mode in files:
+                    add_tar_bytes(tf, f"package/{rel}", data, mode)
 
     return pkg_dir, tgz_path
 

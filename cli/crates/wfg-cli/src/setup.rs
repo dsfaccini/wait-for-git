@@ -2,14 +2,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wfg_mux::{UpstreamError, http_post_form_json, http_post_json};
+use wfg_proto::parse::{validate_gateway_url, validate_machine_key};
 use wfg_proto::{
     AuthExchangeRequest, AuthExchangeResponse, DeviceCodeResponse, DeviceTokenResponse,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_GITHUB_CLIENT_ID: &str = "Ov23li_placeholder_wfg_app";
 pub const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const MAX_DEVICE_EXPIRES_IN_SECS: u64 = 3600;
 
 /// Abstraction over the HTTP steps of GitHub Device Flow + one-time `/v1/auth/exchange`
 /// so the full state machine is deterministically unit-testable offline.
@@ -71,16 +73,15 @@ impl AuthFlowClient for HttpAuthFlowClient {
         github_access_token: &str,
         label: Option<&str>,
     ) -> Result<AuthExchangeResponse, UpstreamError> {
-        let base = gateway_url.trim().trim_end_matches('/');
+        let base = validate_gateway_url(gateway_url)
+            .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
         let url = format!("{base}/v1/auth/exchange");
-        let body = AuthExchangeRequest {
+        let mut body = AuthExchangeRequest {
             github_access_token: github_access_token.to_owned(),
             label: label.map(str::to_owned),
         };
         let result = http_post_json(&url, &body, None, self.timeout);
-        // Zeroize our transient copy of the ghu_ token before returning.
-        let mut copy = body.github_access_token;
-        copy.zeroize();
+        body.github_access_token.zeroize();
         result
     }
 }
@@ -98,15 +99,19 @@ pub fn run_device_flow_exchange<
     mut on_code: F,
     mut sleep_fn: S,
 ) -> Result<AuthExchangeResponse, String> {
+    let validated_url = validate_gateway_url(gateway_url).map_err(|e| e.to_string())?;
     let code = client
         .request_device_code(client_id, "read:user")
         .map_err(|e| format!("failed to start GitHub Device Flow: {e}"))?;
     on_code(&code);
 
-    let mut interval_secs = code.interval.max(1);
-    let expires_at = Instant::now() + Duration::from_secs(code.expires_in.max(1));
+    let mut interval_secs = code.interval.clamp(1, 300);
+    let capped_expires = code.expires_in.clamp(1, MAX_DEVICE_EXPIRES_IN_SECS);
+    let expires_at = Instant::now()
+        .checked_add(Duration::from_secs(capped_expires))
+        .ok_or_else(|| "invalid device flow expiry duration".to_owned())?;
 
-    let mut ghu_token = loop {
+    let ghu_token = loop {
         if Instant::now() >= expires_at {
             return Err("GitHub Device Flow code expired before authorization".to_owned());
         }
@@ -116,12 +121,15 @@ pub fn run_device_flow_exchange<
             .map_err(|e| format!("Device Flow poll failed: {e}"))?;
 
         if let Some(token) = resp.access_token {
-            break token;
+            break Zeroizing::new(token);
         }
         match resp.error.as_deref() {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
-                interval_secs = resp.interval.unwrap_or(interval_secs.saturating_add(5));
+                interval_secs = resp
+                    .interval
+                    .unwrap_or(interval_secs.saturating_add(5))
+                    .clamp(1, 300);
                 continue;
             }
             Some("expired_token") => {
@@ -140,13 +148,11 @@ pub fn run_device_flow_exchange<
         }
     };
 
-    let exchanged = client.exchange_token(gateway_url, &ghu_token, Some("wfg-cli"));
-    // Always wipe the raw ghu_ OAuth token from memory immediately after exchange.
-    ghu_token.zeroize();
-    let response = exchanged.map_err(|e| format!("token exchange failed: {e}"))?;
-    if !response.api_key.starts_with("wfg_") {
-        return Err("Gateway exchange did not return a wfg_ Machine Key".to_owned());
-    }
+    let response = client
+        .exchange_token(&validated_url, ghu_token.as_str(), Some("wfg-cli"))
+        .map_err(|e| format!("token exchange failed: {e}"))?;
+    drop(ghu_token);
+    validate_machine_key(&response.api_key).map_err(|e| format!("invalid exchanged key: {e}"))?;
     Ok(response)
 }
 
@@ -164,6 +170,7 @@ mod tests {
         polls: RefCell<VecDeque<DeviceTokenResponse>>,
         exchange_ok: bool,
         saw_ghu: RefCell<bool>,
+        expires_in: u64,
     }
 
     impl AuthFlowClient for FakeAuthClient {
@@ -176,7 +183,7 @@ mod tests {
                 device_code: "dev-code".to_owned(),
                 user_code: "ABCD-1234".to_owned(),
                 verification_uri: "https://github.com/login/device".to_owned(),
-                expires_in: 60,
+                expires_in: self.expires_in,
                 interval: 1,
             })
         }
@@ -215,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_pending_slow_down_and_exchanges_for_wfg_key() {
+    fn handles_pending_slow_down_and_caps_huge_expires_in() {
         let client = FakeAuthClient {
             polls: RefCell::new(VecDeque::from([
                 DeviceTokenResponse {
@@ -245,6 +252,7 @@ mod tests {
             ])),
             exchange_ok: true,
             saw_ghu: RefCell::new(false),
+            expires_in: u64::MAX,
         };
 
         let mut sleeps = Vec::new();
@@ -265,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_access_denied_and_expired_token() {
+    fn rejects_access_denied_and_expired_token_and_insecure_gateway() {
         for err_name in ["access_denied", "expired_token"] {
             let client = FakeAuthClient {
                 polls: RefCell::new(VecDeque::from([DeviceTokenResponse {
@@ -278,6 +286,7 @@ mod tests {
                 }])),
                 exchange_ok: true,
                 saw_ghu: RefCell::new(false),
+                expires_in: 60,
             };
             let err = run_device_flow_exchange(
                 &client,
@@ -289,5 +298,22 @@ mod tests {
             .expect_err("must fail");
             assert!(err.contains("expired") || err.contains("denied"));
         }
+
+        let client = FakeAuthClient {
+            polls: RefCell::new(VecDeque::new()),
+            exchange_ok: true,
+            saw_ghu: RefCell::new(false),
+            expires_in: 60,
+        };
+        assert!(
+            run_device_flow_exchange(
+                &client,
+                "http://insecure.example.com",
+                "cid",
+                |_| {},
+                |_| {}
+            )
+            .is_err()
+        );
     }
 }

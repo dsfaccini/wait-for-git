@@ -8,15 +8,37 @@ import base64
 import hashlib
 import json
 import pathlib
+import re
 import stat
 import sys
 import zipfile
 
 DETERMINISTIC_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
-WRAPPER_SCRIPT = b'#!/bin/sh\nexec "$(dirname "$0")/wfg" "$@"\n'
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_token(label: str, value: str) -> str:
+    if (
+        not value
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or "," in value
+        or "\n" in value
+        or "\r" in value
+        or not SAFE_TOKEN_RE.match(value)
+    ):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def make_wrapper_script(primary: str) -> bytes:
+    validate_token("primary_command", primary)
+    return f'#!/bin/sh\nexec "$(dirname -- "$0")/{primary}" "$@"\n'.encode("utf-8")
 
 
 def normalize_dist_name(name: str) -> str:
+    validate_token("package name", name)
     return name.replace("-", "_").replace(".", "_").lower()
 
 
@@ -35,8 +57,7 @@ def add_zip_entry(
     info = zipfile.ZipInfo(filename=arcname, date_time=DETERMINISTIC_ZIP_DATE)
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 3  # Unix
-    file_type = stat.S_IFREG
-    info.external_attr = ((file_type | mode) << 16) & 0xFFFFFFFF
+    info.external_attr = ((stat.S_IFREG | mode) << 16) & 0xFFFFFFFF
     zf.writestr(info, data)
     return (arcname, sha256_record_digest(data), len(data))
 
@@ -77,8 +98,16 @@ def build_wheel(
     notice_bytes: bytes,
     out_dir: pathlib.Path,
 ) -> pathlib.Path:
-    primary = str(names_cfg["primary_command"])
-    aliases = [str(a) for a in names_cfg["aliases"]]  # type: ignore[union-attr]
+    validate_token("dist_name", dist_name)
+    validate_token("version", version)
+    validate_token("platform_tag", platform_tag)
+    primary = validate_token("primary_command", str(names_cfg["primary_command"]))
+    raw_aliases = names_cfg["aliases"]
+    if not isinstance(raw_aliases, list):
+        raise ValueError("aliases must be a list")
+    aliases = [validate_token("alias", str(a)) for a in raw_aliases]
+    wrapper = make_wrapper_script(primary)
+
     dist_norm = normalize_dist_name(dist_name)
     dist_info = f"{dist_norm}-{version}.dist-info"
     data_scripts = f"{dist_norm}-{version}.data/scripts"
@@ -91,7 +120,7 @@ def build_wheel(
     ]
     for alias in aliases:
         if alias != primary:
-            entries.append((f"{data_scripts}/{alias}", WRAPPER_SCRIPT, 0o755))
+            entries.append((f"{data_scripts}/{alias}", wrapper, 0o755))
 
     entries.extend(
         [

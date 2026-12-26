@@ -215,6 +215,116 @@ pub fn parse_quiet_hours(input: &str) -> Result<QuietHours, ProtoError> {
     })
 }
 
+/// Validate a `wfg_` Machine Key, rejecting empty bodies, GitHub tokens, and control chars.
+pub fn validate_machine_key(key: &str) -> Result<(), ProtoError> {
+    if key
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProtoError::InvalidMachineKey(
+            "machine key must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    for prefix in ["ghu_", "ghp_", "gho_", "ghs_", "github_pat_"] {
+        if key.starts_with(prefix) {
+            return Err(ProtoError::InvalidMachineKey(
+                "refusing raw GitHub token; expected a wfg_ Machine Key".to_owned(),
+            ));
+        }
+    }
+    let body = key.strip_prefix("wfg_").ok_or_else(|| {
+        ProtoError::InvalidMachineKey("expected a wfg_ Machine Key prefix".to_owned())
+    })?;
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ProtoError::InvalidMachineKey(
+            "wfg_ Machine Key body must contain only [A-Za-z0-9_-]".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]"
+}
+
+/// Validate a Gateway base URL: requires `https://` or `wss://` (allowing
+/// plaintext `http://`/`ws://` only for explicit loopback hosts) and rejects
+/// userinfo, query strings, fragments, and whitespace/control characters.
+pub fn validate_gateway_url(raw: &str) -> Result<String, ProtoError> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProtoError::InvalidGatewayUrl(
+            "gateway URL must be non-empty without whitespace or control characters".to_owned(),
+        ));
+    }
+    if raw.contains('@') || raw.contains('?') || raw.contains('#') || raw.contains('\\') {
+        return Err(ProtoError::InvalidGatewayUrl(
+            "gateway URL must not contain userinfo, query strings, fragments, or backslashes"
+                .to_owned(),
+        ));
+    }
+    let trimmed = raw.trim_end_matches('/');
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| ProtoError::InvalidGatewayUrl("missing URL scheme".to_owned()))?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let is_plain = match scheme_lower.as_str() {
+        "https" | "wss" => false,
+        "http" | "ws" => true,
+        _ => {
+            return Err(ProtoError::InvalidGatewayUrl(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(ProtoError::InvalidGatewayUrl("missing host".to_owned()));
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| ProtoError::InvalidGatewayUrl("unterminated IPv6 host".to_owned()))?;
+        let host = format!("[{ipv6}]");
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(ProtoError::InvalidGatewayUrl(
+                "invalid host/port".to_owned(),
+            ));
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h.to_owned(), Some(p))
+    } else {
+        (authority.to_owned(), None)
+    };
+    if host.is_empty() {
+        return Err(ProtoError::InvalidGatewayUrl("missing host".to_owned()));
+    }
+    if let Some(p) = port_opt
+        && (p.is_empty() || p.parse::<u16>().is_err() || p == "0")
+    {
+        return Err(ProtoError::InvalidGatewayUrl("invalid port".to_owned()));
+    }
+    if is_plain && !is_loopback_host(&host) {
+        return Err(ProtoError::InvalidGatewayUrl(
+            "plaintext http:// and ws:// are allowed only for loopback hosts (localhost, 127.0.0.1, [::1])".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Linear-time glob matching supporting `*` (any sequence) and `?` (single char).
 #[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
@@ -343,5 +453,48 @@ mod tests {
         assert!(glob_match("ci/test-?", "ci/test-1"));
         assert!(!glob_match("ci/test-?", "ci/test-12"));
         assert!(glob_match("*", "anything"));
+    }
+
+    #[test]
+    fn validates_gateway_urls_and_machine_keys() {
+        assert_eq!(
+            validate_gateway_url("https://waitforgit.dev/").expect("https"),
+            "https://waitforgit.dev"
+        );
+        assert!(validate_gateway_url("wss://example.com:8443/v1/connect").is_ok());
+        assert!(validate_gateway_url("http://127.0.0.1:8787").is_ok());
+        assert!(validate_gateway_url("ws://localhost:8787/v1/connect").is_ok());
+        assert!(validate_gateway_url("http://[::1]:8787").is_ok());
+
+        for bad in [
+            "",
+            "http://example.com",
+            "ws://example.com",
+            "https://user:pass@example.com",
+            "https://example.com?token=1",
+            "https://example.com#frag",
+            "https://example.com\r\nInjected: 1",
+            "ftp://example.com",
+            "https://example.com:99999",
+            "https://example.com:0",
+        ] {
+            assert!(validate_gateway_url(bad).is_err(), "should reject {bad:?}");
+        }
+
+        assert!(validate_machine_key("wfg_abc123_DEF-456").is_ok());
+        for bad in [
+            "",
+            "wfg_",
+            "wfg_abc\n",
+            "wfg_abc def",
+            "ghu_secret",
+            "ghp_secret",
+            "gho_secret",
+            "ghs_secret",
+            "github_pat_secret",
+            "other_key",
+        ] {
+            assert!(validate_machine_key(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

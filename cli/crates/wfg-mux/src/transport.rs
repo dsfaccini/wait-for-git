@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use serde::Serialize;
@@ -10,11 +11,15 @@ use serde::de::DeserializeOwned;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 use tungstenite::http::header::AUTHORIZATION;
-use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Connector, Message, WebSocket, client_tls_with_config};
+use wfg_proto::parse::{validate_gateway_url, validate_machine_key};
 use wfg_proto::{GatewayClientFrame, GatewayServerFrame};
+use zeroize::Zeroizing;
+
+pub const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamError {
@@ -24,8 +29,8 @@ pub enum UpstreamError {
     Unavailable(String),
 }
 
-impl std::fmt::Display for UpstreamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disconnected(s) => write!(f, "upstream disconnected: {s}"),
             Self::AuthFailed(s) => write!(f, "authentication failed: {s}"),
@@ -48,6 +53,13 @@ pub trait UpstreamConnection: Send {
 
 pub trait UpstreamConnector: Send + Sync {
     fn connect(&self) -> Result<Box<dyn UpstreamConnection>, UpstreamError>;
+
+    fn connect_with_timeout(
+        &self,
+        _timeout: Duration,
+    ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        self.connect()
+    }
 }
 
 /// Build a `rustls` client configuration backed by `aws-lc-rs` (with post-quantum
@@ -64,10 +76,13 @@ pub fn build_rustls_client_config() -> Result<Arc<ClientConfig>, UpstreamError> 
     Ok(Arc::new(cfg))
 }
 
-/// Build a `ureq::Agent` sharing the `aws-lc-rs` + `webpki-roots` TLS stack.
+/// Build a `ureq::Agent` with redirects disabled sharing the `aws-lc-rs` + `webpki-roots` stack.
 pub fn build_http_agent(timeout: Duration) -> Result<ureq::Agent, UpstreamError> {
+    // Install aws-lc-rs as default BEFORE building ureq's rustls TlsConfig.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .max_redirects(0)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)
@@ -75,7 +90,6 @@ pub fn build_http_agent(timeout: Duration) -> Result<ureq::Agent, UpstreamError>
                 .build(),
         )
         .build();
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Ok(ureq::Agent::new_with_config(config))
 }
 
@@ -132,19 +146,16 @@ pub fn http_post_form_json<T: DeserializeOwned>(
         .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
 }
 
-/// Convert an `http(s)://` or `ws(s)://` Gateway base URL into its `/v1/connect` WebSocket URL.
+/// Convert a validated `http(s)://` or `ws(s)://` Gateway base URL into its `/v1/connect` WebSocket URL.
 pub fn gateway_ws_url(gateway_url: &str) -> Result<String, UpstreamError> {
-    let trimmed = gateway_url.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+    let validated =
+        validate_gateway_url(gateway_url).map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+    let ws_base = if let Some(rest) = validated.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+    } else if let Some(rest) = validated.strip_prefix("http://") {
         format!("ws://{rest}")
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
-        trimmed.to_owned()
     } else {
-        return Err(UpstreamError::Unavailable(format!(
-            "unsupported gateway URL scheme: {gateway_url}"
-        )));
+        validated
     };
     if ws_base.ends_with("/v1/connect") {
         Ok(ws_base)
@@ -157,8 +168,18 @@ pub fn gateway_ws_url(gateway_url: &str) -> Result<String, UpstreamError> {
 #[derive(Clone)]
 pub struct GatewayConnector {
     ws_url: String,
-    api_key: String,
+    api_key: Zeroizing<String>,
     connect_timeout: Duration,
+}
+
+impl fmt::Debug for GatewayConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayConnector")
+            .field("ws_url", &self.ws_url)
+            .field("api_key", &"[REDACTED]")
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 impl GatewayConnector {
@@ -168,9 +189,11 @@ impl GatewayConnector {
         connect_timeout: Duration,
     ) -> Result<Self, UpstreamError> {
         let ws_url = gateway_ws_url(gateway_url)?;
+        let key = api_key.into();
+        validate_machine_key(&key).map_err(|e| UpstreamError::AuthFailed(e.to_string()))?;
         Ok(Self {
             ws_url,
-            api_key: api_key.into(),
+            api_key: Zeroizing::new(key),
             connect_timeout,
         })
     }
@@ -183,10 +206,14 @@ impl GatewayConnector {
 
 struct WsConnection {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    last_read_timeout: Option<Duration>,
 }
 
 impl WsConnection {
     fn set_read_timeout(&mut self, timeout: Duration) {
+        if self.last_read_timeout == Some(timeout) {
+            return;
+        }
         let tcp = match self.socket.get_mut() {
             MaybeTlsStream::Plain(s) => Some(s),
             MaybeTlsStream::Rustls(s) => Some(s.get_mut()),
@@ -194,6 +221,7 @@ impl WsConnection {
         };
         if let Some(stream) = tcp {
             let _ = stream.set_read_timeout(Some(timeout));
+            self.last_read_timeout = Some(timeout);
         }
     }
 }
@@ -211,52 +239,54 @@ impl UpstreamConnection for WsConnection {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<GatewayServerFrame>, UpstreamError> {
-        self.set_read_timeout(timeout);
-        loop {
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    let parsed: GatewayServerFrame = serde_json::from_str(&text).map_err(|e| {
-                        UpstreamError::Protocol(format!("invalid server frame: {e}"))
-                    })?;
-                    return Ok(Some(parsed));
-                }
-                Ok(Message::Binary(bin)) => {
-                    let parsed: GatewayServerFrame = serde_json::from_slice(&bin).map_err(|e| {
-                        UpstreamError::Protocol(format!("invalid binary frame: {e}"))
-                    })?;
-                    return Ok(Some(parsed));
-                }
-                Ok(Message::Ping(payload)) => {
-                    let _ = self.socket.send(Message::Pong(payload));
-                }
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => {
-                    if let Some(cf) = frame
-                        && u16::from(cf.code) == wfg_proto::ROTATE_CLOSE_CODE
-                    {
-                        return Ok(Some(GatewayServerFrame::Rotate {
-                            reason: Some(cf.reason.to_string()),
-                            close_code: Some(wfg_proto::ROTATE_CLOSE_CODE),
-                        }));
-                    }
-                    return Err(UpstreamError::Disconnected(
-                        "server closed connection".to_owned(),
-                    ));
-                }
-                Ok(Message::Frame(_)) => {}
-                Err(tungstenite::Error::Io(ref err))
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    return Err(UpstreamError::Disconnected("connection closed".to_owned()));
-                }
-                Err(e) => return Err(UpstreamError::Disconnected(e.to_string())),
+        let started = Instant::now();
+        let remaining = timeout;
+        self.set_read_timeout(remaining);
+        match self.socket.read() {
+            Ok(Message::Text(text)) => {
+                let parsed: GatewayServerFrame = serde_json::from_str(&text)
+                    .map_err(|e| UpstreamError::Protocol(format!("invalid server frame: {e}")))?;
+                Ok(Some(parsed))
             }
+            Ok(Message::Binary(bin)) => {
+                let parsed: GatewayServerFrame = serde_json::from_slice(&bin)
+                    .map_err(|e| UpstreamError::Protocol(format!("invalid binary frame: {e}")))?;
+                Ok(Some(parsed))
+            }
+            Ok(Message::Ping(payload)) => {
+                let _ = self.socket.send(Message::Pong(payload));
+                Ok(Some(GatewayServerFrame::Pong))
+            }
+            Ok(Message::Pong(_)) => Ok(Some(GatewayServerFrame::Pong)),
+            Ok(Message::Close(frame)) => {
+                if let Some(cf) = frame
+                    && u16::from(cf.code) == wfg_proto::ROTATE_CLOSE_CODE
+                {
+                    return Ok(Some(GatewayServerFrame::Rotate {
+                        reason: Some(cf.reason.to_string()),
+                        close_code: Some(wfg_proto::ROTATE_CLOSE_CODE),
+                    }));
+                }
+                Err(UpstreamError::Disconnected(
+                    "server closed connection".to_owned(),
+                ))
+            }
+            Ok(Message::Frame(_)) => {
+                let _ = started;
+                Ok(None)
+            }
+            Err(tungstenite::Error::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                Err(UpstreamError::Disconnected("connection closed".to_owned()))
+            }
+            Err(e) => Err(UpstreamError::Disconnected(e.to_string())),
         }
     }
 
@@ -270,13 +300,25 @@ impl UpstreamConnection for WsConnection {
 
 impl UpstreamConnector for GatewayConnector {
     fn connect(&self) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        self.connect_with_timeout(self.connect_timeout)
+    }
+
+    fn connect_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+        let effective_timeout = self
+            .connect_timeout
+            .min(timeout)
+            .max(Duration::from_millis(50));
         let mut request = self
             .ws_url
             .clone()
             .into_client_request()
             .map_err(|e| UpstreamError::Unavailable(format!("invalid WS request: {e}")))?;
 
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
+        let bearer = Zeroizing::new(format!("Bearer {}", self.api_key.as_str()));
+        let auth_val = HeaderValue::from_str(bearer.as_str())
             .map_err(|_| UpstreamError::AuthFailed("invalid bearer token format".to_owned()))?;
         request.headers_mut().insert(AUTHORIZATION, auth_val);
 
@@ -293,7 +335,7 @@ impl UpstreamConnector for GatewayConnector {
         let mut last_err = None;
         let mut tcp = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.connect_timeout) {
+            match TcpStream::connect_timeout(&addr, effective_timeout) {
                 Ok(stream) => {
                     tcp = Some(stream);
                     break;
@@ -309,8 +351,8 @@ impl UpstreamConnector for GatewayConnector {
                     .unwrap_or_else(|| "no addresses".to_owned())
             ))
         })?;
-        let _ = stream.set_read_timeout(Some(self.connect_timeout));
-        let _ = stream.set_write_timeout(Some(self.connect_timeout));
+        let _ = stream.set_read_timeout(Some(effective_timeout));
+        let _ = stream.set_write_timeout(Some(effective_timeout));
 
         let connector = if is_tls {
             let tls_cfg = build_rustls_client_config()?;
@@ -319,25 +361,36 @@ impl UpstreamConnector for GatewayConnector {
             Some(Connector::Plain)
         };
 
+        let mut ws_config = WebSocketConfig::default();
+        ws_config.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+        ws_config.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+
         let (socket, response) =
-            client_tls_with_config(request, stream, None, connector).map_err(|e| match e {
-                tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))
-                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
-                {
-                    UpstreamError::AuthFailed(format!(
-                        "gateway rejected token (HTTP {})",
-                        resp.status()
-                    ))
-                }
-                other => UpstreamError::Unavailable(format!("WebSocket handshake failed: {other}")),
-            })?;
+            client_tls_with_config(request, stream, Some(ws_config), connector).map_err(
+                |e| match e {
+                    tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+                    {
+                        UpstreamError::AuthFailed(format!(
+                            "gateway rejected token (HTTP {})",
+                            resp.status()
+                        ))
+                    }
+                    other => {
+                        UpstreamError::Unavailable(format!("WebSocket handshake failed: {other}"))
+                    }
+                },
+            )?;
         if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
             return Err(UpstreamError::AuthFailed(format!(
                 "gateway rejected token (HTTP {})",
                 response.status()
             )));
         }
-        Ok(Box::new(WsConnection { socket }))
+        Ok(Box::new(WsConnection {
+            socket,
+            last_read_timeout: Some(effective_timeout),
+        }))
     }
 }
 
@@ -357,6 +410,7 @@ struct MockSharedState {
     closed_connections: usize,
     total_connections: usize,
     fail_connect_count: usize,
+    fail_next_connect_only: VecDeque<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -378,6 +432,11 @@ impl MockUpstreamConnector {
     pub fn set_fail_next_connects(&self, count: usize) {
         let mut guard = self.state.lock().expect("mock lock");
         guard.fail_connect_count = count;
+    }
+
+    pub fn push_connect_outcomes(&self, should_fail: Vec<bool>) {
+        let mut guard = self.state.lock().expect("mock lock");
+        guard.fail_next_connect_only.extend(should_fail);
     }
 
     #[must_use]
@@ -457,6 +516,13 @@ impl UpstreamConnection for MockConnection {
 impl UpstreamConnector for MockUpstreamConnector {
     fn connect(&self) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
         let mut guard = self.state.lock().expect("mock lock");
+        if let Some(should_fail) = guard.fail_next_connect_only.pop_front()
+            && should_fail
+        {
+            return Err(UpstreamError::Unavailable(
+                "mock scheduled connect failure".to_owned(),
+            ));
+        }
         if guard.fail_connect_count > 0 {
             guard.fail_connect_count -= 1;
             return Err(UpstreamError::Unavailable(

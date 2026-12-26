@@ -22,6 +22,8 @@ pub enum ProtoError {
     InvalidRemote(String),
     InvalidCursor(String),
     InvalidQuietHours(String),
+    InvalidGatewayUrl(String),
+    InvalidMachineKey(String),
     FrameTooLarge {
         max_bytes: usize,
     },
@@ -50,6 +52,8 @@ impl fmt::Display for ProtoError {
             Self::InvalidQuietHours(s) => {
                 write!(f, "invalid quiet hours '{s}' (expected HH:MM-HH:MM TZ)")
             }
+            Self::InvalidGatewayUrl(s) => write!(f, "invalid gateway URL: {s}"),
+            Self::InvalidMachineKey(s) => write!(f, "invalid machine key: {s}"),
             Self::FrameTooLarge { max_bytes } => {
                 write!(f, "IPC frame exceeded maximum size of {max_bytes} bytes")
             }
@@ -280,7 +284,7 @@ impl VerdictOutput {
             self.target.clone(),
         ];
         if let Some(sha) = &self.head_sha {
-            let short = &sha[..sha.len().min(7)];
+            let short: String = sha.chars().take(7).collect();
             parts.push(format!("sha={short}"));
         }
         if let Some(cursor) = &self.cursor {
@@ -490,7 +494,7 @@ impl WaitSpec {
             WaitTarget::Status => {
                 let ctx = self.context.as_deref().unwrap_or("*");
                 let sha = self.sha.as_deref().unwrap_or("head");
-                let short = &sha[..sha.len().min(7)];
+                let short: String = sha.chars().take(7).collect();
                 format!("status:{short}:{ctx}")
             }
             WaitTarget::Issue(mode) => match self.issue_number {
@@ -694,6 +698,7 @@ pub enum GatewayServerFrame {
     HeartbeatAck {
         server_time_ms: u64,
     },
+    Pong,
     Rotate {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -701,12 +706,14 @@ pub enum GatewayServerFrame {
         close_code: Option<u16>,
     },
     Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiter_id: Option<String>,
         code: u8,
         message: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCodeResponse {
     pub device_code: String,
     pub user_code: String,
@@ -716,11 +723,23 @@ pub struct DeviceCodeResponse {
     pub interval: u64,
 }
 
+impl fmt::Debug for DeviceCodeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCodeResponse")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
 const fn default_device_interval() -> u64 {
     5
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceTokenResponse {
     #[serde(default)]
     pub access_token: Option<String>,
@@ -736,7 +755,23 @@ pub struct DeviceTokenResponse {
     pub interval: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for DeviceTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceTokenResponse")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("error", &self.error)
+            .field("error_description", &self.error_description)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthExchangeRequest {
     pub github_access_token: String,
@@ -744,7 +779,16 @@ pub struct AuthExchangeRequest {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for AuthExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthExchangeRequest")
+            .field("github_access_token", &"[REDACTED]")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthExchangeResponse {
     pub api_key: String,
@@ -756,6 +800,18 @@ pub struct AuthExchangeResponse {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub gateway_url: Option<String>,
+}
+
+impl fmt::Debug for AuthExchangeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthExchangeResponse")
+            .field("api_key", &"[REDACTED]")
+            .field("key_id", &self.key_id)
+            .field("login", &self.login)
+            .field("expires_at", &self.expires_at)
+            .field("gateway_url", &self.gateway_url)
+            .finish()
+    }
 }
 
 /// Encode a value as a bounded newline-delimited JSON frame.
@@ -929,5 +985,35 @@ mod tests {
         let err =
             read_ipc_frame::<MuxRequest, _>(&mut cur, 64).expect_err("should reject oversized");
         assert!(matches!(err, ProtoError::FrameTooLarge { max_bytes: 64 }));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_sha_without_panicking_and_redacts_debug() {
+        let mut out = VerdictOutput::simple(Verdict::Ready, "owner/repo", "pr#1", None);
+        out.head_sha = Some("éééééééé".to_owned());
+        let line = out.summary_line();
+        assert!(line.contains("sha=ééééééé"));
+
+        let spec = WaitSpec {
+            target: WaitTarget::Status,
+            sha: Some("αβγδεζηθ".to_owned()),
+            context: Some("ci".to_owned()),
+            ..WaitSpec::default()
+        };
+        assert_eq!(spec.target_label(), "status:αβγδεζη:ci");
+
+        let ex_req = AuthExchangeRequest {
+            github_access_token: "ghu_super_secret".to_owned(),
+            label: Some("cli".to_owned()),
+        };
+        assert!(!format!("{ex_req:?}").contains("ghu_super_secret"));
+        let ex_resp = AuthExchangeResponse {
+            api_key: "wfg_super_secret".to_owned(),
+            key_id: Some("k1".to_owned()),
+            login: Some("octocat".to_owned()),
+            expires_at: None,
+            gateway_url: None,
+        };
+        assert!(!format!("{ex_resp:?}").contains("wfg_super_secret"));
     }
 }

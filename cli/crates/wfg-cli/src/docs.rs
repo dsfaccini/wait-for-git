@@ -28,7 +28,7 @@ pub const DOC_TOPICS: &[DocTopic] = &[
     },
     DocTopic {
         slug: "watch",
-        title: "Continuous watch and digest windows (wfg watch)",
+        title: "Continuous Watch and Digest Windows (wfg watch)",
         url: "https://waitforgit.dev/docs/watch",
         content: include_str!("../../../docs/watch.md"),
     },

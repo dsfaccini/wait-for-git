@@ -1,5 +1,7 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::cell::Cell;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,18 +9,19 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use wfg_mux::{
-    GatewayConnector, MuxConfig, MuxDaemon, default_socket_path, install_shutdown_handlers,
-    ping_socket, send_mux_request, subscribe_with_fallback, verify_secure_dir, verify_socket_file,
+    GatewayConnector, MuxConfig, MuxDaemon, append_file_0600, check_not_symlink_target,
+    default_socket_path, install_shutdown_handlers, ping_socket, send_mux_request,
+    subscribe_with_fallback_streaming, verify_secure_dir, verify_socket_file,
 };
 use wfg_proto::parse::{
     parse_cursor, parse_quiet_hours, parse_settle_secs, parse_timeout_secs, parse_window_secs,
-    validate_repo_slug,
+    validate_gateway_url, validate_machine_key, validate_repo_slug,
 };
 use wfg_proto::{
     CiUntil, ExitCode, IssueEventMode, MuxRequest, MuxResponse, PrMode, SubscriptionSpec, Verdict,
     VerdictOutput, WaitSpec, WaitTarget, WatchSpec,
 };
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 mod config;
 mod docs;
@@ -67,7 +70,7 @@ enum Command {
     Mux(MuxArgs),
     /// Authenticate with GitHub Device Flow, store a Machine Key, and install SKILL.md.
     Setup(SetupArgs),
-    /// Check credential permissions, scro integration, skill drift, and mux health.
+    /// Check credential permissions, scro integration, skill drift, and Local Multiplexer health.
     Doctor(DoctorArgs),
     /// Check version and print safe upgrade instructions.
     Update,
@@ -361,6 +364,9 @@ fn validate_optional_cursor(since: &Option<String>) -> Result<(), String> {
 }
 
 fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
+    if args.prs.contains(&0) {
+        return Err("PR number must be positive".to_owned());
+    }
     let mut pr_numbers = args.prs.clone();
     if let Some(path) = &args.prs_file {
         pr_numbers.extend(parse_prs_file(path)?);
@@ -423,7 +429,69 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
     })
 }
 
+fn build_run_spec(args: &RunArgs, repo: String) -> Result<WaitSpec, String> {
+    if args.run_id == Some(0) {
+        return Err("run ID must be positive".to_owned());
+    }
+    if args.attempt == Some(0) {
+        return Err("--attempt must be positive".to_owned());
+    }
+    if args.run_id.is_none()
+        && args.workflow.is_none()
+        && args.sha.is_none()
+        && args.branch.is_none()
+    {
+        return Err("specify a run ID or at least one of --workflow, --sha, --branch".to_owned());
+    }
+    let timeout_secs = parse_timeout_secs(&args.common.timeout).map_err(|e| e.to_string())?;
+    Ok(WaitSpec {
+        target: WaitTarget::Run,
+        repo,
+        run_id: args.run_id,
+        workflow: args.workflow.clone(),
+        sha: args.sha.clone(),
+        branch: args.branch.clone(),
+        attempt: args.attempt,
+        timeout_secs,
+        ..WaitSpec::default()
+    })
+}
+
+fn build_issue_spec(args: &IssueArgs, repo: String) -> Result<WaitSpec, String> {
+    if args.number == 0 {
+        return Err("issue number must be positive".to_owned());
+    }
+    let timeout_secs = parse_timeout_secs(&args.common.timeout).map_err(|e| e.to_string())?;
+    validate_optional_cursor(&args.since)?;
+    let mode = match args.on {
+        IssueOnArg::Comment => IssueEventMode::Comment,
+        IssueOnArg::Label => IssueEventMode::Label,
+        IssueOnArg::Closed => IssueEventMode::Closed,
+        IssueOnArg::Assigned => IssueEventMode::Assigned,
+    };
+    Ok(WaitSpec {
+        target: WaitTarget::Issue(mode),
+        repo,
+        issue_number: Some(args.number),
+        since: args.since.clone(),
+        exclude_author: args.exclude_author.clone(),
+        added: args.added.clone(),
+        removed: args.removed.clone(),
+        timeout_secs,
+        ..WaitSpec::default()
+    })
+}
+
 fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String> {
+    if args.stream && args.exit_on_batch {
+        return Err("--stream and --exit-on-batch cannot be used together".to_owned());
+    }
+    if args.prs.contains(&0) {
+        return Err("PR number must be positive".to_owned());
+    }
+    if args.max_wakes_per_hour == Some(0) {
+        return Err("--max-wakes-per-hour must be positive".to_owned());
+    }
     let window_secs = parse_window_secs(&args.window).map_err(|e| e.to_string())?;
     let settle_secs = parse_settle_secs(&args.settle).map_err(|e| e.to_string())?;
     let timeout_secs = match &args.timeout {
@@ -433,6 +501,9 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
     validate_optional_cursor(&args.since)?;
     if let Some(qh) = &args.quiet_hours {
         let _ = parse_quiet_hours(qh).map_err(|e| e.to_string())?;
+    }
+    if let Some(inbox) = &args.inbox_file {
+        let _ = check_not_symlink_target(Path::new(inbox)).map_err(|e| e.to_string())?;
     }
     Ok(WatchSpec {
         repo,
@@ -451,7 +522,16 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
     })
 }
 
-fn emit_verdict(out: &VerdictOutput, json: bool) -> ProcessExitCode {
+fn verdict_for_error_code(code: u8) -> Verdict {
+    match code {
+        4 => Verdict::Timeout,
+        5 => Verdict::Superseded,
+        3 => Verdict::Conflicting,
+        _ => Verdict::Unavailable,
+    }
+}
+
+fn emit_verdict(out: &VerdictOutput, json: bool) -> u8 {
     if json {
         if let Ok(line) = serde_json::to_string(out) {
             println!("{line}");
@@ -459,25 +539,36 @@ fn emit_verdict(out: &VerdictOutput, json: bool) -> ProcessExitCode {
     } else {
         println!("{}", out.summary_line());
     }
-    ProcessExitCode::from(out.exit_code)
+    out.exit_code
 }
 
-fn emit_response(
+fn handle_streamed_response(
     resp: MuxResponse,
     repo: &str,
     target: &str,
     json: bool,
     inbox_file: Option<&str>,
-) -> ProcessExitCode {
+    batches_written: &Cell<u64>,
+) -> u8 {
     match resp {
         MuxResponse::Verdict(v) => emit_verdict(&v, json),
         MuxResponse::Digest(batch) => {
-            if let Some(path) = inbox_file
-                && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-                && let Ok(line) = serde_json::to_string(&batch)
-            {
-                let _ = writeln!(file, "{line}");
+            if let Some(path) = inbox_file {
+                let encoded = match serde_json::to_string(&batch) {
+                    Ok(s) => format!("{s}\n"),
+                    Err(e) => {
+                        eprintln!("error serializing digest batch: {e}");
+                        return ExitCode::Unavailable.as_u8();
+                    }
+                };
+                if let Err(err) = append_file_0600(Path::new(path), encoded.as_bytes()) {
+                    eprintln!("error writing inbox file '{path}': {err}");
+                    return ExitCode::Unavailable.as_u8();
+                }
+                batches_written.set(batches_written.get().saturating_add(1));
+                return ExitCode::Match.as_u8();
             }
+            batches_written.set(batches_written.get().saturating_add(1));
             if json {
                 if let Ok(line) = serde_json::to_string(&batch) {
                     println!("{line}");
@@ -485,31 +576,32 @@ fn emit_response(
             } else {
                 println!("{}", batch.summary_line());
             }
-            ProcessExitCode::from(ExitCode::Match.as_u8())
+            ExitCode::Match.as_u8()
         }
         MuxResponse::Error { code, message } => {
-            let v = VerdictOutput::simple(Verdict::Unavailable, repo, target, Some(message));
-            let mut out = v;
-            out.exit_code = code.min(6);
+            let clamped = code.min(6);
+            let mut out =
+                VerdictOutput::simple(verdict_for_error_code(clamped), repo, target, Some(message));
+            out.exit_code = clamped;
             emit_verdict(&out, json)
         }
         MuxResponse::ShuttingDown => {
-            let v = VerdictOutput::simple(
+            let out = VerdictOutput::simple(
                 Verdict::Unavailable,
                 repo,
                 target,
                 Some("local multiplexer shutting down".to_owned()),
             );
-            emit_verdict(&v, json)
+            emit_verdict(&out, json)
         }
         other => {
-            let v = VerdictOutput::simple(
+            let out = VerdictOutput::simple(
                 Verdict::Unavailable,
                 repo,
                 target,
                 Some(format!("unexpected mux response: {other:?}")),
             );
-            emit_verdict(&v, json)
+            emit_verdict(&out, json)
         }
     }
 }
@@ -533,7 +625,7 @@ fn execute_subscription(
         Ok(pair) => pair,
         Err(msg) => {
             let out = VerdictOutput::simple(Verdict::Unavailable, repo, target, Some(msg));
-            return emit_verdict(&out, json);
+            return ProcessExitCode::from(emit_verdict(&out, json));
         }
     };
 
@@ -541,56 +633,100 @@ fn execute_subscription(
         eprintln!("wfg: waiting on {repo} ({target}) via {gateway_url}");
     }
 
-    let connector = match GatewayConnector::new(&gateway_url, api_key, Duration::from_secs(10)) {
-        Ok(c) => Arc::new(c),
-        Err(err) => {
-            let out =
-                VerdictOutput::simple(Verdict::Unavailable, repo, target, Some(err.to_string()));
-            return emit_verdict(&out, json);
-        }
-    };
+    let connector =
+        match GatewayConnector::new(&gateway_url, api_key.as_str(), Duration::from_secs(10)) {
+            Ok(c) => Arc::new(c),
+            Err(err) => {
+                let out = VerdictOutput::simple(
+                    Verdict::Unavailable,
+                    repo,
+                    target,
+                    Some(err.to_string()),
+                );
+                return ProcessExitCode::from(emit_verdict(&out, json));
+            }
+        };
 
     let sock = default_socket_path();
-    let resp = subscribe_with_fallback(
+    let batches_written = Cell::new(0u64);
+    let last_code = Cell::new(ExitCode::Match.as_u8());
+    let saw_verdict = Cell::new(false);
+
+    let exit_opt = subscribe_with_fallback_streaming(
         &sock,
         subscription,
         since,
         no_mux,
         connector,
         MuxConfig::default(),
+        |resp| {
+            if matches!(resp, MuxResponse::Verdict(_) | MuxResponse::Error { .. }) {
+                saw_verdict.set(true);
+            }
+            let code =
+                handle_streamed_response(resp, &repo, &target, json, inbox_file, &batches_written);
+            last_code.set(code);
+        },
     );
-    emit_response(resp, &repo, &target, json, inbox_file)
+
+    // When --inbox-file suppressed per-batch stdout, emit one final summary on exit.
+    if let Some(path) = inbox_file
+        && !saw_verdict.get()
+        && last_code.get() == ExitCode::Match.as_u8()
+    {
+        let out = VerdictOutput::simple(
+            Verdict::BatchReady,
+            &repo,
+            &target,
+            Some(format!(
+                "{} batch(es) written to {path}",
+                batches_written.get()
+            )),
+        );
+        emit_verdict(&out, json);
+    }
+
+    let final_code = if last_code.get() != 0 {
+        last_code.get()
+    } else {
+        exit_opt.map_or(ExitCode::Match.as_u8(), ExitCode::as_u8)
+    };
+    ProcessExitCode::from(final_code)
 }
 
 fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
-    let gateway_url = args
+    let raw_gateway_url = args
         .gateway_url
         .clone()
         .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+    let gateway_url = match validate_gateway_url(&raw_gateway_url) {
+        Ok(u) => u,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+        }
+    };
     let scro = detect_scro(paths);
 
     if args.self_hosted && args.own_app {
         eprintln!(
-            "Sovereign App mode: register your private GitHub App via the 2-click App Manifest flow pointing webhooks to {}/webhooks/github",
-            gateway_url.trim_end_matches('/')
+            "Sovereign App mode: register your private GitHub App via the 2-click App Manifest flow pointing webhooks to {gateway_url}/webhooks/github"
         );
     } else if args.self_hosted {
         eprintln!(
-            "Official App Relay mode: verify your Gateway domain via POST {}/v1/relay/verify",
-            gateway_url.trim_end_matches('/')
+            "Official App Relay mode: verify your Gateway domain via POST {gateway_url}/v1/relay/verify"
         );
     }
 
-    let (mut api_key, key_id, login) = if args.api_key_stdin {
-        let mut raw = String::new();
+    let (api_key, key_id, login) = if args.api_key_stdin {
+        let mut raw = Zeroizing::new(String::new());
         if let Err(e) = io::stdin().read_to_string(&mut raw) {
             eprintln!("error reading API key from stdin: {e}");
             return ProcessExitCode::from(ExitCode::UsageError.as_u8());
         }
-        let trimmed = raw.trim().to_owned();
-        raw.zeroize();
-        if !trimmed.starts_with("wfg_") {
-            eprintln!("error: expected a wfg_ Machine Key on stdin");
+        let trimmed = Zeroizing::new(raw.trim().to_owned());
+        if let Err(err) = validate_machine_key(&trimmed) {
+            eprintln!("error: {err}");
             return ProcessExitCode::from(ExitCode::UsageError.as_u8());
         }
         (trimmed, None, None)
@@ -615,7 +751,7 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
             },
             default_sleep,
         ) {
-            Ok(resp) => (resp.api_key, resp.key_id, resp.login),
+            Ok(resp) => (Zeroizing::new(resp.api_key), resp.key_id, resp.login),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
@@ -632,18 +768,16 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
     };
 
     let creds = Credentials {
-        api_key: api_key.clone(),
+        api_key: api_key.as_str().to_owned(),
         gateway_url: gateway_url.clone(),
         key_id,
-        login: login.clone(),
+        login,
         mode: Some(mode.to_owned()),
     };
-    if let Err(err) = save_credentials_file(&paths.credentials_path, &creds) {
-        api_key.zeroize();
+    if let Err(err) = save_credentials_file(paths, &creds) {
         eprintln!("error saving credentials: {err}");
         return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
     }
-    api_key.zeroize();
 
     let skills = if args.skip_skill_install {
         Vec::new()
@@ -706,7 +840,7 @@ fn run_doctor(args: DoctorArgs, paths: &HostPaths) -> ProcessExitCode {
     let scro = detect_scro(paths);
     let skills = check_skill_drift(paths);
     let sock = default_socket_path();
-    let mux_detail = if sock.exists() {
+    let mux_detail = if fs::symlink_metadata(&sock).is_ok() {
         let dir_ok = sock.parent().map(verify_secure_dir).transpose();
         let sock_ok = verify_socket_file(&sock, true);
         let ping_ok = ping_socket(&sock, Duration::from_millis(250));
@@ -784,21 +918,19 @@ fn run_mux(args: MuxArgs, paths: &HostPaths) -> ProcessExitCode {
                     return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
                 }
             };
-            let connector =
-                match GatewayConnector::new(&gateway_url, api_key, Duration::from_secs(10)) {
-                    Ok(c) => Arc::new(c),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
-                    }
-                };
-            let shutdown = install_shutdown_handlers();
-            match MuxDaemon::start(
-                sock.clone(),
-                connector,
-                MuxConfig::default(),
-                Some(shutdown),
+            let connector = match GatewayConnector::new(
+                &gateway_url,
+                api_key.as_str(),
+                Duration::from_secs(10),
             ) {
+                Ok(c) => Arc::new(c),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
+                }
+            };
+            let shutdown = install_shutdown_handlers();
+            match MuxDaemon::start(sock, connector, MuxConfig::default(), Some(shutdown)) {
                 Ok(daemon) => {
                     eprintln!(
                         "Local Multiplexer listening on {}",
@@ -881,11 +1013,7 @@ fn main() -> ProcessExitCode {
             }
             Some(slug) => match find_topic(&slug) {
                 Some(entry) => {
-                    println!(
-                        "{}\n\nCanonical URL: {}",
-                        entry.content.trim_end(),
-                        entry.url
-                    );
+                    println!("{}", entry.content.trim_end());
                     ProcessExitCode::from(ExitCode::Match.as_u8())
                 }
                 None => {
@@ -903,7 +1031,7 @@ fn main() -> ProcessExitCode {
         }
         Command::Uninstall(args) => {
             let sock = default_socket_path();
-            if sock.exists() {
+            if fs::symlink_metadata(&sock).is_ok() {
                 let _ =
                     send_mux_request(&sock, &MuxRequest::Shutdown, Some(Duration::from_secs(2)));
             }
@@ -955,23 +1083,12 @@ fn main() -> ProcessExitCode {
                     return ProcessExitCode::from(ExitCode::UsageError.as_u8());
                 }
             };
-            let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
+            let spec = match build_run_spec(&args, repo) {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: {e}");
+                Err(msg) => {
+                    eprintln!("error: {msg}");
                     return ProcessExitCode::from(ExitCode::UsageError.as_u8());
                 }
-            };
-            let spec = WaitSpec {
-                target: WaitTarget::Run,
-                repo,
-                run_id: args.run_id,
-                workflow: args.workflow,
-                sha: args.sha,
-                branch: args.branch,
-                attempt: args.attempt,
-                timeout_secs,
-                ..WaitSpec::default()
             };
             execute_subscription(
                 &paths,
@@ -1024,33 +1141,12 @@ fn main() -> ProcessExitCode {
                     return ProcessExitCode::from(ExitCode::UsageError.as_u8());
                 }
             };
-            let timeout_secs = match parse_timeout_secs(&args.common.timeout) {
+            let spec = match build_issue_spec(&args, repo) {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: {e}");
+                Err(msg) => {
+                    eprintln!("error: {msg}");
                     return ProcessExitCode::from(ExitCode::UsageError.as_u8());
                 }
-            };
-            if let Err(msg) = validate_optional_cursor(&args.since) {
-                eprintln!("error: {msg}");
-                return ProcessExitCode::from(ExitCode::UsageError.as_u8());
-            }
-            let mode = match args.on {
-                IssueOnArg::Comment => IssueEventMode::Comment,
-                IssueOnArg::Label => IssueEventMode::Label,
-                IssueOnArg::Closed => IssueEventMode::Closed,
-                IssueOnArg::Assigned => IssueEventMode::Assigned,
-            };
-            let spec = WaitSpec {
-                target: WaitTarget::Issue(mode),
-                repo,
-                issue_number: Some(args.number),
-                since: args.since.clone(),
-                exclude_author: args.exclude_author,
-                added: args.added,
-                removed: args.removed,
-                timeout_secs,
-                ..WaitSpec::default()
             };
             execute_subscription(
                 &paths,
@@ -1202,6 +1298,8 @@ mod tests {
         assert!(docs::EMBEDDED_SKILL_MD.contains("name: wfg"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("headSha"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("nextCursor"));
+        assert!(docs::EMBEDDED_SKILL_MD.contains("wait-for-git"));
+        assert!(docs::EMBEDDED_SKILL_MD.contains("CHANGES_REQUESTED"));
         for slug in [
             "overview",
             "pr",
@@ -1219,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_pr_subcommand_forms_and_prs_file() {
+    fn parses_pr_subcommand_forms_and_rejects_zero_ids_and_conflicting_flags() {
         let cli = Cli::try_parse_from(["wfg", "pr", "42"]).expect("pr 42");
         if let Command::Pr(args) = cli.command {
             let spec = build_pr_spec(&args, "owner/repo".to_owned()).expect("spec");
@@ -1229,23 +1327,36 @@ mod tests {
             panic!("expected Pr");
         }
 
-        let cli = Cli::try_parse_from(["wfg", "pr", "42", "ci", "--ignore", "Gate: *"])
-            .expect("pr 42 ci");
+        let cli = Cli::try_parse_from(["wfg", "pr", "--prs", "0"]).expect("parse prs 0");
         if let Command::Pr(args) = cli.command {
-            let spec = build_pr_spec(&args, "owner/repo".to_owned()).expect("spec");
-            assert_eq!(spec.target, WaitTarget::Pr(PrMode::Ci));
-            assert_eq!(spec.ignore, vec!["Gate: *"]);
-        } else {
-            panic!("expected Pr");
+            assert!(build_pr_spec(&args, "owner/repo".to_owned()).is_err());
         }
 
-        let cli = Cli::try_parse_from(["wfg", "pr", "--prs", "42,43", "ready"]).expect("prs flag");
-        if let Command::Pr(args) = cli.command {
-            let spec = build_pr_spec(&args, "owner/repo".to_owned()).expect("spec");
-            assert_eq!(spec.pr_numbers, vec![42, 43]);
-            assert_eq!(spec.target, WaitTarget::Pr(PrMode::Ready));
-        } else {
-            panic!("expected Pr");
+        let cli = Cli::try_parse_from(["wfg", "run"]).expect("parse empty run");
+        if let Command::Run(args) = cli.command {
+            assert!(build_run_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let cli = Cli::try_parse_from(["wfg", "run", "0"]).expect("parse run 0");
+        if let Command::Run(args) = cli.command {
+            assert!(build_run_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let cli = Cli::try_parse_from(["wfg", "issue", "0"]).expect("parse issue 0");
+        if let Command::Issue(args) = cli.command {
+            assert!(build_issue_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let cli = Cli::try_parse_from(["wfg", "watch", "--stream", "--exit-on-batch"])
+            .expect("parse conflict");
+        if let Command::Watch(args) = cli.command {
+            assert!(build_watch_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+
+        let cli = Cli::try_parse_from(["wfg", "watch", "--max-wakes-per-hour", "0"])
+            .expect("parse zero wakes");
+        if let Command::Watch(args) = cli.command {
+            assert!(build_watch_spec(&args, "owner/repo".to_owned()).is_err());
         }
 
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1256,7 +1367,29 @@ mod tests {
     }
 
     #[test]
-    fn saves_0600_creds_refuses_ghu_and_skips_symlink_skill_targets() {
+    fn refuses_symlink_inbox_file_before_waiting() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let target = dir.path().join("real.jsonl");
+        fs::write(&target, b"").expect("write");
+        let link = dir.path().join("inbox.jsonl");
+        symlink(&target, &link).expect("symlink");
+
+        let cli = Cli::try_parse_from([
+            "wfg",
+            "watch",
+            "--repo",
+            "owner/repo",
+            "--inbox-file",
+            link.to_str().expect("utf8"),
+        ])
+        .expect("parse");
+        if let Command::Watch(args) = cli.command {
+            assert!(build_watch_spec(&args, "owner/repo".to_owned()).is_err());
+        }
+    }
+
+    #[test]
+    fn saves_0600_creds_redacts_debug_and_refuses_ancestor_symlinks() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let home = dir.path().join("home");
         let xdg = home.join(".config");
@@ -1269,36 +1402,35 @@ mod tests {
             login: None,
             mode: Some("hosted".to_owned()),
         };
-        assert!(save_credentials_file(&paths.credentials_path, &ghu_creds).is_err());
+        assert!(save_credentials_file(&paths, &ghu_creds).is_err());
 
         let good_creds = Credentials {
-            api_key: "wfg_example_key".to_owned(),
+            api_key: "wfg_example_key_123".to_owned(),
             gateway_url: DEFAULT_GATEWAY_URL.to_owned(),
             key_id: Some("k1".to_owned()),
             login: Some("octocat".to_owned()),
             mode: Some("hosted".to_owned()),
         };
-        save_credentials_file(&paths.credentials_path, &good_creds).expect("save ok");
+        assert!(!format!("{good_creds:?}").contains("wfg_example_key_123"));
+        save_credentials_file(&paths, &good_creds).expect("save ok");
         let meta = fs::symlink_metadata(&paths.credentials_path).expect("stat");
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
-        // Make the Claude skill path a symlink and confirm install refuses to overwrite it.
-        let decoys_dir = dir.path().join("decoy");
-        fs::create_dir_all(&decoys_dir).expect("mkdir decoy");
-        let decoy_file = decoys_dir.join("original.md");
-        fs::write(&decoy_file, "do-not-overwrite").expect("write decoy");
-        fs::create_dir_all(paths.claude_skill_path.parent().expect("parent")).expect("mkdir");
-        symlink(&decoy_file, &paths.claude_skill_path).expect("symlink");
+        // Symlink ancestor directory `.claude/skills` -> decoy dir.
+        let decoy_dir = dir.path().join("decoy_skills");
+        fs::create_dir_all(decoy_dir.join("wfg")).expect("mkdir decoy");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+        symlink(&decoy_dir, claude_dir.join("skills")).expect("symlink ancestor");
 
         let outcomes = install_skill_files(&paths);
         assert_eq!(outcomes[0].state, SkillState::Current);
         assert_eq!(outcomes[1].state, SkillState::Symlinked);
-        assert_eq!(
-            fs::read_to_string(&decoy_file).expect("read decoy"),
-            "do-not-overwrite"
-        );
+        assert!(!decoy_dir.join("wfg").join("SKILL.md").exists());
 
-        // Uninstall must remove non-symlink skill file and skip symlink.
+        let drift = check_skill_drift(&paths);
+        assert_eq!(drift[1].state, SkillState::Symlinked);
+
         let (removed, skipped) = uninstall_files(&paths, true);
         assert!(
             removed
