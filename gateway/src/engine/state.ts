@@ -1,0 +1,1778 @@
+import {
+  RepoSnapshotSchema,
+  type CheckStatus,
+  type CommitStatusState,
+  type MergeableState,
+  type PendingDeploymentSnapshot,
+  type PullRequestState,
+  type RepoSnapshot,
+  type ReviewState,
+} from "@wfg/protocol";
+import type { NormalizedWebhookRecord } from "../webhooks/normalize.js";
+
+export const DEFAULT_MAX_DELIVERY_IDS = 10_000;
+export const DEFAULT_MAX_EVENTS = 500;
+export const DEFAULT_MAX_ENTITIES = 2_000;
+export const DEFAULT_MAX_NESTED_ENTITIES = 500;
+const PLACEHOLDER_UPDATED_AT = "1970-01-01T00:00:00.000Z";
+
+export function dictGet<V>(record: Readonly<Record<string, V>>, key: string): V | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  return record[key];
+}
+
+export function dictSet<V>(
+  record: Readonly<Record<string, V>>,
+  key: string,
+  value: V,
+  maxSize: number = DEFAULT_MAX_ENTITIES,
+): Readonly<Record<string, V>> {
+  const copy: Record<string, V> = {};
+  const entries = Object.entries(record);
+  const exists = Object.hasOwn(record, key);
+  const startIdx = !exists && entries.length >= maxSize ? entries.length - maxSize + 1 : 0;
+  for (let i = startIdx; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry === undefined) {
+      continue;
+    }
+    const [k, v] = entry;
+    if (k === key) {
+      continue;
+    }
+    Object.defineProperty(copy, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(copy, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return copy;
+}
+
+export function dictDelete<V>(
+  record: Readonly<Record<string, V>>,
+  key: string,
+): Readonly<Record<string, V>> {
+  if (!Object.hasOwn(record, key)) {
+    return record;
+  }
+  const copy: Record<string, V> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (k === key) {
+      continue;
+    }
+    Object.defineProperty(copy, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return copy;
+}
+
+function setMutableKey<V>(target: Record<string, V>, key: string, value: V): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function trimMutableRecord<V>(target: Record<string, V>, maxSize: number): Record<string, V> {
+  const entries = Object.entries(target);
+  if (entries.length <= maxSize) {
+    return target;
+  }
+  const trimmed: Record<string, V> = {};
+  for (let i = entries.length - maxSize; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry !== undefined) {
+      setMutableKey(trimmed, entry[0], entry[1]);
+    }
+  }
+  return trimmed;
+}
+
+export interface CheckRunRecord {
+  readonly id: number;
+  readonly name: string;
+  readonly headSha: string;
+  readonly status: CheckStatus;
+  readonly conclusion: string | null;
+  readonly startedAt?: string;
+  readonly completedAt?: string;
+  readonly runStartedAt?: string;
+  readonly workflowRunId?: number;
+  readonly checkSuiteId?: number;
+  readonly runAttempt: number;
+  readonly appSlug?: string;
+  readonly updatedAt: string;
+  readonly url?: string;
+  readonly prNumbers: readonly number[];
+}
+
+export interface CheckSuiteRecord {
+  readonly id: number;
+  readonly headSha: string;
+  readonly status: CheckStatus;
+  readonly conclusion: string | null;
+  readonly appSlug?: string;
+  readonly updatedAt: string;
+  readonly prNumbers: readonly number[];
+}
+
+export interface WorkflowRunRecord {
+  readonly id: number;
+  readonly workflowId?: number;
+  readonly workflowKey: string;
+  readonly name: string;
+  readonly triggerEvent: string;
+  readonly headSha: string;
+  readonly branch?: string;
+  readonly status: CheckStatus;
+  readonly conclusion: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly runStartedAt?: string;
+  readonly runAttempt: number;
+  readonly pendingDeployments: readonly PendingDeploymentRecord[];
+  readonly url?: string;
+  readonly prNumbers: readonly number[];
+}
+
+export interface CommitStatusRecord {
+  readonly context: string;
+  readonly state: CommitStatusState;
+  readonly headSha: string;
+  readonly targetUrl?: string;
+  readonly updatedAt: string;
+}
+
+export interface ReviewRecord {
+  readonly id: number;
+  readonly author?: string;
+  readonly actorIsBot: boolean;
+  readonly state: ReviewState;
+  readonly commitId?: string;
+  readonly submittedAt: string;
+  readonly markers: readonly string[];
+  readonly seq: number;
+  readonly url?: string;
+}
+
+export interface ReviewThreadRecord {
+  readonly id: string;
+  readonly isResolved: boolean;
+  readonly updatedAt: string;
+}
+
+export interface CommentRecord {
+  readonly key: string;
+  readonly id: number;
+  readonly author?: string;
+  readonly actorIsBot: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly markers: readonly string[];
+  readonly isPrComment: boolean;
+  readonly commentKind: "issue" | "review";
+  readonly seq: number;
+  readonly url?: string;
+}
+
+export interface MergeGroupRemovalRecord {
+  readonly headSha: string;
+  readonly action: string;
+  readonly reason?: string;
+  readonly removedAt: string;
+}
+
+export interface PendingDeploymentRecord {
+  readonly key: string;
+  readonly environment: string;
+  readonly state: string;
+  readonly deploymentId?: number;
+  readonly headSha?: string;
+  readonly workflowRunId?: number;
+  readonly updatedAt: string;
+  readonly seq: number;
+  readonly url?: string;
+}
+
+export interface DeploymentRecord {
+  readonly id: number;
+  readonly environment: string;
+  readonly headSha?: string;
+  readonly ref?: string;
+  readonly state: string;
+  readonly isPendingProtection: boolean;
+  readonly updatedAt: string;
+  readonly seq: number;
+  readonly url?: string;
+}
+
+export interface ReleaseRecord {
+  readonly id: number;
+  readonly tagName: string;
+  readonly draft: boolean;
+  readonly prerelease: boolean;
+  readonly publishedAt?: string;
+  readonly updatedAt: string;
+  readonly action?: string;
+  readonly seq: number;
+  readonly url?: string;
+}
+
+export interface AdvisoryRecord {
+  readonly ghsaId: string;
+  readonly severity: string;
+  readonly state: string;
+  readonly publishedAt?: string;
+  readonly updatedAt: string;
+  readonly action?: string;
+  readonly url?: string;
+}
+
+export interface PullRequestRecord {
+  readonly number: number;
+  readonly state: PullRequestState;
+  readonly draft: boolean;
+  readonly merged: boolean;
+  readonly mergeable: MergeableState;
+  readonly mergeableState?: string;
+  readonly headSha: string;
+  readonly baseRef?: string;
+  readonly labels: readonly string[];
+  readonly lastPushAt?: string;
+  readonly mergeQueueRemovalReason?: string;
+  readonly mergeQueueRemovedAt?: string;
+  readonly unresolvedThreadsCount?: number;
+  readonly updatedAt: string;
+  readonly isPlaceholder?: boolean;
+  readonly url?: string;
+  readonly reviews: Readonly<Record<string, ReviewRecord>>;
+  readonly threads: Readonly<Record<string, ReviewThreadRecord>>;
+  readonly comments: Readonly<Record<string, CommentRecord>>;
+}
+
+export interface IssueRecord {
+  readonly number: number;
+  readonly state: "OPEN" | "CLOSED";
+  readonly labels: readonly string[];
+  readonly updatedAt: string;
+  readonly url?: string;
+  readonly comments: Readonly<Record<string, CommentRecord>>;
+}
+
+export interface RecordedEventEntry {
+  readonly seq: number;
+  readonly deliveryId: string;
+  readonly event: string;
+  readonly action?: string;
+  readonly receivedAt: string;
+  readonly prNumbers: readonly number[];
+  readonly headSha?: string;
+  readonly actor?: string;
+  readonly actorIsBot: boolean;
+  readonly marker?: string;
+  readonly markers: readonly string[];
+  readonly url?: string;
+}
+
+export interface RepoState {
+  readonly repo: string;
+  readonly lastSeq: number;
+  readonly maxDeliveryIds: number;
+  readonly seenDeliveryIds: readonly string[];
+  readonly pullRequests: Readonly<Record<string, PullRequestRecord>>;
+  readonly issues: Readonly<Record<string, IssueRecord>>;
+  readonly checkRuns: Readonly<Record<string, CheckRunRecord>>;
+  readonly checkSuites: Readonly<Record<string, CheckSuiteRecord>>;
+  readonly workflowRuns: Readonly<Record<string, WorkflowRunRecord>>;
+  readonly commitStatuses: Readonly<Record<string, CommitStatusRecord>>;
+  readonly mergeGroupRemovals: Readonly<Record<string, MergeGroupRemovalRecord>>;
+  readonly deployments: Readonly<Record<string, DeploymentRecord>>;
+  readonly pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>;
+  readonly releases: Readonly<Record<string, ReleaseRecord>>;
+  readonly advisories: Readonly<Record<string, AdvisoryRecord>>;
+  readonly events: readonly RecordedEventEntry[];
+}
+
+export function compareIsoTimestamps(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs - rightMs;
+  }
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
+export function getCommentActivityTimestamp(comment: {
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}): string {
+  return compareIsoTimestamps(comment.updatedAt, comment.createdAt) >= 0
+    ? comment.updatedAt
+    : comment.createdAt;
+}
+
+function makeWorkflowKey(workflowId: number | undefined, name: string): string {
+  return workflowId !== undefined ? `id:${workflowId}` : `name:${name}`;
+}
+
+function makePendingKey(entry: {
+  readonly environment: string;
+  readonly deploymentId?: number;
+  readonly headSha?: string;
+  readonly workflowRunId?: number;
+}): string {
+  const env = entry.environment.toLowerCase();
+  if (entry.workflowRunId !== undefined) {
+    return `wf:${entry.workflowRunId}:${env}`;
+  }
+  if (entry.deploymentId !== undefined) {
+    return `dep:${entry.deploymentId}:${env}`;
+  }
+  if (entry.headSha !== undefined) {
+    return `sha:${entry.headSha}:${env}`;
+  }
+  return `env:${env}`;
+}
+
+function toPendingRecord(entry: PendingDeploymentSnapshot, seq: number): PendingDeploymentRecord {
+  const key = makePendingKey({
+    environment: entry.environment,
+    ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+    ...(entry.headSha !== undefined ? { headSha: entry.headSha } : {}),
+    ...(entry.workflowRunId !== undefined ? { workflowRunId: entry.workflowRunId } : {}),
+  });
+  return {
+    key,
+    environment: entry.environment,
+    state: entry.state,
+    ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+    ...(entry.headSha !== undefined ? { headSha: entry.headSha } : {}),
+    ...(entry.workflowRunId !== undefined ? { workflowRunId: entry.workflowRunId } : {}),
+    updatedAt: entry.updatedAt,
+    seq,
+    ...(entry.url !== undefined ? { url: entry.url } : {}),
+  };
+}
+
+function addBounded<T>(items: readonly T[], value: T, maxItems: number): readonly T[] {
+  const next = [...items, value];
+  if (next.length <= maxItems) {
+    return next;
+  }
+  return next.slice(next.length - maxItems);
+}
+
+function extractMarkersFromRecord(record: NormalizedWebhookRecord): readonly string[] {
+  const detail = record.detail;
+  switch (detail.event) {
+    case "pull_request":
+    case "pull_request_review":
+    case "pull_request_review_comment":
+    case "issue_comment":
+      return detail.markers;
+    default:
+      return record.event.marker !== undefined ? [record.event.marker] : [];
+  }
+}
+
+function isWaitingDeploymentState(state: string): boolean {
+  const lower = state.toLowerCase();
+  return lower === "waiting" || lower === "pending_approval" || lower === "requested";
+}
+
+function shouldClearPending(
+  pending: PendingDeploymentRecord,
+  environment: string,
+  deploymentId: number | undefined,
+  headSha: string | undefined,
+  incomingUpdatedAt: string,
+): boolean {
+  if (pending.environment.toLowerCase() !== environment.toLowerCase()) {
+    return false;
+  }
+  if (compareIsoTimestamps(incomingUpdatedAt, pending.updatedAt) < 0) {
+    return false;
+  }
+  if (deploymentId !== undefined && pending.deploymentId !== undefined) {
+    return pending.deploymentId === deploymentId;
+  }
+  if (headSha !== undefined && pending.headSha !== undefined) {
+    return pending.headSha === headSha;
+  }
+  return true;
+}
+
+function clearMatchingPendingDeployments(
+  pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>,
+  workflowRuns: Readonly<Record<string, WorkflowRunRecord>>,
+  environment: string,
+  deploymentId: number | undefined,
+  headSha: string | undefined,
+  incomingUpdatedAt: string,
+): {
+  readonly pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>;
+  readonly workflowRuns: Readonly<Record<string, WorkflowRunRecord>>;
+} {
+  const nextPending: Record<string, PendingDeploymentRecord> = {};
+  for (const [pdKey, pdVal] of Object.entries(pendingDeployments)) {
+    if (!shouldClearPending(pdVal, environment, deploymentId, headSha, incomingUpdatedAt)) {
+      setMutableKey(nextPending, pdKey, pdVal);
+    }
+  }
+
+  let changedRuns = false;
+  const nextRuns: Record<string, WorkflowRunRecord> = {};
+  for (const [runKey, runVal] of Object.entries(workflowRuns)) {
+    if (runVal.pendingDeployments.length === 0) {
+      setMutableKey(nextRuns, runKey, runVal);
+      continue;
+    }
+    const remaining = runVal.pendingDeployments.filter(
+      (pdVal) => !shouldClearPending(pdVal, environment, deploymentId, headSha, incomingUpdatedAt),
+    );
+    if (remaining.length !== runVal.pendingDeployments.length) {
+      changedRuns = true;
+      setMutableKey(nextRuns, runKey, {
+        ...runVal,
+        pendingDeployments: remaining,
+      });
+    } else {
+      setMutableKey(nextRuns, runKey, runVal);
+    }
+  }
+
+  return {
+    pendingDeployments: nextPending,
+    workflowRuns: changedRuns ? nextRuns : workflowRuns,
+  };
+}
+
+function hasNewerNonWaitingDeployment(
+  deployments: Readonly<Record<string, DeploymentRecord>>,
+  environment: string,
+  deploymentId: number | undefined,
+  headSha: string | undefined,
+  incomingUpdatedAt: string,
+): boolean {
+  const envLower = environment.toLowerCase();
+  for (const dep of Object.values(deployments)) {
+    if (dep.environment.toLowerCase() !== envLower) {
+      continue;
+    }
+    if (isWaitingDeploymentState(dep.state) || dep.isPendingProtection) {
+      continue;
+    }
+    if (compareIsoTimestamps(dep.updatedAt, incomingUpdatedAt) <= 0) {
+      continue;
+    }
+    if (deploymentId !== undefined && dep.id === deploymentId) {
+      return true;
+    }
+    if (headSha !== undefined && dep.headSha !== undefined && dep.headSha === headSha) {
+      return true;
+    }
+    if (deploymentId === undefined && headSha === undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSnapshotReviewComment(comment: {
+  readonly commentKind?: "issue" | "review" | undefined;
+}): boolean {
+  return comment.commentKind === "review";
+}
+
+export function createRepoState(
+  repo: string,
+  snapshot?: RepoSnapshot,
+  maxDeliveryIds: number = DEFAULT_MAX_DELIVERY_IDS,
+): RepoState {
+  if (!Number.isSafeInteger(maxDeliveryIds) || maxDeliveryIds <= 0) {
+    throw new RangeError("maxDeliveryIds must be a positive safe integer");
+  }
+
+  const parsedSnapshot = snapshot !== undefined ? RepoSnapshotSchema.parse(snapshot) : undefined;
+
+  const pullRequests: Record<string, PullRequestRecord> = {};
+  const issues: Record<string, IssueRecord> = {};
+  const checkRuns: Record<string, CheckRunRecord> = {};
+  const checkSuites: Record<string, CheckSuiteRecord> = {};
+  const workflowRuns: Record<string, WorkflowRunRecord> = {};
+  const commitStatuses: Record<string, CommitStatusRecord> = {};
+  const deployments: Record<string, DeploymentRecord> = {};
+  const pendingDeployments: Record<string, PendingDeploymentRecord> = {};
+  const releases: Record<string, ReleaseRecord> = {};
+  const advisories: Record<string, AdvisoryRecord> = {};
+
+  if (parsedSnapshot !== undefined) {
+    for (const check of parsedSnapshot.checkRuns ?? []) {
+      setMutableKey(checkRuns, `${check.headSha}:${check.id}`, {
+        id: check.id,
+        name: check.name,
+        headSha: check.headSha,
+        status: check.status,
+        conclusion: check.conclusion,
+        ...(check.startedAt !== undefined ? { startedAt: check.startedAt } : {}),
+        ...(check.completedAt !== undefined ? { completedAt: check.completedAt } : {}),
+        ...(check.runStartedAt !== undefined ? { runStartedAt: check.runStartedAt } : {}),
+        ...(check.workflowRunId !== undefined ? { workflowRunId: check.workflowRunId } : {}),
+        ...(check.checkSuiteId !== undefined ? { checkSuiteId: check.checkSuiteId } : {}),
+        runAttempt: check.runAttempt ?? 1,
+        ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
+        updatedAt: check.updatedAt,
+        ...(check.url !== undefined ? { url: check.url } : {}),
+        prNumbers: [],
+      });
+    }
+
+    for (const run of parsedSnapshot.workflowRuns ?? []) {
+      const pending = (run.pendingDeployments ?? []).map((entry) => {
+        const key = makePendingKey({
+          environment: entry.environment,
+          ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+          headSha: run.headSha,
+          workflowRunId: run.id,
+        });
+        return {
+          key,
+          environment: entry.environment,
+          state: entry.state ?? "waiting",
+          ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+          headSha: run.headSha,
+          workflowRunId: run.id,
+          updatedAt: run.updatedAt,
+          seq: 0,
+          ...(entry.url !== undefined ? { url: entry.url } : {}),
+        };
+      });
+      for (const entry of pending) {
+        setMutableKey(pendingDeployments, entry.key, entry);
+      }
+      setMutableKey(workflowRuns, String(run.id), {
+        id: run.id,
+        ...(run.workflowId !== undefined ? { workflowId: run.workflowId } : {}),
+        workflowKey: makeWorkflowKey(run.workflowId, run.name),
+        name: run.name,
+        triggerEvent: run.triggerEvent,
+        headSha: run.headSha,
+        ...(run.branch !== undefined ? { branch: run.branch } : {}),
+        status: run.status,
+        conclusion: run.conclusion,
+        createdAt: run.createdAt,
+        updatedAt: run.updatedAt,
+        ...(run.runStartedAt !== undefined ? { runStartedAt: run.runStartedAt } : {}),
+        runAttempt: run.runAttempt,
+        pendingDeployments: pending,
+        ...(run.url !== undefined ? { url: run.url } : {}),
+        prNumbers: [],
+      });
+    }
+
+    for (const st of parsedSnapshot.statuses ?? []) {
+      setMutableKey(commitStatuses, `${st.headSha}:${st.context}`, {
+        context: st.context,
+        state: st.state,
+        headSha: st.headSha,
+        ...(st.targetUrl !== undefined ? { targetUrl: st.targetUrl } : {}),
+        updatedAt: st.updatedAt,
+      });
+    }
+
+    for (const dep of parsedSnapshot.deployments ?? []) {
+      setMutableKey(deployments, `${dep.environment.toLowerCase()}:${dep.id}`, {
+        id: dep.id,
+        environment: dep.environment,
+        ...(dep.headSha !== undefined ? { headSha: dep.headSha } : {}),
+        ...(dep.ref !== undefined ? { ref: dep.ref } : {}),
+        state: dep.state,
+        isPendingProtection: dep.isPendingProtection === true,
+        updatedAt: dep.updatedAt,
+        seq: 0,
+        ...(dep.url !== undefined ? { url: dep.url } : {}),
+      });
+    }
+
+    for (const pd of parsedSnapshot.pendingDeployments ?? []) {
+      const record = toPendingRecord(pd, 0);
+      setMutableKey(pendingDeployments, record.key, record);
+    }
+
+    for (const rel of parsedSnapshot.releases ?? []) {
+      setMutableKey(releases, String(rel.id), {
+        id: rel.id,
+        tagName: rel.tagName,
+        draft: rel.draft,
+        prerelease: rel.prerelease,
+        ...(rel.publishedAt !== undefined ? { publishedAt: rel.publishedAt } : {}),
+        updatedAt: rel.updatedAt,
+        seq: 0,
+        ...(rel.url !== undefined ? { url: rel.url } : {}),
+      });
+    }
+
+    for (const adv of parsedSnapshot.advisories ?? []) {
+      setMutableKey(advisories, adv.ghsaId, {
+        ghsaId: adv.ghsaId,
+        severity: adv.severity,
+        state: adv.state,
+        ...(adv.publishedAt !== undefined ? { publishedAt: adv.publishedAt } : {}),
+        updatedAt: adv.updatedAt,
+        ...(adv.url !== undefined ? { url: adv.url } : {}),
+      });
+    }
+
+    for (const issue of parsedSnapshot.issues ?? []) {
+      const comments: Record<string, CommentRecord> = {};
+      for (const comment of issue.comments ?? []) {
+        const key = `ic:${comment.id}`;
+        setMutableKey(comments, key, {
+          key,
+          id: comment.id,
+          ...(comment.author !== undefined ? { author: comment.author } : {}),
+          actorIsBot: comment.actorIsBot,
+          createdAt: comment.createdAt,
+          updatedAt: comment.updatedAt,
+          markers: [...comment.markers],
+          isPrComment: false,
+          commentKind: "issue",
+          seq: 0,
+          ...(comment.url !== undefined ? { url: comment.url } : {}),
+        });
+      }
+      setMutableKey(issues, String(issue.number), {
+        number: issue.number,
+        state: issue.state,
+        labels: [...issue.labels],
+        updatedAt: issue.updatedAt,
+        ...(issue.url !== undefined ? { url: issue.url } : {}),
+        comments: trimMutableRecord(comments, DEFAULT_MAX_NESTED_ENTITIES),
+      });
+    }
+
+    for (const pr of parsedSnapshot.pullRequests ?? []) {
+      const reviews: Record<string, ReviewRecord> = {};
+      for (const rev of pr.reviews ?? []) {
+        setMutableKey(reviews, String(rev.id), {
+          id: rev.id,
+          ...(rev.author !== undefined ? { author: rev.author } : {}),
+          actorIsBot: rev.actorIsBot,
+          state: rev.state,
+          ...(rev.commitId !== undefined ? { commitId: rev.commitId } : {}),
+          submittedAt: rev.submittedAt,
+          markers: [...rev.markers],
+          seq: 0,
+          ...(rev.url !== undefined ? { url: rev.url } : {}),
+        });
+      }
+
+      const threads: Record<string, ReviewThreadRecord> = {};
+      for (const thread of pr.threads ?? []) {
+        setMutableKey(threads, thread.id, {
+          id: thread.id,
+          isResolved: thread.isResolved,
+          updatedAt: thread.updatedAt,
+        });
+      }
+
+      const comments: Record<string, CommentRecord> = {};
+      for (const comment of pr.comments ?? []) {
+        const commentKind = isSnapshotReviewComment(comment) ? "review" : "issue";
+        const key = commentKind === "review" ? `rc:${comment.id}` : `ic:${comment.id}`;
+        setMutableKey(comments, key, {
+          key,
+          id: comment.id,
+          ...(comment.author !== undefined ? { author: comment.author } : {}),
+          actorIsBot: comment.actorIsBot,
+          createdAt: comment.createdAt,
+          updatedAt: comment.updatedAt,
+          markers: [...comment.markers],
+          isPrComment: comment.isPrComment,
+          commentKind,
+          seq: 0,
+          ...(comment.url !== undefined ? { url: comment.url } : {}),
+        });
+      }
+
+      for (const check of pr.checkRuns ?? []) {
+        setMutableKey(checkRuns, `${check.headSha}:${check.id}`, {
+          id: check.id,
+          name: check.name,
+          headSha: check.headSha,
+          status: check.status,
+          conclusion: check.conclusion,
+          ...(check.startedAt !== undefined ? { startedAt: check.startedAt } : {}),
+          ...(check.completedAt !== undefined ? { completedAt: check.completedAt } : {}),
+          ...(check.runStartedAt !== undefined ? { runStartedAt: check.runStartedAt } : {}),
+          ...(check.workflowRunId !== undefined ? { workflowRunId: check.workflowRunId } : {}),
+          ...(check.checkSuiteId !== undefined ? { checkSuiteId: check.checkSuiteId } : {}),
+          runAttempt: check.runAttempt ?? 1,
+          ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
+          updatedAt: check.updatedAt,
+          ...(check.url !== undefined ? { url: check.url } : {}),
+          prNumbers: [pr.number],
+        });
+      }
+
+      for (const run of pr.workflowRuns ?? []) {
+        const pending = (run.pendingDeployments ?? []).map((entry) => {
+          const key = makePendingKey({
+            environment: entry.environment,
+            ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+            headSha: run.headSha,
+            workflowRunId: run.id,
+          });
+          return {
+            key,
+            environment: entry.environment,
+            state: entry.state ?? "waiting",
+            ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+            headSha: run.headSha,
+            workflowRunId: run.id,
+            updatedAt: run.updatedAt,
+            seq: 0,
+            ...(entry.url !== undefined ? { url: entry.url } : {}),
+          };
+        });
+        for (const entry of pending) {
+          setMutableKey(pendingDeployments, entry.key, entry);
+        }
+        setMutableKey(workflowRuns, String(run.id), {
+          id: run.id,
+          ...(run.workflowId !== undefined ? { workflowId: run.workflowId } : {}),
+          workflowKey: makeWorkflowKey(run.workflowId, run.name),
+          name: run.name,
+          triggerEvent: run.triggerEvent,
+          headSha: run.headSha,
+          ...(run.branch !== undefined ? { branch: run.branch } : {}),
+          status: run.status,
+          conclusion: run.conclusion,
+          createdAt: run.createdAt,
+          updatedAt: run.updatedAt,
+          ...(run.runStartedAt !== undefined ? { runStartedAt: run.runStartedAt } : {}),
+          runAttempt: run.runAttempt,
+          pendingDeployments: pending,
+          ...(run.url !== undefined ? { url: run.url } : {}),
+          prNumbers: [pr.number],
+        });
+      }
+
+      for (const st of pr.statuses ?? []) {
+        setMutableKey(commitStatuses, `${st.headSha}:${st.context}`, {
+          context: st.context,
+          state: st.state,
+          headSha: st.headSha,
+          ...(st.targetUrl !== undefined ? { targetUrl: st.targetUrl } : {}),
+          updatedAt: st.updatedAt,
+        });
+      }
+
+      for (const pd of pr.pendingDeployments ?? []) {
+        const record = toPendingRecord(
+          {
+            ...pd,
+            ...(pd.headSha !== undefined ? { headSha: pd.headSha } : { headSha: pr.headSha }),
+          },
+          0,
+        );
+        setMutableKey(pendingDeployments, record.key, record);
+      }
+
+      setMutableKey(pullRequests, String(pr.number), {
+        number: pr.number,
+        state: pr.state,
+        draft: pr.draft,
+        merged: pr.merged,
+        mergeable: pr.mergeable,
+        ...(pr.mergeableState !== undefined ? { mergeableState: pr.mergeableState } : {}),
+        headSha: pr.headSha,
+        ...(pr.baseRef !== undefined ? { baseRef: pr.baseRef } : {}),
+        labels: [...pr.labels],
+        ...(pr.lastPushAt !== undefined ? { lastPushAt: pr.lastPushAt } : {}),
+        ...(pr.mergeQueueRemovalReason !== undefined
+          ? { mergeQueueRemovalReason: pr.mergeQueueRemovalReason }
+          : {}),
+        ...(pr.mergeQueueRemovedAt !== undefined
+          ? { mergeQueueRemovedAt: pr.mergeQueueRemovedAt }
+          : {}),
+        ...(pr.unresolvedThreads !== undefined
+          ? { unresolvedThreadsCount: pr.unresolvedThreads }
+          : {}),
+        updatedAt: pr.updatedAt,
+        isPlaceholder: false,
+        ...(pr.url !== undefined ? { url: pr.url } : {}),
+        reviews: trimMutableRecord(reviews, DEFAULT_MAX_NESTED_ENTITIES),
+        threads: trimMutableRecord(threads, DEFAULT_MAX_NESTED_ENTITIES),
+        comments: trimMutableRecord(comments, DEFAULT_MAX_NESTED_ENTITIES),
+      });
+    }
+  }
+
+  return {
+    repo,
+    lastSeq: 0,
+    maxDeliveryIds,
+    seenDeliveryIds: [],
+    pullRequests: trimMutableRecord(pullRequests, DEFAULT_MAX_ENTITIES),
+    issues: trimMutableRecord(issues, DEFAULT_MAX_ENTITIES),
+    checkRuns: trimMutableRecord(checkRuns, DEFAULT_MAX_ENTITIES),
+    checkSuites: trimMutableRecord(checkSuites, DEFAULT_MAX_ENTITIES),
+    workflowRuns: trimMutableRecord(workflowRuns, DEFAULT_MAX_ENTITIES),
+    commitStatuses: trimMutableRecord(commitStatuses, DEFAULT_MAX_ENTITIES),
+    mergeGroupRemovals: {},
+    deployments: trimMutableRecord(deployments, DEFAULT_MAX_ENTITIES),
+    pendingDeployments: trimMutableRecord(pendingDeployments, DEFAULT_MAX_ENTITIES),
+    releases: trimMutableRecord(releases, DEFAULT_MAX_ENTITIES),
+    advisories: trimMutableRecord(advisories, DEFAULT_MAX_ENTITIES),
+    events: [],
+  };
+}
+
+function getOrCreatePrPlaceholder(
+  pullRequests: Readonly<Record<string, PullRequestRecord>>,
+  prNumber: number,
+  headSha: string,
+): PullRequestRecord {
+  const existing = dictGet(pullRequests, String(prNumber));
+  if (existing !== undefined) {
+    return existing;
+  }
+  return {
+    number: prNumber,
+    state: "OPEN",
+    draft: false,
+    merged: false,
+    mergeable: "UNKNOWN",
+    headSha,
+    labels: [],
+    updatedAt: PLACEHOLDER_UPDATED_AT,
+    isPlaceholder: true,
+    reviews: {},
+    threads: {},
+    comments: {},
+  };
+}
+
+function reviewTieRank(state: ReviewState): number {
+  if (state === "DISMISSED") {
+    return 3;
+  }
+  if (state !== "PENDING") {
+    return 2;
+  }
+  return 1;
+}
+
+export function applyWebhookEvent(state: RepoState, record: NormalizedWebhookRecord): RepoState {
+  if (record.event.repo.toLowerCase() !== state.repo.toLowerCase()) {
+    return state;
+  }
+  if (state.seenDeliveryIds.includes(record.event.deliveryId)) {
+    return state;
+  }
+
+  const nextSeq = state.lastSeq + 1;
+  const seenDeliveryIds = addBounded(
+    state.seenDeliveryIds,
+    record.event.deliveryId,
+    state.maxDeliveryIds,
+  );
+  const recordedEvent: RecordedEventEntry = {
+    seq: nextSeq,
+    deliveryId: record.event.deliveryId,
+    event: record.event.event,
+    ...(record.event.action !== undefined ? { action: record.event.action } : {}),
+    receivedAt: record.event.receivedAt,
+    prNumbers: [...record.event.prNumbers],
+    ...(record.event.headSha !== undefined ? { headSha: record.event.headSha } : {}),
+    ...(record.event.actor !== undefined ? { actor: record.event.actor } : {}),
+    actorIsBot: record.event.actorIsBot,
+    ...(record.event.marker !== undefined ? { marker: record.event.marker } : {}),
+    markers: [...extractMarkersFromRecord(record)],
+    ...(record.event.url !== undefined ? { url: record.event.url } : {}),
+  };
+  const events = addBounded(state.events, recordedEvent, DEFAULT_MAX_EVENTS);
+
+  const detail = record.detail;
+  let pullRequests = state.pullRequests;
+  let issues = state.issues;
+  let checkRuns = state.checkRuns;
+  let checkSuites = state.checkSuites;
+  let workflowRuns = state.workflowRuns;
+  let commitStatuses = state.commitStatuses;
+  let mergeGroupRemovals = state.mergeGroupRemovals;
+  let deployments = state.deployments;
+  let pendingDeployments = state.pendingDeployments;
+  let releases = state.releases;
+  let advisories = state.advisories;
+
+  switch (detail.event) {
+    case "check_run": {
+      const key = `${detail.headSha}:${detail.checkRunId}`;
+      const existing = dictGet(checkRuns, key);
+      const incomingAttempt = detail.runAttempt ?? existing?.runAttempt ?? 1;
+      const shouldReplace = (() => {
+        if (existing === undefined) {
+          return true;
+        }
+        if (incomingAttempt < existing.runAttempt) {
+          return false;
+        }
+        if (incomingAttempt > existing.runAttempt) {
+          return true;
+        }
+        if (existing.status === "completed" && detail.status !== "completed") {
+          return false;
+        }
+        return compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0;
+      })();
+
+      if (shouldReplace) {
+        const mergedPrs = new Set<number>([
+          ...(existing?.prNumbers ?? []),
+          ...record.event.prNumbers,
+        ]);
+        const carryRunStartedAt =
+          detail.runStartedAt !== undefined
+            ? detail.runStartedAt
+            : existing !== undefined && incomingAttempt === existing.runAttempt
+              ? existing.runStartedAt
+              : undefined;
+        const nextCheck: CheckRunRecord = {
+          id: detail.checkRunId,
+          name: detail.name,
+          headSha: detail.headSha,
+          status: detail.status,
+          conclusion: detail.conclusion,
+          ...(detail.startedAt !== undefined ? { startedAt: detail.startedAt } : {}),
+          ...(detail.completedAt !== undefined ? { completedAt: detail.completedAt } : {}),
+          ...(carryRunStartedAt !== undefined ? { runStartedAt: carryRunStartedAt } : {}),
+          ...(detail.workflowRunId !== undefined
+            ? { workflowRunId: detail.workflowRunId }
+            : existing?.workflowRunId !== undefined
+              ? { workflowRunId: existing.workflowRunId }
+              : {}),
+          ...(detail.checkSuiteId !== undefined
+            ? { checkSuiteId: detail.checkSuiteId }
+            : existing?.checkSuiteId !== undefined
+              ? { checkSuiteId: existing.checkSuiteId }
+              : {}),
+          runAttempt: incomingAttempt,
+          ...(detail.appSlug !== undefined ? { appSlug: detail.appSlug } : {}),
+          updatedAt: detail.updatedAt,
+          ...(detail.url !== undefined ? { url: detail.url } : {}),
+          prNumbers: [...mergedPrs],
+        };
+        checkRuns = dictSet(checkRuns, key, nextCheck, DEFAULT_MAX_ENTITIES);
+      }
+      break;
+    }
+
+    case "check_suite": {
+      const key = `${detail.headSha}:${detail.checkSuiteId}`;
+      const existing = dictGet(checkSuites, key);
+      const shouldReplace = (() => {
+        if (existing === undefined) {
+          return true;
+        }
+        if (existing.status === "completed" && detail.status !== "completed") {
+          return false;
+        }
+        return compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0;
+      })();
+      if (shouldReplace) {
+        const mergedPrs = new Set<number>([
+          ...(existing?.prNumbers ?? []),
+          ...record.event.prNumbers,
+        ]);
+        checkSuites = dictSet(
+          checkSuites,
+          key,
+          {
+            id: detail.checkSuiteId,
+            headSha: detail.headSha,
+            status: detail.status,
+            conclusion: detail.conclusion,
+            ...(detail.appSlug !== undefined ? { appSlug: detail.appSlug } : {}),
+            updatedAt: detail.updatedAt,
+            prNumbers: [...mergedPrs],
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "workflow_run": {
+      const key = String(detail.workflowRunId);
+      const existing = dictGet(workflowRuns, key);
+      const shouldReplace = (() => {
+        if (existing === undefined) {
+          return true;
+        }
+        if (detail.runAttempt < existing.runAttempt) {
+          return false;
+        }
+        if (detail.runAttempt > existing.runAttempt) {
+          return true;
+        }
+        if (existing.status === "completed" && detail.status !== "completed") {
+          return false;
+        }
+        return compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0;
+      })();
+
+      if (shouldReplace) {
+        const createdAt =
+          existing !== undefined && compareIsoTimestamps(existing.createdAt, detail.createdAt) < 0
+            ? existing.createdAt
+            : detail.createdAt;
+        const mergedPrs = new Set<number>([
+          ...(existing?.prNumbers ?? []),
+          ...record.event.prNumbers,
+        ]);
+        const incomingPending = detail.pendingDeployments;
+        const hasExplicitPending = incomingPending !== undefined && incomingPending.length > 0;
+        const shouldClearOnComplete = detail.status === "completed" && !hasExplicitPending;
+
+        const nextPending: PendingDeploymentRecord[] = hasExplicitPending
+          ? incomingPending.map((entry) => {
+              const pdKey = makePendingKey({
+                environment: entry.environment,
+                ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+                headSha: detail.headSha,
+                workflowRunId: detail.workflowRunId,
+              });
+              return {
+                key: pdKey,
+                environment: entry.environment,
+                state: entry.state ?? "waiting",
+                ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+                headSha: detail.headSha,
+                workflowRunId: detail.workflowRunId,
+                updatedAt: detail.updatedAt,
+                seq: nextSeq,
+                ...(entry.url !== undefined ? { url: entry.url } : {}),
+              };
+            })
+          : shouldClearOnComplete || detail.pendingDeployments !== undefined
+            ? []
+            : [...(existing?.pendingDeployments ?? [])];
+
+        if (hasExplicitPending || shouldClearOnComplete || detail.pendingDeployments !== undefined) {
+          const mutablePending: Record<string, PendingDeploymentRecord> = {};
+          for (const [pdKey, pdVal] of Object.entries(pendingDeployments)) {
+            if (pdVal.workflowRunId !== detail.workflowRunId) {
+              setMutableKey(mutablePending, pdKey, pdVal);
+            }
+          }
+          for (const entry of nextPending) {
+            setMutableKey(mutablePending, entry.key, entry);
+          }
+          pendingDeployments = trimMutableRecord(mutablePending, DEFAULT_MAX_ENTITIES);
+        }
+
+        const carryRunStartedAt =
+          detail.runStartedAt !== undefined
+            ? detail.runStartedAt
+            : existing !== undefined && detail.runAttempt === existing.runAttempt
+              ? existing.runStartedAt
+              : undefined;
+
+        workflowRuns = dictSet(
+          workflowRuns,
+          key,
+          {
+            id: detail.workflowRunId,
+            ...(detail.workflowId !== undefined ? { workflowId: detail.workflowId } : {}),
+            workflowKey: makeWorkflowKey(detail.workflowId, detail.name),
+            name: detail.name,
+            triggerEvent: detail.triggerEvent,
+            headSha: detail.headSha,
+            ...(detail.branch !== undefined ? { branch: detail.branch } : {}),
+            status: detail.status,
+            conclusion: detail.conclusion,
+            createdAt,
+            updatedAt: detail.updatedAt,
+            ...(carryRunStartedAt !== undefined ? { runStartedAt: carryRunStartedAt } : {}),
+            runAttempt: detail.runAttempt,
+            pendingDeployments: nextPending,
+            ...(detail.url !== undefined ? { url: detail.url } : {}),
+            prNumbers: [...mergedPrs],
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "status": {
+      const key = `${detail.headSha}:${detail.context}`;
+      const existing = dictGet(commitStatuses, key);
+      const shouldReplace = (() => {
+        if (existing === undefined) {
+          return true;
+        }
+        const cmp = compareIsoTimestamps(detail.updatedAt, existing.updatedAt);
+        if (cmp < 0) {
+          return false;
+        }
+        if (cmp === 0 && existing.state !== "pending" && detail.state === "pending") {
+          return false;
+        }
+        return true;
+      })();
+      if (shouldReplace) {
+        commitStatuses = dictSet(
+          commitStatuses,
+          key,
+          {
+            context: detail.context,
+            state: detail.state,
+            headSha: detail.headSha,
+            ...(detail.targetUrl !== undefined ? { targetUrl: detail.targetUrl } : {}),
+            updatedAt: detail.updatedAt,
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "pull_request": {
+      const key = String(detail.prNumber);
+      const existing = dictGet(pullRequests, key);
+      const isExistingPlaceholder = existing?.isPlaceholder === true;
+      const existingCmp =
+        existing !== undefined && !isExistingPlaceholder
+          ? compareIsoTimestamps(detail.updatedAt, existing.updatedAt)
+          : 1;
+
+      if (existing !== undefined && !isExistingPlaceholder && existingCmp < 0) {
+        if (
+          detail.mergeQueueRemovalReason !== undefined &&
+          detail.headSha === existing.headSha &&
+          (existing.mergeQueueRemovedAt === undefined ||
+            compareIsoTimestamps(detail.updatedAt, existing.mergeQueueRemovedAt) >= 0)
+        ) {
+          pullRequests = dictSet(
+            pullRequests,
+            key,
+            {
+              ...existing,
+              mergeQueueRemovalReason: detail.mergeQueueRemovalReason,
+              mergeQueueRemovedAt: detail.updatedAt,
+            },
+            DEFAULT_MAX_ENTITIES,
+          );
+        }
+        break;
+      }
+
+      const headChanged =
+        existing !== undefined && !isExistingPlaceholder && detail.headSha !== existing.headSha;
+      const baseChanged =
+        existing !== undefined &&
+        !isExistingPlaceholder &&
+        detail.baseRef !== undefined &&
+        existing.baseRef !== undefined &&
+        detail.baseRef !== existing.baseRef;
+      const isMerged = detail.merged || (existing !== undefined && existing.merged);
+      const nextState: PullRequestState = isMerged ? "MERGED" : detail.state;
+      const shouldClearQueueRemoval = detail.action === "enqueued" || isMerged;
+
+      if (shouldClearQueueRemoval) {
+        mergeGroupRemovals = dictDelete(mergeGroupRemovals, detail.headSha);
+      }
+
+      const knownRemoval = shouldClearQueueRemoval
+        ? undefined
+        : dictGet(mergeGroupRemovals, detail.headSha);
+
+      const mergeQueueRemovalReason = shouldClearQueueRemoval
+        ? undefined
+        : (detail.mergeQueueRemovalReason ??
+          (headChanged
+            ? knownRemoval?.reason
+            : (existing?.mergeQueueRemovalReason ?? knownRemoval?.reason)));
+
+      const mergeQueueRemovedAt = shouldClearQueueRemoval
+        ? undefined
+        : detail.mergeQueueRemovalReason !== undefined
+          ? detail.updatedAt
+          : headChanged
+            ? knownRemoval?.removedAt
+            : (existing?.mergeQueueRemovedAt ?? knownRemoval?.removedAt);
+
+      const lastPushAt =
+        existing === undefined ||
+        isExistingPlaceholder ||
+        headChanged ||
+        detail.action === "synchronize"
+          ? detail.updatedAt
+          : existing.lastPushAt;
+
+      const nextMergeable: MergeableState =
+        detail.mergeable === "UNKNOWN" &&
+        existing !== undefined &&
+        !isExistingPlaceholder &&
+        !headChanged &&
+        !baseChanged &&
+        existing.mergeable !== "UNKNOWN"
+          ? existing.mergeable
+          : detail.mergeable;
+
+      pullRequests = dictSet(
+        pullRequests,
+        key,
+        {
+          number: detail.prNumber,
+          state: nextState,
+          draft: detail.draft,
+          merged: isMerged,
+          mergeable: nextMergeable,
+          ...(detail.mergeableState !== undefined ? { mergeableState: detail.mergeableState } : {}),
+          headSha: detail.headSha,
+          ...(detail.baseRef !== undefined
+            ? { baseRef: detail.baseRef }
+            : existing?.baseRef !== undefined
+              ? { baseRef: existing.baseRef }
+              : {}),
+          labels: [...detail.labels],
+          ...(lastPushAt !== undefined ? { lastPushAt } : {}),
+          ...(mergeQueueRemovalReason !== undefined ? { mergeQueueRemovalReason } : {}),
+          ...(mergeQueueRemovedAt !== undefined ? { mergeQueueRemovedAt } : {}),
+          ...(existing?.unresolvedThreadsCount !== undefined
+            ? { unresolvedThreadsCount: existing.unresolvedThreadsCount }
+            : {}),
+          updatedAt: detail.updatedAt,
+          isPlaceholder: false,
+          ...(detail.url !== undefined
+            ? { url: detail.url }
+            : existing?.url !== undefined
+              ? { url: existing.url }
+              : {}),
+          reviews: existing?.reviews ?? {},
+          threads: existing?.threads ?? {},
+          comments: existing?.comments ?? {},
+        },
+        DEFAULT_MAX_ENTITIES,
+      );
+      break;
+    }
+
+    case "pull_request_review": {
+      const prKey = String(detail.prNumber);
+      const pr = getOrCreatePrPlaceholder(pullRequests, detail.prNumber, detail.commitId ?? "");
+      const revKey = String(detail.reviewId);
+      const existingRev = dictGet(pr.reviews, revKey);
+      const shouldReplace = (() => {
+        if (existingRev === undefined) {
+          return true;
+        }
+        const cmp = compareIsoTimestamps(detail.submittedAt, existingRev.submittedAt);
+        if (cmp < 0) {
+          return false;
+        }
+        if (cmp === 0) {
+          return reviewTieRank(detail.state) >= reviewTieRank(existingRev.state);
+        }
+        return true;
+      })();
+      if (shouldReplace) {
+        pullRequests = dictSet(
+          pullRequests,
+          prKey,
+          {
+            ...pr,
+            reviews: dictSet(
+              pr.reviews,
+              revKey,
+              {
+                id: detail.reviewId,
+                ...(record.event.actor !== undefined ? { author: record.event.actor } : {}),
+                actorIsBot: record.event.actorIsBot,
+                state: detail.state,
+                ...(detail.commitId !== undefined ? { commitId: detail.commitId } : {}),
+                submittedAt: detail.submittedAt,
+                markers: [...detail.markers],
+                seq: nextSeq,
+                ...(detail.url !== undefined ? { url: detail.url } : {}),
+              },
+              DEFAULT_MAX_NESTED_ENTITIES,
+            ),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "pull_request_review_comment": {
+      const prKey = String(detail.prNumber);
+      const pr = dictGet(pullRequests, prKey);
+      const commentKey = `rc:${detail.commentId}`;
+      if (detail.action === "deleted") {
+        if (pr !== undefined) {
+          pullRequests = dictSet(
+            pullRequests,
+            prKey,
+            { ...pr, comments: dictDelete(pr.comments, commentKey) },
+            DEFAULT_MAX_ENTITIES,
+          );
+        }
+        break;
+      }
+      const targetPr =
+        pr ?? getOrCreatePrPlaceholder(pullRequests, detail.prNumber, record.event.headSha ?? "");
+      const existing = dictGet(targetPr.comments, commentKey);
+      const incomingActivity = getCommentActivityTimestamp(detail);
+      if (
+        existing === undefined ||
+        compareIsoTimestamps(incomingActivity, getCommentActivityTimestamp(existing)) >= 0
+      ) {
+        pullRequests = dictSet(
+          pullRequests,
+          prKey,
+          {
+            ...targetPr,
+            comments: dictSet(
+              targetPr.comments,
+              commentKey,
+              {
+                key: commentKey,
+                id: detail.commentId,
+                ...(record.event.actor !== undefined ? { author: record.event.actor } : {}),
+                actorIsBot: record.event.actorIsBot,
+                createdAt: detail.createdAt,
+                updatedAt: detail.updatedAt,
+                markers: [...detail.markers],
+                isPrComment: true,
+                commentKind: "review",
+                seq: nextSeq,
+                ...(detail.url !== undefined ? { url: detail.url } : {}),
+              },
+              DEFAULT_MAX_NESTED_ENTITIES,
+            ),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "pull_request_review_thread": {
+      const prKey = String(detail.prNumber);
+      const pr = getOrCreatePrPlaceholder(
+        pullRequests,
+        detail.prNumber,
+        record.event.headSha ?? "",
+      );
+      const existing = dictGet(pr.threads, detail.threadId);
+      if (
+        existing === undefined ||
+        compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0
+      ) {
+        const nextThreads = dictSet(
+          pr.threads,
+          detail.threadId,
+          {
+            id: detail.threadId,
+            isResolved: detail.isResolved,
+            updatedAt: detail.updatedAt,
+          },
+          DEFAULT_MAX_NESTED_ENTITIES,
+        );
+        const enumeratedUnresolved = Object.values(nextThreads).filter(
+          (entry) => !entry.isResolved,
+        ).length;
+        let unresolvedCount = enumeratedUnresolved;
+        if (pr.unresolvedThreadsCount !== undefined) {
+          if (existing === undefined) {
+            unresolvedCount = detail.isResolved
+              ? Math.max(0, pr.unresolvedThreadsCount - 1)
+              : pr.unresolvedThreadsCount + 1;
+          } else if (existing.isResolved && !detail.isResolved) {
+            unresolvedCount = pr.unresolvedThreadsCount + 1;
+          } else if (!existing.isResolved && detail.isResolved) {
+            unresolvedCount = Math.max(0, pr.unresolvedThreadsCount - 1);
+          } else {
+            unresolvedCount = pr.unresolvedThreadsCount;
+          }
+          unresolvedCount = Math.max(unresolvedCount, enumeratedUnresolved);
+        }
+        pullRequests = dictSet(
+          pullRequests,
+          prKey,
+          {
+            ...pr,
+            threads: nextThreads,
+            unresolvedThreadsCount: unresolvedCount,
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "issue_comment": {
+      const commentKey = `ic:${detail.commentId}`;
+      const issueKey = String(detail.issueNumber);
+
+      if (detail.action === "deleted") {
+        const existingIssue = dictGet(issues, issueKey);
+        if (existingIssue !== undefined) {
+          issues = dictSet(
+            issues,
+            issueKey,
+            { ...existingIssue, comments: dictDelete(existingIssue.comments, commentKey) },
+            DEFAULT_MAX_ENTITIES,
+          );
+        }
+        if (detail.isPrComment) {
+          const existingPr = dictGet(pullRequests, issueKey);
+          if (existingPr !== undefined) {
+            pullRequests = dictSet(
+              pullRequests,
+              issueKey,
+              { ...existingPr, comments: dictDelete(existingPr.comments, commentKey) },
+              DEFAULT_MAX_ENTITIES,
+            );
+          }
+        }
+        break;
+      }
+
+      const incomingActivity = getCommentActivityTimestamp(detail);
+      const commentRecord: CommentRecord = {
+        key: commentKey,
+        id: detail.commentId,
+        ...(record.event.actor !== undefined ? { author: record.event.actor } : {}),
+        actorIsBot: record.event.actorIsBot,
+        createdAt: detail.createdAt,
+        updatedAt: detail.updatedAt,
+        markers: [...detail.markers],
+        isPrComment: detail.isPrComment,
+        commentKind: "issue",
+        seq: nextSeq,
+        ...(detail.url !== undefined ? { url: detail.url } : {}),
+      };
+
+      const existingIssue = dictGet(issues, issueKey);
+      const baseIssue: IssueRecord = existingIssue ?? {
+        number: detail.issueNumber,
+        state: "OPEN",
+        labels: [],
+        updatedAt: incomingActivity,
+        comments: {},
+      };
+      const existingIssueComment = dictGet(baseIssue.comments, commentKey);
+      if (
+        existingIssueComment === undefined ||
+        compareIsoTimestamps(incomingActivity, getCommentActivityTimestamp(existingIssueComment)) >= 0
+      ) {
+        issues = dictSet(
+          issues,
+          issueKey,
+          {
+            ...baseIssue,
+            updatedAt:
+              compareIsoTimestamps(incomingActivity, baseIssue.updatedAt) >= 0
+                ? incomingActivity
+                : baseIssue.updatedAt,
+            comments: dictSet(
+              baseIssue.comments,
+              commentKey,
+              commentRecord,
+              DEFAULT_MAX_NESTED_ENTITIES,
+            ),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+
+      if (detail.isPrComment) {
+        const pr = getOrCreatePrPlaceholder(pullRequests, detail.issueNumber, "");
+        const existingPrComment = dictGet(pr.comments, commentKey);
+        if (
+          existingPrComment === undefined ||
+          compareIsoTimestamps(incomingActivity, getCommentActivityTimestamp(existingPrComment)) >= 0
+        ) {
+          pullRequests = dictSet(
+            pullRequests,
+            issueKey,
+            {
+              ...pr,
+              comments: dictSet(
+                pr.comments,
+                commentKey,
+                commentRecord,
+                DEFAULT_MAX_NESTED_ENTITIES,
+              ),
+            },
+            DEFAULT_MAX_ENTITIES,
+          );
+        }
+      }
+      break;
+    }
+
+    case "merge_group": {
+      if (detail.action === "destroyed" || detail.reason !== undefined) {
+        const existingRemoval = dictGet(mergeGroupRemovals, detail.headSha);
+        if (
+          existingRemoval === undefined ||
+          compareIsoTimestamps(detail.updatedAt, existingRemoval.removedAt) >= 0
+        ) {
+          const removalRecord: MergeGroupRemovalRecord = {
+            headSha: detail.headSha,
+            action: detail.action ?? "destroyed",
+            ...(detail.reason !== undefined ? { reason: detail.reason } : {}),
+            removedAt: detail.updatedAt,
+          };
+          mergeGroupRemovals = dictSet(
+            mergeGroupRemovals,
+            detail.headSha,
+            removalRecord,
+            DEFAULT_MAX_ENTITIES,
+          );
+
+          let updatedAnyPr = false;
+          const nextPullRequests: Record<string, PullRequestRecord> = {};
+          for (const [prKey, pr] of Object.entries(pullRequests)) {
+            if (
+              pr.headSha === detail.headSha &&
+              !pr.merged &&
+              (pr.mergeQueueRemovedAt === undefined ||
+                compareIsoTimestamps(detail.updatedAt, pr.mergeQueueRemovedAt) >= 0)
+            ) {
+              setMutableKey(nextPullRequests, prKey, {
+                ...pr,
+                ...(detail.reason !== undefined ? { mergeQueueRemovalReason: detail.reason } : {}),
+                mergeQueueRemovedAt: detail.updatedAt,
+              });
+              updatedAnyPr = true;
+            } else {
+              setMutableKey(nextPullRequests, prKey, pr);
+            }
+          }
+          if (updatedAnyPr) {
+            pullRequests = nextPullRequests;
+          }
+        }
+      }
+      break;
+    }
+
+    case "deployment_status": {
+      const depKey = `${detail.environment.toLowerCase()}:${detail.deploymentId}`;
+      const existing = dictGet(deployments, depKey);
+      const waitingState = isWaitingDeploymentState(detail.state);
+      if (existing === undefined || compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0) {
+        deployments = dictSet(
+          deployments,
+          depKey,
+          {
+            id: detail.deploymentId,
+            environment: detail.environment,
+            ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
+            ...(detail.ref !== undefined ? { ref: detail.ref } : {}),
+            state: detail.state,
+            isPendingProtection: waitingState,
+            updatedAt: detail.updatedAt,
+            seq: nextSeq,
+            ...(detail.url !== undefined ? { url: detail.url } : {}),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+
+      if (detail.pendingDeployments !== undefined && detail.pendingDeployments.length > 0) {
+        let nextPending = pendingDeployments;
+        for (const entry of detail.pendingDeployments) {
+          const pdKey = makePendingKey({
+            environment: entry.environment,
+            deploymentId: entry.deploymentId ?? detail.deploymentId,
+            ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
+          });
+          nextPending = dictSet(
+            nextPending,
+            pdKey,
+            {
+              key: pdKey,
+              environment: entry.environment,
+              state: entry.state ?? "waiting",
+              deploymentId: entry.deploymentId ?? detail.deploymentId,
+              ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
+              updatedAt: detail.updatedAt,
+              seq: nextSeq,
+              ...(entry.url !== undefined ? { url: entry.url } : {}),
+            },
+            DEFAULT_MAX_ENTITIES,
+          );
+        }
+        pendingDeployments = nextPending;
+      } else if (!waitingState) {
+        const cleared = clearMatchingPendingDeployments(
+          pendingDeployments,
+          workflowRuns,
+          detail.environment,
+          detail.deploymentId,
+          detail.headSha,
+          detail.updatedAt,
+        );
+        pendingDeployments = cleared.pendingDeployments;
+        workflowRuns = cleared.workflowRuns;
+      }
+      break;
+    }
+
+    case "deployment_protection_rule": {
+      const actionLower = (detail.action ?? detail.state).toLowerCase();
+      if (actionLower === "approved" || actionLower === "rejected") {
+        const cleared = clearMatchingPendingDeployments(
+          pendingDeployments,
+          workflowRuns,
+          detail.environment,
+          detail.deploymentId,
+          detail.headSha,
+          detail.updatedAt,
+        );
+        pendingDeployments = cleared.pendingDeployments;
+        workflowRuns = cleared.workflowRuns;
+      } else if (
+        !hasNewerNonWaitingDeployment(
+          deployments,
+          detail.environment,
+          detail.deploymentId,
+          detail.headSha,
+          detail.updatedAt,
+        )
+      ) {
+        const pdKey = makePendingKey({
+          environment: detail.environment,
+          ...(detail.deploymentId !== undefined ? { deploymentId: detail.deploymentId } : {}),
+          ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
+        });
+        pendingDeployments = dictSet(
+          pendingDeployments,
+          pdKey,
+          {
+            key: pdKey,
+            environment: detail.environment,
+            state: detail.state,
+            ...(detail.deploymentId !== undefined ? { deploymentId: detail.deploymentId } : {}),
+            ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
+            updatedAt: detail.updatedAt,
+            seq: nextSeq,
+            ...(detail.url !== undefined ? { url: detail.url } : {}),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "release": {
+      const relKey = String(detail.releaseId);
+      if (detail.action === "deleted") {
+        releases = dictDelete(releases, relKey);
+        break;
+      }
+      const existing = dictGet(releases, relKey);
+      if (existing === undefined || compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0) {
+        releases = dictSet(
+          releases,
+          relKey,
+          {
+            id: detail.releaseId,
+            tagName: detail.tagName,
+            draft: detail.draft,
+            prerelease: detail.prerelease,
+            ...(detail.publishedAt !== undefined ? { publishedAt: detail.publishedAt } : {}),
+            updatedAt: detail.updatedAt,
+            ...(detail.action !== undefined ? { action: detail.action } : {}),
+            seq: nextSeq,
+            ...(detail.url !== undefined ? { url: detail.url } : {}),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+
+    case "repository_advisory": {
+      const existing = dictGet(advisories, detail.ghsaId);
+      if (existing === undefined || compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0) {
+        advisories = dictSet(
+          advisories,
+          detail.ghsaId,
+          {
+            ghsaId: detail.ghsaId,
+            severity: detail.severity,
+            state: detail.state,
+            ...(detail.publishedAt !== undefined ? { publishedAt: detail.publishedAt } : {}),
+            updatedAt: detail.updatedAt,
+            ...(detail.action !== undefined ? { action: detail.action } : {}),
+            ...(detail.url !== undefined ? { url: detail.url } : {}),
+          },
+          DEFAULT_MAX_ENTITIES,
+        );
+      }
+      break;
+    }
+  }
+
+  return {
+    repo: state.repo,
+    lastSeq: nextSeq,
+    maxDeliveryIds: state.maxDeliveryIds,
+    seenDeliveryIds,
+    pullRequests,
+    issues,
+    checkRuns,
+    checkSuites,
+    workflowRuns,
+    commitStatuses,
+    mergeGroupRemovals,
+    deployments,
+    pendingDeployments,
+    releases,
+    advisories,
+    events,
+  };
+}
+
+export function reduceRepoState(
+  initialState: RepoState,
+  events: readonly NormalizedWebhookRecord[],
+): RepoState {
+  let current = initialState;
+  for (const event of events) {
+    current = applyWebhookEvent(current, event);
+  }
+  return current;
+}

@@ -1,0 +1,2272 @@
+import { describe, expect, it } from "vitest";
+import { EXIT_CODE } from "@wfg/protocol";
+import { normalizeGitHubWebhook } from "../webhooks/normalize.js";
+import {
+  applyWebhookEvent,
+  createRepoState,
+  evaluatePredicate,
+  getTriggerFamily,
+  matchGlob,
+  normalizeCheckRun,
+  reduceRepoState,
+  type WorkflowRunRecord,
+} from "./index.js";
+
+const REPO = "acme/widgets";
+const SHA_1 = "1111111111111111111111111111111111111111";
+const SHA_2 = "2222222222222222222222222222222222222222";
+const T0 = "2026-12-26T16:00:00.000Z";
+const T0_MS = Date.parse(T0);
+
+function mustNormalize(
+  deliveryId: string,
+  event: string,
+  payload: Record<string, unknown>,
+  receivedAt: string = T0,
+) {
+  const res = normalizeGitHubWebhook({
+    deliveryId,
+    event,
+    payload,
+    receivedAt,
+  });
+  if (!res.ok) {
+    throw new Error(`Normalization failed for ${event}: ${res.message}`);
+  }
+  return res.record;
+}
+
+describe("matchGlob", () => {
+  it("supports * and ? wildcards without ReDoS backtracking", () => {
+    expect(matchGlob("ci/*", "ci/test")).toBe(true);
+    expect(matchGlob("ci/?est", "ci/test")).toBe(true);
+    expect(matchGlob("ci/?est", "ci/pytest")).toBe(false);
+    expect(matchGlob("lint*", "lint-js")).toBe(true);
+    expect(matchGlob("lint*", "build-js")).toBe(false);
+
+    const adversarialPattern = `${"*".repeat(40)}x`;
+    const boundedInput = "a".repeat(1_000);
+    const start = Date.now();
+    expect(matchGlob(adversarialPattern, boundedInput)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(200);
+
+    expect(matchGlob("a".repeat(257), "a")).toBe(false);
+    expect(matchGlob("*", "a".repeat(1_025))).toBe(false);
+  });
+});
+
+describe("normalizeCheckRun (lazy rerun guard)", () => {
+  it("normalizes stale completedAt < runStartedAt on runAttempt > 1 to queued/null", () => {
+    const normalized = normalizeCheckRun({
+      id: 1,
+      name: "unit-tests",
+      headSha: SHA_1,
+      status: "completed",
+      conclusion: "failure",
+      completedAt: "2026-12-26T15:50:00.000Z",
+      runStartedAt: "2026-12-26T16:00:00.000Z",
+      runAttempt: 2,
+      updatedAt: T0,
+      prNumbers: [42],
+    });
+    expect(normalized.status).toBe("queued");
+    expect(normalized.conclusion).toBeNull();
+  });
+
+  it("normalizes in_progress or queued checks with non-null conclusion to completed", () => {
+    const normalized = normalizeCheckRun({
+      id: 2,
+      name: "lint",
+      headSha: SHA_1,
+      status: "in_progress",
+      conclusion: "success",
+      runAttempt: 1,
+      updatedAt: T0,
+      prNumbers: [42],
+    });
+    expect(normalized.status).toBe("completed");
+    expect(normalized.conclusion).toBe("success");
+  });
+});
+
+describe("state reducer deduplication and out-of-order protection", () => {
+  it("deduplicates by deliveryId and refuses stale overwrites", () => {
+    const prNew = mustNormalize("del-1", "pull_request", {
+      action: "synchronize",
+      repository: { full_name: REPO },
+      pull_request: {
+        number: 42,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: true,
+        head: { sha: SHA_2 },
+        labels: [{ name: "v2" }],
+        updated_at: "2026-12-26T16:05:00.000Z",
+      },
+    });
+    const prOld = mustNormalize("del-2", "pull_request", {
+      action: "opened",
+      repository: { full_name: REPO },
+      pull_request: {
+        number: 42,
+        state: "open",
+        draft: true,
+        merged: false,
+        mergeable: false,
+        head: { sha: SHA_1 },
+        labels: [{ name: "v1" }],
+        updated_at: "2026-12-26T16:01:00.000Z",
+      },
+    });
+    const checkDone = mustNormalize("del-3", "check_run", {
+      action: "completed",
+      repository: { full_name: REPO },
+      check_run: {
+        id: 100,
+        name: "build",
+        head_sha: SHA_2,
+        status: "completed",
+        conclusion: "success",
+        updated_at: "2026-12-26T16:06:00.000Z",
+      },
+    });
+    const checkRegressed = mustNormalize("del-4", "check_run", {
+      action: "in_progress",
+      repository: { full_name: REPO },
+      check_run: {
+        id: 100,
+        name: "build",
+        head_sha: SHA_2,
+        status: "in_progress",
+        conclusion: null,
+        updated_at: "2026-12-26T16:06:00.000Z",
+      },
+    });
+
+    const initial = createRepoState(REPO);
+    const once = applyWebhookEvent(initial, prNew);
+    const dup = applyWebhookEvent(once, prNew);
+    expect(dup.lastSeq).toBe(1);
+
+    const afterOutOfOrder = reduceRepoState(dup, [prOld, checkDone, checkRegressed]);
+    expect(afterOutOfOrder.pullRequests["42"]?.headSha).toBe(SHA_2);
+    expect(afterOutOfOrder.pullRequests["42"]?.draft).toBe(false);
+    expect(afterOutOfOrder.pullRequests["42"]?.mergeable).toBe("MERGEABLE");
+    expect(afterOutOfOrder.checkRuns[`${SHA_2}:100`]?.status).toBe("completed");
+    expect(afterOutOfOrder.checkRuns[`${SHA_2}:100`]?.conclusion).toBe("success");
+  });
+});
+
+describe("CI edge cases: Startup Gap, Cancellation Grace, Superseded Runs, Commit-Status Hold, Glob Filters", () => {
+  it("holds NO_CHECKS during Startup Gap and resolves after grace expires", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          lastPushAt: T0,
+          updatedAt: T0,
+        },
+      ],
+    });
+
+    const duringGap = evaluatePredicate(state, { kind: "pr_ci", prNumber: 42 }, T0_MS + 10_000);
+    expect(duringGap.status).toBe("pending");
+    if (duringGap.status === "pending") {
+      expect(duringGap.reason).toBe("NO_CHECKS");
+      expect(duringGap.nextCheckAtMs).toBe(T0_MS + 60_000);
+    }
+
+    const afterGap = evaluatePredicate(state, { kind: "pr_ci", prNumber: 42 }, T0_MS + 60_001);
+    expect(afterGap.status).toBe("terminal");
+    if (afterGap.status === "terminal") {
+      expect(afterGap.output.verdict).toBe("GREEN");
+      expect(afterGap.output.exitCode).toBe(EXIT_CODE.MATCH);
+    }
+  });
+
+  it("holds cancelled runs during cancelGraceMs and fails after grace if no replacement registers", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              completedAt: T0,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const duringGrace = evaluatePredicate(state, { kind: "pr_ci", prNumber: 42 }, T0_MS + 30_000);
+    expect(duringGrace.status).toBe("pending");
+    if (duringGrace.status === "pending") {
+      expect(duringGrace.reason).toBe("CANCEL_GRACE");
+      expect(duringGrace.nextCheckAtMs).toBe(T0_MS + 90_000);
+    }
+
+    const afterGrace = evaluatePredicate(state, { kind: "pr_ci", prNumber: 42 }, T0_MS + 90_001);
+    expect(afterGrace.status).toBe("terminal");
+    if (afterGrace.status === "terminal") {
+      expect(afterGrace.output.verdict).toBe("CI_FAILED");
+      expect(afterGrace.output.exitCode).toBe(EXIT_CODE.NEGATIVE_VERDICT);
+    }
+  });
+
+  it("supersedes a cancelled workflow run when a replacement run registers during cancelGraceMs", () => {
+    const initial = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          workflowRuns: [
+            {
+              id: 300,
+              workflowId: 30,
+              name: "Build",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              createdAt: "2026-12-26T16:00:00.000Z",
+              updatedAt: "2026-12-26T16:00:10.000Z",
+              runAttempt: 1,
+            },
+          ],
+        },
+      ],
+    });
+
+    const withReplacement = applyWebhookEvent(
+      initial,
+      mustNormalize("del-rep", "workflow_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        workflow_run: {
+          id: 301,
+          workflow_id: 30,
+          name: "Build",
+          event: "pull_request",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          created_at: "2026-12-26T16:00:20.000Z",
+          updated_at: "2026-12-26T16:00:50.000Z",
+          run_attempt: 1,
+        },
+      }),
+    );
+
+    const res = evaluatePredicate(withReplacement, { kind: "pr_ci", prNumber: 42 }, T0_MS + 120_000);
+    expect(res.status).toBe("terminal");
+    if (res.status === "terminal") {
+      expect(res.output.verdict).toBe("GREEN");
+    }
+  });
+
+  it("handles same-second tie-break, trigger families, skipped superseding nothing, and partial job reruns", () => {
+    expect(getTriggerFamily("pull_request")).toBe("pull_request");
+    expect(getTriggerFamily("pull_request_target")).toBe("pull_request");
+    expect(getTriggerFamily("pull_request_review")).toBe("pull_request");
+    expect(getTriggerFamily("pull_request_review_comment")).toBe("pull_request");
+    expect(getTriggerFamily("push")).toBe("push");
+    expect(getTriggerFamily("schedule")).toBe("schedule");
+
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          workflowRuns: [
+            {
+              id: 100,
+              workflowId: 10,
+              name: "CI",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              createdAt: "2026-12-26T16:00:00.800Z",
+              updatedAt: "2026-12-26T16:00:10.000Z",
+              runAttempt: 1,
+            },
+            {
+              id: 99,
+              workflowId: 10,
+              name: "CI",
+              triggerEvent: "pull_request_target",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              createdAt: "2026-12-26T16:00:00.100Z",
+              updatedAt: "2026-12-26T16:00:20.000Z",
+              runAttempt: 1,
+            },
+            {
+              id: 101,
+              workflowId: 10,
+              name: "CI",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "skipped",
+              createdAt: "2026-12-26T16:01:00.000Z",
+              updatedAt: "2026-12-26T16:01:05.000Z",
+              runAttempt: 1,
+            },
+            {
+              id: 200,
+              workflowId: 20,
+              name: "PushCI",
+              triggerEvent: "push",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              createdAt: "2026-12-26T16:00:00.000Z",
+              updatedAt: "2026-12-26T16:00:30.000Z",
+              runAttempt: 1,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              workflowRunId: 200,
+              updatedAt: T0,
+            },
+            {
+              id: 2,
+              name: "test",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              workflowRunId: 200,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const partialRerun = applyWebhookEvent(
+      applyWebhookEvent(
+        state,
+        mustNormalize("del-r2", "workflow_run", {
+          action: "completed",
+          repository: { full_name: REPO },
+          workflow_run: {
+            id: 201,
+            workflow_id: 20,
+            name: "PushCI",
+            event: "push",
+            head_sha: SHA_1,
+            status: "completed",
+            conclusion: "success",
+            created_at: "2026-12-26T16:02:00.000Z",
+            updated_at: "2026-12-26T16:02:30.000Z",
+            run_attempt: 1,
+          },
+        }),
+      ),
+      mustNormalize("del-c2", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 3,
+          name: "test",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          html_url: "https://github.com/acme/widgets/actions/runs/201/job/3",
+          updated_at: "2026-12-26T16:02:29.000Z",
+        },
+      }),
+    );
+
+    const res = evaluatePredicate(partialRerun, { kind: "pr_ci", prNumber: 42 }, T0_MS + 300_000);
+    expect(res.status).toBe("terminal");
+    if (res.status === "terminal") {
+      expect(res.output.verdict).toBe("CI_FAILED");
+      expect(res.output.failingChecks).toEqual(["lint"]);
+    }
+  });
+
+  it("does not allow skipped run to supersede a failing run", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          workflowRuns: [
+            {
+              id: 1,
+              workflowId: 50,
+              name: "Security",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              createdAt: "2026-12-26T16:00:00.000Z",
+              updatedAt: "2026-12-26T16:00:10.000Z",
+              runAttempt: 1,
+            },
+            {
+              id: 2,
+              workflowId: 50,
+              name: "Security",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "skipped",
+              createdAt: "2026-12-26T16:01:00.000Z",
+              updatedAt: "2026-12-26T16:01:02.000Z",
+              runAttempt: 1,
+            },
+          ],
+        },
+      ],
+    });
+    const res = evaluatePredicate(state, { kind: "pr_ci", prNumber: 42 }, T0_MS + 200_000);
+    expect(res.status).toBe("terminal");
+    if (res.status === "terminal") {
+      expect(res.output.verdict).toBe("CI_FAILED");
+      expect(res.output.failingChecks).toEqual(["Security"]);
+    }
+  });
+
+  it("holds failing commit status while checks remain active, then fails after settlement", () => {
+    const baseState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "unit-tests",
+              headSha: SHA_1,
+              status: "in_progress",
+              conclusion: null,
+              updatedAt: T0,
+            },
+          ],
+          statuses: [
+            {
+              context: "external/scan",
+              state: "failure",
+              headSha: SHA_1,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const held = evaluatePredicate(baseState, { kind: "pr_ci", prNumber: 42 }, T0_MS + 5_000);
+    expect(held.status).toBe("pending");
+    if (held.status === "pending") {
+      expect(held.reason).toBe("COMMIT_STATUS_HOLD");
+      expect(held.failingChecks).toEqual([]);
+    }
+
+    const settled = applyWebhookEvent(
+      baseState,
+      mustNormalize("del-finish", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 1,
+          name: "unit-tests",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-26T16:02:00.000Z",
+        },
+      }),
+    );
+
+    const failed = evaluatePredicate(settled, { kind: "pr_ci", prNumber: 42 }, T0_MS + 120_000);
+    expect(failed.status).toBe("terminal");
+    if (failed.status === "terminal") {
+      expect(failed.output.verdict).toBe("CI_FAILED");
+      expect(failed.output.failingChecks).toEqual(["external/scan"]);
+    }
+  });
+
+  it("supports ignore glob and returns USAGE_ERROR when awaitCheck matches 100% of registered checks", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci/build",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+            {
+              id: 2,
+              name: "flaky/e2e",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+
+    const ignored = evaluatePredicate(
+      state,
+      { kind: "pr_ci", prNumber: 42, ignore: ["flaky/*"] },
+      T0_MS + 10_000,
+    );
+    expect(ignored.status).toBe("terminal");
+    if (ignored.status === "terminal") {
+      expect(ignored.output.verdict).toBe("GREEN");
+    }
+
+    const usageErr = evaluatePredicate(
+      state,
+      { kind: "pr_ci", prNumber: 42, ignore: ["flaky/*"], awaitCheck: ["ci/*"] },
+      T0_MS + 10_000,
+    );
+    expect(usageErr.status).toBe("terminal");
+    if (usageErr.status === "terminal") {
+      expect(usageErr.output.verdict).toBe("USAGE_ERROR");
+      expect(usageErr.output.exitCode).toBe(EXIT_CODE.USAGE_ERROR);
+    }
+
+    const waiting = evaluatePredicate(
+      state,
+      { kind: "pr_ci", prNumber: 42, ignore: ["flaky/*"], awaitCheck: ["security/*"] },
+      T0_MS + 10_000,
+    );
+    expect(waiting.status).toBe("pending");
+    if (waiting.status === "pending") {
+      expect(waiting.reason).toBe("AWAITING_CHECK");
+    }
+  });
+});
+
+describe("all 13 wait targets and PR/queue/review/comment/deployment/status edge cases", () => {
+  it("handles pr_ready with UNKNOWN mergeable, CONFLICTING, THREADS_OPEN, PENDING_DEPLOYMENT, and READY", () => {
+    const unknownMergeable = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "UNKNOWN",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+    const unknownRes = evaluatePredicate(unknownMergeable, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(unknownRes.status).toBe("pending");
+    if (unknownRes.status === "pending") {
+      expect(unknownRes.reason).toBe("MERGEABLE_UNKNOWN");
+    }
+
+    const conflicting = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "CONFLICTING",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+        },
+      ],
+    });
+    const conflictRes = evaluatePredicate(conflicting, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(conflictRes.status === "terminal" ? conflictRes.output.verdict : "").toBe("CONFLICTING");
+
+    const threadsOpen = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+          threads: [{ id: "t1", isResolved: false, updatedAt: T0 }],
+        },
+      ],
+    });
+    const threadRes = evaluatePredicate(threadsOpen, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(threadRes.status).toBe("terminal");
+    if (threadRes.status === "terminal") {
+      expect(threadRes.output.verdict).toBe("THREADS_OPEN");
+      expect(threadRes.output.exitCode).toBe(EXIT_CODE.BLOCKED);
+      expect(threadRes.output.unresolvedThreads).toBe(1);
+    }
+
+    const resolvedState = applyWebhookEvent(
+      threadsOpen,
+      mustNormalize("del-res", "pull_request_review_thread", {
+        action: "resolved",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        thread: { node_id: "t1", is_resolved: true, updated_at: "2026-12-26T16:01:00.000Z" },
+      }),
+    );
+    const readyRes = evaluatePredicate(resolvedState, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(readyRes.status).toBe("terminal");
+    if (readyRes.status === "terminal") {
+      expect(readyRes.output.verdict).toBe("READY");
+      expect(readyRes.output.exitCode).toBe(EXIT_CODE.MATCH);
+    }
+  });
+
+  it("handles pr_queue MERGED while PR state lags OPEN and EJECTED with reason", () => {
+    const base = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+        },
+      ],
+    });
+
+    const mergedQueue = applyWebhookEvent(
+      base,
+      mustNormalize("del-mq-merged", "merge_group", {
+        action: "destroyed",
+        reason: "MERGED",
+        repository: { full_name: REPO },
+        merge_group: { head_sha: SHA_1 },
+      }),
+    );
+    const mergedRes = evaluatePredicate(mergedQueue, { kind: "pr_queue", prNumber: 42 }, T0_MS);
+    expect(mergedRes.status).toBe("terminal");
+    if (mergedRes.status === "terminal") {
+      expect(mergedRes.output.verdict).toBe("MERGED");
+      expect(mergedRes.output.exitCode).toBe(EXIT_CODE.MATCH);
+    }
+
+    const closedRes = evaluatePredicate(mergedQueue, { kind: "pr_closed", prNumber: 42 }, T0_MS);
+    expect(closedRes.status).toBe("terminal");
+    if (closedRes.status === "terminal") {
+      expect(closedRes.output.verdict).toBe("MERGED");
+    }
+
+    const ejectedQueue = applyWebhookEvent(
+      base,
+      mustNormalize("del-mq-ejected", "pull_request", {
+        action: "dequeued",
+        reason: "ci_failed",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_1 },
+          updated_at: "2026-12-26T16:01:00.000Z",
+        },
+      }),
+    );
+    const ejectedRes = evaluatePredicate(ejectedQueue, { kind: "pr_queue", prNumber: 42 }, T0_MS);
+    expect(ejectedRes.status).toBe("terminal");
+    if (ejectedRes.status === "terminal") {
+      expect(ejectedRes.output.verdict).toBe("EJECTED");
+      expect(ejectedRes.output.exitCode).toBe(EXIT_CODE.NEGATIVE_VERDICT);
+      expect(ejectedRes.output.reason).toBe("ci_failed");
+    }
+  });
+
+  it("excludes PENDING reviews, handles DISMISSED, and supports author/excludeAuthor/marker", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          reviews: [
+            {
+              id: 1,
+              author: "alice",
+              actorIsBot: false,
+              state: "PENDING",
+              submittedAt: "2026-12-26T16:01:00.000Z",
+              markers: [],
+            },
+            {
+              id: 2,
+              author: "github-actions[bot]",
+              actorIsBot: true,
+              state: "CHANGES_REQUESTED",
+              submittedAt: "2026-12-26T16:01:00.000Z",
+              markers: ["linter-bot"],
+            },
+            {
+              id: 3,
+              author: "github-actions[bot]",
+              actorIsBot: true,
+              state: "APPROVED",
+              submittedAt: "2026-12-26T16:02:00.000Z",
+              markers: ["security-bot"],
+            },
+          ],
+        },
+      ],
+    });
+
+    const pendingOnly = evaluatePredicate(
+      state,
+      { kind: "pr_review", prNumber: 42, author: "alice" },
+      T0_MS,
+    );
+    expect(pendingOnly.status).toBe("pending");
+
+    const securityApproval = evaluatePredicate(
+      state,
+      { kind: "pr_review", prNumber: 42, marker: "security-bot", requireApproval: true },
+      T0_MS,
+    );
+    expect(securityApproval.status).toBe("terminal");
+    if (securityApproval.status === "terminal") {
+      expect(securityApproval.output.verdict).toBe("REVIEWED");
+    }
+
+    const linterChanges = evaluatePredicate(
+      state,
+      { kind: "pr_review", prNumber: 42, marker: "linter-bot" },
+      T0_MS,
+    );
+    expect(linterChanges.status).toBe("terminal");
+    if (linterChanges.status === "terminal") {
+      expect(linterChanges.output.verdict).toBe("CHANGES_REQUESTED");
+      expect(linterChanges.output.exitCode).toBe(EXIT_CODE.NEGATIVE_VERDICT);
+    }
+
+    const commentedDoesNotClear = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+          reviews: [
+            {
+              id: 1,
+              author: "bob",
+              actorIsBot: false,
+              state: "CHANGES_REQUESTED",
+              submittedAt: "2026-12-26T16:00:00.000Z",
+              markers: [],
+            },
+            {
+              id: 2,
+              author: "bob",
+              actorIsBot: false,
+              state: "COMMENTED",
+              submittedAt: "2026-12-26T16:01:00.000Z",
+              markers: [],
+            },
+          ],
+        },
+      ],
+    });
+    const stillBlocked = evaluatePredicate(commentedDoesNotClear, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(stillBlocked.status === "terminal" ? stillBlocked.output.verdict : "").toBe("CHANGES_REQUESTED");
+
+    const dismissedClears = applyWebhookEvent(
+      commentedDoesNotClear,
+      mustNormalize("del-dismiss", "pull_request_review", {
+        action: "dismissed",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 3,
+          state: "dismissed",
+          user: { login: "bob", type: "User" },
+          submitted_at: "2026-12-26T16:02:00.000Z",
+        },
+      }),
+    );
+    const unblocked = evaluatePredicate(dismissedClears, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(unblocked.status === "terminal" ? unblocked.output.verdict : "").toBe("READY");
+  });
+
+  it("matches edit-in-place comments via max(createdAt, updatedAt) with excludeAuthor and marker", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          comments: [
+            {
+              id: 10,
+              author: "coverage-bot[bot]",
+              actorIsBot: true,
+              createdAt: "2026-12-26T15:00:00.000Z",
+              updatedAt: "2026-12-26T16:05:00.000Z",
+              markers: ["coverage"],
+              isPrComment: true,
+            },
+          ],
+        },
+      ],
+    });
+
+    const excluded = evaluatePredicate(
+      state,
+      {
+        kind: "pr_comment",
+        prNumber: 42,
+        excludeAuthor: ["COVERAGE-BOT[BOT]"],
+        since: "2026-12-26T16:00:00.000Z",
+      },
+      T0_MS,
+    );
+    expect(excluded.status).toBe("pending");
+
+    const matched = evaluatePredicate(
+      state,
+      {
+        kind: "pr_comment",
+        prNumber: 42,
+        marker: "coverage",
+        since: "2026-12-26T16:00:00.000Z",
+      },
+      T0_MS,
+    );
+    expect(matched.status).toBe("terminal");
+    if (matched.status === "terminal") {
+      expect(matched.output.verdict).toBe("COMMENTED");
+    }
+  });
+
+  it("evaluates pr_label, run, status (missing stays pending), issue, release, deploy, and event targets", () => {
+    const base = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: ["ship-it"],
+          updatedAt: T0,
+        },
+      ],
+      issues: [
+        {
+          number: 7,
+          state: "OPEN",
+          labels: ["bug"],
+          updatedAt: T0,
+          comments: [
+            {
+              id: 55,
+              author: "triage-bot[bot]",
+              actorIsBot: true,
+              createdAt: T0,
+              updatedAt: "2026-12-26T16:05:00.000Z",
+              markers: ["triage"],
+              isPrComment: false,
+            },
+          ],
+        },
+      ],
+      workflowRuns: [
+        {
+          id: 500,
+          workflowId: 12,
+          name: "Deploy",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 1,
+        },
+      ],
+      releases: [
+        {
+          id: 1,
+          tagName: "v2.0.0-rc.1",
+          draft: false,
+          prerelease: true,
+          publishedAt: T0,
+          updatedAt: T0,
+        },
+        {
+          id: 2,
+          tagName: "v2.0.0",
+          draft: false,
+          prerelease: false,
+          publishedAt: "2026-12-26T16:01:00.000Z",
+          updatedAt: "2026-12-26T16:01:00.000Z",
+        },
+      ],
+    });
+
+    const labelRes = evaluatePredicate(base, { kind: "pr_label", prNumber: 42, label: "ship-it" }, T0_MS);
+    expect(labelRes.status === "terminal" ? labelRes.output.verdict : "").toBe("LABEL_MATCHED");
+
+    const runRes = evaluatePredicate(base, { kind: "run", runId: 500 }, T0_MS);
+    expect(runRes.status === "terminal" ? runRes.output.verdict : "").toBe("COMPLETE");
+
+    const missingStatus = evaluatePredicate(
+      base,
+      { kind: "status", ref: SHA_1, context: "deploy/preview" },
+      T0_MS,
+    );
+    expect(missingStatus.status).toBe("pending");
+    if (missingStatus.status === "pending") {
+      expect(missingStatus.reason).toBe("STATUS_MISSING");
+    }
+
+    const withStatus = applyWebhookEvent(
+      base,
+      mustNormalize("del-st", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview",
+        state: "success",
+        updated_at: T0,
+      }),
+    );
+    const statusRes = evaluatePredicate(
+      withStatus,
+      { kind: "status", ref: SHA_1, context: "deploy/preview" },
+      T0_MS,
+    );
+    expect(statusRes.status === "terminal" ? statusRes.output.verdict : "").toBe("GREEN");
+
+    const issueRes = evaluatePredicate(
+      withStatus,
+      { kind: "issue", issueNumber: 7, mode: "comment", marker: "triage" },
+      T0_MS,
+    );
+    expect(issueRes.status === "terminal" ? issueRes.output.verdict : "").toBe("COMMENTED");
+
+    const releaseRes = evaluatePredicate(
+      withStatus,
+      { kind: "release", tagPattern: "v2.*", includePrerelease: false },
+      T0_MS,
+    );
+    expect(releaseRes.status).toBe("terminal");
+    if (releaseRes.status === "terminal") {
+      expect(releaseRes.output.verdict).toBe("COMPLETE");
+      expect(releaseRes.output.reason).toBe("v2.0.0");
+    }
+
+    const withPendingDep = applyWebhookEvent(
+      withStatus,
+      mustNormalize("del-dpr", "deployment_protection_rule", {
+        action: "requested",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 77, sha: SHA_1 },
+      }, "2026-12-26T16:02:00.000Z"),
+    );
+    const pendingDepRes = evaluatePredicate(
+      withPendingDep,
+      { kind: "deploy", environment: "production", headSha: SHA_1 },
+      T0_MS,
+    );
+    expect(pendingDepRes.status).toBe("terminal");
+    if (pendingDepRes.status === "terminal") {
+      expect(pendingDepRes.output.verdict).toBe("PENDING_DEPLOYMENT");
+      expect(pendingDepRes.output.exitCode).toBe(EXIT_CODE.BLOCKED);
+    }
+
+    const prBlockedDep = evaluatePredicate(withPendingDep, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(prBlockedDep.status).toBe("terminal");
+    if (prBlockedDep.status === "terminal") {
+      expect(prBlockedDep.output.verdict).toBe("PENDING_DEPLOYMENT");
+      expect(prBlockedDep.output.exitCode).toBe(EXIT_CODE.BLOCKED);
+    }
+
+    const deployed = applyWebhookEvent(
+      withPendingDep,
+      mustNormalize("del-ds", "deployment_status", {
+        action: "created",
+        repository: { full_name: REPO },
+        deployment: { id: 77, environment: "production", sha: SHA_1 },
+        deployment_status: {
+          state: "success",
+          environment: "production",
+          updated_at: "2026-12-26T16:03:00.000Z",
+        },
+      }),
+    );
+    const deployedRes = evaluatePredicate(
+      deployed,
+      { kind: "deploy", environment: "production", headSha: SHA_1 },
+      T0_MS,
+    );
+    expect(deployedRes.status === "terminal" ? deployedRes.output.verdict : "").toBe("DEPLOYED");
+
+    const eventRes = evaluatePredicate(
+      deployed,
+      { kind: "event", eventType: "deployment_status", action: "created" },
+      T0_MS,
+    );
+    expect(eventRes.status === "terminal" ? eventRes.output.verdict : "").toBe("EVENT_MATCHED");
+  });
+});
+
+describe("review regression fixes", () => {
+  it("defends against __proto__, constructor, and toString keys", () => {
+    const base = createRepoState(REPO);
+    const polluted = reduceRepoState(base, [
+      mustNormalize("del-p1", "pull_request_review_thread", {
+        action: "unresolved",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        thread: { node_id: "__proto__", is_resolved: false, updated_at: T0 },
+      }),
+      mustNormalize("del-p2", "repository_advisory", {
+        action: "published",
+        repository: { full_name: REPO },
+        repository_advisory: { ghsa_id: "constructor", severity: "high", state: "published", updated_at: T0 },
+      }),
+      mustNormalize("del-p3", "merge_group", {
+        action: "destroyed",
+        reason: "invalidated",
+        repository: { full_name: REPO },
+        merge_group: { head_sha: "toString" },
+      }),
+    ]);
+
+    expect(Object.hasOwn(polluted.pullRequests["42"]?.threads ?? {}, "__proto__")).toBe(true);
+    expect(Object.hasOwn(polluted.advisories, "constructor")).toBe(true);
+    expect(Object.hasOwn(polluted.mergeGroupRemovals, "toString")).toBe(true);
+    expect(Object.hasOwn({}, "polluted")).toBe(false);
+    expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+  });
+
+  it("validates maxDeliveryIds and snapshot schema in createRepoState", () => {
+    expect(() => createRepoState(REPO, undefined, 0)).toThrow(RangeError);
+    expect(() => createRepoState(REPO, undefined, -5)).toThrow(RangeError);
+    expect(() => createRepoState(REPO, undefined, 1.5)).toThrow(RangeError);
+  });
+
+  it("inherits parentRun attempt/runStartedAt and handles completedAt >= runStartedAt with non-null conclusion", () => {
+    const parentRun: WorkflowRunRecord = {
+      id: 90,
+      workflowId: 10,
+      workflowKey: "id:10",
+      name: "CI",
+      triggerEvent: "pull_request",
+      headSha: SHA_1,
+      status: "in_progress",
+      conclusion: null,
+      createdAt: T0,
+      updatedAt: T0,
+      runStartedAt: "2026-12-26T16:00:00.000Z",
+      runAttempt: 2,
+      pendingDeployments: [],
+      prNumbers: [42],
+    };
+    const stale = normalizeCheckRun(
+      {
+        id: 1,
+        name: "tests",
+        headSha: SHA_1,
+        status: "completed",
+        conclusion: "failure",
+        completedAt: "2026-12-26T15:59:00.000Z",
+        runAttempt: 1,
+        workflowRunId: 90,
+        updatedAt: T0,
+        prNumbers: [42],
+      },
+      parentRun,
+    );
+    expect(stale.status).toBe("queued");
+    expect(stale.conclusion).toBeNull();
+    expect(stale.runAttempt).toBe(2);
+
+    const freshComplete = normalizeCheckRun(
+      {
+        id: 2,
+        name: "tests",
+        headSha: SHA_1,
+        status: "in_progress",
+        conclusion: "success",
+        completedAt: "2026-12-26T16:01:00.000Z",
+        runAttempt: 2,
+        workflowRunId: 90,
+        updatedAt: "2026-12-26T16:01:00.000Z",
+        prNumbers: [42],
+      },
+      parentRun,
+    );
+    expect(freshComplete.status).toBe("completed");
+    expect(freshComplete.conclusion).toBe("success");
+  });
+
+  it("preserves workflow_run pending gap and run-level failure when emitted jobs all passed", () => {
+    const gapState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          workflowRuns: [
+            {
+              id: 700,
+              workflowId: 7,
+              name: "Pipeline",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "in_progress",
+              conclusion: null,
+              createdAt: T0,
+              updatedAt: T0,
+              runAttempt: 1,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: "stage-1",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              workflowRunId: 700,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+    const gapRes = evaluatePredicate(gapState, { kind: "pr_ci", prNumber: 42 }, T0_MS);
+    expect(gapRes.status).toBe("pending");
+
+    const failedRunState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          workflowRuns: [
+            {
+              id: 701,
+              workflowId: 8,
+              name: "DeployGate",
+              triggerEvent: "pull_request",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "failure",
+              createdAt: T0,
+              updatedAt: T0,
+              runAttempt: 1,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 2,
+              name: "prepare",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              workflowRunId: 701,
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+    const failRes = evaluatePredicate(failedRunState, { kind: "pr_ci", prNumber: 42 }, T0_MS);
+    expect(failRes.status === "terminal" ? failRes.output.verdict : "").toBe("CI_FAILED");
+  });
+
+  it("clears pendingDeployments from both global map and workflowRuns and blocks stale resurrection", () => {
+    const initial = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      workflowRuns: [
+        {
+          id: 800,
+          workflowId: 80,
+          name: "Release",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "waiting",
+          conclusion: null,
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 1,
+          pendingDeployments: [{ environment: "prod", state: "waiting", deploymentId: 50 }],
+        },
+      ],
+    });
+
+    const approved = applyWebhookEvent(
+      initial,
+      mustNormalize("del-app", "deployment_protection_rule", {
+        action: "approved",
+        repository: { full_name: REPO },
+        environment: "prod",
+        deployment: { id: 50, sha: SHA_1 },
+      }, "2026-12-26T16:01:00.000Z"),
+    );
+    expect(Object.keys(approved.pendingDeployments)).toHaveLength(0);
+    expect(approved.workflowRuns["800"]?.pendingDeployments).toHaveLength(0);
+
+    const running = applyWebhookEvent(
+      approved,
+      mustNormalize("del-ip", "deployment_status", {
+        action: "created",
+        repository: { full_name: REPO },
+        deployment: { id: 50, environment: "prod", sha: SHA_1 },
+        deployment_status: {
+          state: "in_progress",
+          environment: "prod",
+          updated_at: "2026-12-26T16:03:00.000Z",
+        },
+      }),
+    );
+    const staleReq = applyWebhookEvent(
+      running,
+      mustNormalize("del-stale-req", "deployment_protection_rule", {
+        action: "requested",
+        repository: { full_name: REPO },
+        environment: "prod",
+        deployment: { id: 50, sha: SHA_1 },
+      }, "2026-12-26T16:02:00.000Z"),
+    );
+    expect(Object.keys(staleReq.pendingDeployments)).toHaveLength(0);
+  });
+
+  it("handles run SUPERSEDED before cancel grace, ignore-filtered COMPLETE, partial rerun dedupe, and selector skipping skipped", () => {
+    const state = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      workflowRuns: [
+        {
+          id: 901,
+          workflowId: 90,
+          name: "Build",
+          triggerEvent: "pull_request",
+          headSha: SHA_1,
+          branch: "main",
+          status: "completed",
+          conclusion: "cancelled",
+          createdAt: "2026-12-26T16:00:00.000Z",
+          updatedAt: "2026-12-26T16:00:10.000Z",
+          runAttempt: 1,
+        },
+        {
+          id: 902,
+          workflowId: 90,
+          name: "Build",
+          triggerEvent: "pull_request",
+          headSha: SHA_1,
+          branch: "main",
+          status: "completed",
+          conclusion: "failure",
+          createdAt: "2026-12-26T16:00:20.000Z",
+          updatedAt: "2026-12-26T16:00:40.000Z",
+          runAttempt: 2,
+        },
+        {
+          id: 903,
+          workflowId: 90,
+          name: "Build",
+          triggerEvent: "pull_request",
+          headSha: SHA_1,
+          branch: "main",
+          status: "completed",
+          conclusion: "skipped",
+          createdAt: "2026-12-26T16:01:00.000Z",
+          updatedAt: "2026-12-26T16:01:01.000Z",
+          runAttempt: 1,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 11,
+          name: "flaky",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          workflowRunId: 902,
+          runAttempt: 1,
+          updatedAt: T0,
+        },
+        {
+          id: 12,
+          name: "test",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          workflowRunId: 902,
+          runAttempt: 1,
+          updatedAt: T0,
+        },
+        {
+          id: 13,
+          name: "test",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          workflowRunId: 902,
+          runAttempt: 2,
+          updatedAt: "2026-12-26T16:00:39.000Z",
+        },
+      ],
+    });
+
+    const superseded = evaluatePredicate(state, { kind: "run", runId: 901 }, T0_MS + 15_000);
+    expect(superseded.status).toBe("terminal");
+    if (superseded.status === "terminal") {
+      expect(superseded.output.verdict).toBe("SUPERSEDED");
+      expect(superseded.output.exitCode).toBe(EXIT_CODE.SUPERSEDED);
+    }
+
+    const ignoredComplete = evaluatePredicate(
+      state,
+      { kind: "run", workflowName: "Build", branch: "main", ignore: ["flaky"] },
+      T0_MS + 60_000,
+    );
+    expect(ignoredComplete.status).toBe("terminal");
+    if (ignoredComplete.status === "terminal") {
+      expect(ignoredComplete.output.verdict).toBe("COMPLETE");
+    }
+
+    const soloCancelled = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      workflowRuns: [
+        {
+          id: 950,
+          workflowId: 95,
+          name: "Solo",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "cancelled",
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 1,
+        },
+      ],
+    });
+    const cancelGrace = evaluatePredicate(soloCancelled, { kind: "run", runId: 950 }, T0_MS + 10_000);
+    expect(cancelGrace.status === "pending" ? cancelGrace.reason : "").toBe("CANCEL_GRACE");
+    const cancelFail = evaluatePredicate(soloCancelled, { kind: "run", runId: 950 }, T0_MS + 90_001);
+    expect(cancelFail.status === "terminal" ? cancelFail.output.verdict : "").toBe("CI_FAILED");
+  });
+
+  it("does not let PR placeholders poison updatedAt before first pull_request webhook", () => {
+    const state = reduceRepoState(createRepoState(REPO), [
+      mustNormalize("del-rev-first", "pull_request_review", {
+        action: "submitted",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 1,
+          state: "approved",
+          user: { login: "alice", type: "User" },
+          submitted_at: "2026-12-26T16:10:00.000Z",
+        },
+      }),
+      mustNormalize("del-pr-real", "pull_request", {
+        action: "opened",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_2 },
+          updated_at: "2026-12-26T16:00:00.000Z",
+        },
+      }),
+    ]);
+
+    expect(state.pullRequests["42"]?.headSha).toBe(SHA_2);
+    expect(state.pullRequests["42"]?.mergeable).toBe("MERGEABLE");
+    expect(state.pullRequests["42"]?.isPlaceholder).toBe(false);
+  });
+
+  it("holds commit statuses and non-catch-all awaitCheck during Startup Gap while rejecting catch-all immediately", () => {
+    const passingStatusOnly = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          lastPushAt: T0,
+          updatedAt: T0,
+          statuses: [{ context: "fast-status", state: "success", headSha: SHA_1, updatedAt: T0 }],
+        },
+      ],
+    });
+    expect(
+      evaluatePredicate(passingStatusOnly, { kind: "pr_ci", prNumber: 42 }, T0_MS + 10_000).status,
+    ).toBe("pending");
+
+    const failingStatusOnly = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          lastPushAt: T0,
+          updatedAt: T0,
+          statuses: [{ context: "fast-status", state: "failure", headSha: SHA_1, updatedAt: T0 }],
+        },
+      ],
+    });
+    const heldStatus = evaluatePredicate(
+      failingStatusOnly,
+      { kind: "pr_ci", prNumber: 42 },
+      T0_MS + 10_000,
+    );
+    expect(heldStatus.status === "pending" ? heldStatus.reason : "").toBe("COMMIT_STATUS_HOLD");
+
+    const catchAll = evaluatePredicate(
+      passingStatusOnly,
+      { kind: "pr_ci", prNumber: 42, awaitCheck: ["**"] },
+      T0_MS + 10_000,
+    );
+    expect(catchAll.status === "terminal" ? catchAll.output.verdict : "").toBe("USAGE_ERROR");
+
+    const specificDuringGap = evaluatePredicate(
+      passingStatusOnly,
+      { kind: "pr_ci", prNumber: 42, awaitCheck: ["fast-*"] },
+      T0_MS + 10_000,
+    );
+    expect(specificDuringGap.status === "pending" ? specificDuringGap.reason : "").toBe(
+      "AWAIT_CHECK_STARTUP_GAP",
+    );
+
+    const specificAfterGap = evaluatePredicate(
+      passingStatusOnly,
+      { kind: "pr_ci", prNumber: 42, awaitCheck: ["fast-*"] },
+      T0_MS + 61_000,
+    );
+    expect(specificAfterGap.status === "terminal" ? specificAfterGap.output.verdict : "").toBe(
+      "USAGE_ERROR",
+    );
+  });
+
+  it("preserves decisive pr_review across COMMENTED, supports sinceSeq, and tie-breaks equal timestamps", () => {
+    const state = reduceRepoState(createRepoState(REPO), [
+      mustNormalize("del-r-cr", "pull_request_review", {
+        action: "submitted",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 1,
+          state: "changes_requested",
+          user: { login: "alice", type: "User" },
+          submitted_at: "2026-12-26T16:00:00.000Z",
+        },
+      }),
+      mustNormalize("del-r-cmt", "pull_request_review", {
+        action: "submitted",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 2,
+          state: "commented",
+          user: { login: "alice", type: "User" },
+          submitted_at: "2026-12-26T16:01:00.000Z",
+        },
+      }),
+      mustNormalize("del-r-tie-p", "pull_request_review", {
+        action: "submitted",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 3,
+          state: "pending",
+          user: { login: "bob", type: "User" },
+          submitted_at: "2026-12-26T16:02:00.000Z",
+        },
+      }),
+      mustNormalize("del-r-tie-d", "pull_request_review", {
+        action: "dismissed",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        review: {
+          id: 3,
+          state: "dismissed",
+          user: { login: "bob", type: "User" },
+          submitted_at: "2026-12-26T16:02:00.000Z",
+        },
+      }),
+    ]);
+
+    const stillCr = evaluatePredicate(state, { kind: "pr_review", prNumber: 42 }, T0_MS);
+    expect(stillCr.status === "terminal" ? stillCr.output.verdict : "").toBe("CHANGES_REQUESTED");
+
+    const explicitCommented = evaluatePredicate(
+      state,
+      { kind: "pr_review", prNumber: 42, state: "COMMENTED" },
+      T0_MS,
+    );
+    expect(explicitCommented.status === "terminal" ? explicitCommented.output.verdict : "").toBe(
+      "REVIEWED",
+    );
+
+    expect(state.pullRequests["42"]?.reviews["3"]?.state).toBe("DISMISSED");
+
+    const afterSeq = evaluatePredicate(
+      state,
+      { kind: "pr_review", prNumber: 42, sinceSeq: 4 },
+      T0_MS,
+    );
+    expect(afterSeq.status).toBe("pending");
+  });
+
+  it("handles pr_queue merged precedence, re-enqueue clearing, deleted items, incremental threads, commentKind, and remaining branches", () => {
+    const base = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: true,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          baseRef: "main",
+          labels: ["wip"],
+          unresolvedThreads: 3,
+          updatedAt: T0,
+          comments: [
+            {
+              id: 500,
+              author: "alice",
+              actorIsBot: false,
+              createdAt: T0,
+              updatedAt: T0,
+              markers: ["inline"],
+              isPrComment: true,
+              commentKind: "review",
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+      issues: [{ number: 9, state: "CLOSED", labels: ["done"], updatedAt: T0 }],
+    });
+
+    expect(Object.hasOwn(base.pullRequests["42"]?.comments ?? {}, "rc:500")).toBe(true);
+
+    const draftPending = evaluatePredicate(base, { kind: "pr_ready", prNumber: 42 }, T0_MS);
+    expect(draftPending.status === "pending" ? draftPending.reason : "").toBe("DRAFT");
+
+    const allowDraftThreads = evaluatePredicate(
+      base,
+      { kind: "pr_ready", prNumber: 42, allowDraft: true },
+      T0_MS,
+    );
+    expect(allowDraftThreads.status).toBe("terminal");
+    if (allowDraftThreads.status === "terminal") {
+      expect(allowDraftThreads.output.verdict).toBe("THREADS_OPEN");
+      expect(allowDraftThreads.output.unresolvedThreads).toBe(3);
+    }
+
+    const withOneThreadResolved = reduceRepoState(base, [
+      mustNormalize("del-t-open", "pull_request_review_thread", {
+        action: "unresolved",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        thread: { node_id: "t1", is_resolved: false, updated_at: T0 },
+      }),
+      mustNormalize("del-t-res", "pull_request_review_thread", {
+        action: "resolved",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        thread: { node_id: "t1", is_resolved: true, updated_at: "2026-12-26T16:01:00.000Z" },
+      }),
+    ]);
+    expect(withOneThreadResolved.pullRequests["42"]?.unresolvedThreadsCount).toBe(3);
+
+    const prUnknownKeepMergeable = applyWebhookEvent(
+      withOneThreadResolved,
+      mustNormalize("del-pr-unk", "pull_request", {
+        action: "edited",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: null,
+          head: { sha: SHA_1 },
+          base: { ref: "main" },
+          labels: [{ name: "wip" }],
+          updated_at: "2026-12-26T16:02:00.000Z",
+        },
+      }),
+    );
+    expect(prUnknownKeepMergeable.pullRequests["42"]?.mergeable).toBe("MERGEABLE");
+
+    const dequeuedThenEnqueued = reduceRepoState(prUnknownKeepMergeable, [
+      mustNormalize("del-deq", "pull_request", {
+        action: "dequeued",
+        reason: "conflict",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_1 },
+          updated_at: "2026-12-26T16:03:00.000Z",
+        },
+      }),
+      mustNormalize("del-enq", "pull_request", {
+        action: "enqueued",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_1 },
+          updated_at: "2026-12-26T16:04:00.000Z",
+        },
+      }),
+    ]);
+    expect(
+      evaluatePredicate(dequeuedThenEnqueued, { kind: "pr_queue", prNumber: 42 }, T0_MS).status,
+    ).toBe("pending");
+
+    const mergedOverStaleEject = reduceRepoState(dequeuedThenEnqueued, [
+      mustNormalize("del-mg-stale", "merge_group", {
+        action: "destroyed",
+        reason: "invalidated",
+        repository: { full_name: REPO },
+        merge_group: { head_sha: SHA_1 },
+      }, "2026-12-26T16:05:00.000Z"),
+      mustNormalize("del-merged", "pull_request", {
+        action: "closed",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 42,
+          state: "closed",
+          draft: false,
+          merged: true,
+          mergeable: true,
+          head: { sha: SHA_1 },
+          updated_at: "2026-12-26T16:06:00.000Z",
+        },
+      }),
+    ]);
+    expect(
+      evaluatePredicate(mergedOverStaleEject, { kind: "pr_queue", prNumber: 42 }, T0_MS),
+    ).toMatchObject({ status: "terminal", output: { verdict: "MERGED" } });
+
+    const deletedCommentAndRelease = reduceRepoState(mergedOverStaleEject, [
+      mustNormalize("del-rc-del", "pull_request_review_comment", {
+        action: "deleted",
+        repository: { full_name: REPO },
+        pull_request: { number: 42, head: { sha: SHA_1 } },
+        comment: { id: 500, created_at: T0, updated_at: "2026-12-26T16:07:00.000Z" },
+      }),
+      mustNormalize("del-rel-add", "release", {
+        action: "published",
+        repository: { full_name: REPO },
+        release: { id: 77, tag_name: "v9.9.9", updated_at: T0, published_at: T0 },
+      }),
+      mustNormalize("del-rel-del", "release", {
+        action: "deleted",
+        repository: { full_name: REPO },
+        release: { id: 77, tag_name: "v9.9.9", updated_at: "2026-12-26T16:07:00.000Z" },
+      }),
+    ]);
+    expect(Object.hasOwn(deletedCommentAndRelease.pullRequests["42"]?.comments ?? {}, "rc:500")).toBe(false);
+    expect(Object.hasOwn(deletedCommentAndRelease.releases, "77")).toBe(false);
+
+    const statusTie = reduceRepoState(deletedCommentAndRelease, [
+      mustNormalize("del-st-term", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "gate",
+        state: "error",
+        updated_at: T0,
+      }),
+      mustNormalize("del-st-pend", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "gate",
+        state: "pending",
+        updated_at: T0,
+      }),
+    ]);
+    expect(evaluatePredicate(statusTie, { kind: "status", ref: SHA_1, context: "gate" }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED" },
+    });
+
+    expect(evaluatePredicate(statusTie, { kind: "pr_label", prNumber: 42, label: "missing", mode: "absent" }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "LABEL_MATCHED" },
+    });
+    expect(evaluatePredicate(statusTie, { kind: "pr_label", prNumber: 42, label: "missing", mode: "present" }, T0_MS).status).toBe("pending");
+    expect(evaluatePredicate(statusTie, { kind: "issue", issueNumber: 9, mode: "label", label: "done" }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "LABEL_MATCHED" },
+    });
+    expect(evaluatePredicate(statusTie, { kind: "issue", issueNumber: 9, mode: "closed" }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CLOSED_UNMERGED" },
+    });
+    expect(evaluatePredicate(statusTie, { kind: "event", eventType: "nonexistent" }, T0_MS).status).toBe("pending");
+    expect(evaluatePredicate(statusTie, { kind: "event", eventType: "release", sinceSeq: 999 }, T0_MS).status).toBe("pending");
+
+    const deployMissingPr = evaluatePredicate(
+      statusTie,
+      { kind: "deploy", environment: "staging", prNumber: 999 },
+      T0_MS,
+    );
+    expect(deployMissingPr.status === "pending" ? deployMissingPr.reason : "").toBe("PR_NOT_FOUND");
+
+    const openPrState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 55,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+        },
+        {
+          number: 56,
+          state: "CLOSED",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_2,
+          labels: [],
+          updatedAt: T0,
+        },
+      ],
+    });
+    expect(evaluatePredicate(openPrState, { kind: "pr_closed", prNumber: 55 }, T0_MS).status).toBe("pending");
+    expect(evaluatePredicate(openPrState, { kind: "pr_closed", prNumber: 56 }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CLOSED_UNMERGED" },
+    });
+
+    const deployStates = reduceRepoState(openPrState, [
+      mustNormalize("del-dep-fail", "deployment_status", {
+        action: "created",
+        repository: { full_name: REPO },
+        deployment: { id: 10, environment: "staging", sha: SHA_1 },
+        deployment_status: { state: "failure", environment: "staging", updated_at: T0 },
+      }),
+      mustNormalize("del-dep-prog", "deployment_status", {
+        action: "created",
+        repository: { full_name: REPO },
+        deployment: { id: 11, environment: "qa", sha: SHA_1 },
+        deployment_status: { state: "in_progress", environment: "qa", updated_at: T0 },
+      }),
+      mustNormalize("del-ic-add", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        issue: { number: 8 },
+        comment: { id: 1, created_at: T0, updated_at: T0, body: "<!-- m -->" },
+      }),
+      mustNormalize("del-ic-del", "issue_comment", {
+        action: "deleted",
+        repository: { full_name: REPO },
+        issue: { number: 8 },
+        comment: { id: 1, created_at: T0, updated_at: "2026-12-26T16:01:00.000Z" },
+      }),
+    ]);
+    expect(evaluatePredicate(deployStates, { kind: "deploy", environment: "staging", prNumber: 55 }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED" },
+    });
+    expect(evaluatePredicate(deployStates, { kind: "deploy", environment: "staging", prNumber: 55, sinceSeq: 99 }, T0_MS).status).toBe("pending");
+    expect(evaluatePredicate(deployStates, { kind: "deploy", environment: "qa", headSha: SHA_1 }, T0_MS).status).toBe("pending");
+    expect(Object.hasOwn(deployStates.issues["8"]?.comments ?? {}, "ic:1")).toBe(false);
+
+    const checkNoRegress = reduceRepoState(createRepoState(REPO), [
+      mustNormalize("del-cr-done", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 50,
+          name: "job",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          updated_at: "2026-12-26T16:00:00.000Z",
+        },
+      }),
+      mustNormalize("del-cr-late-ip", "check_run", {
+        action: "in_progress",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 50,
+          name: "job",
+          head_sha: SHA_1,
+          status: "in_progress",
+          conclusion: null,
+          run_attempt: 1,
+          updated_at: "2026-12-26T16:05:00.000Z",
+        },
+      }),
+    ]);
+    expect(checkNoRegress.checkRuns[`${SHA_1}:50`]?.status).toBe("completed");
+    expect(checkNoRegress.checkRuns[`${SHA_1}:50`]?.conclusion).toBe("success");
+
+    const standaloneCancelledVsActive = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 60,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              startedAt: "2026-12-26T16:00:00.000Z",
+              completedAt: "2026-12-26T15:00:00.000Z",
+              updatedAt: "2026-12-26T15:00:00.000Z",
+            },
+            {
+              id: 2,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              startedAt: "2026-12-26T16:00:01.000Z",
+              completedAt: "2026-12-26T16:01:00.000Z",
+              updatedAt: "2026-12-26T16:01:00.000Z",
+            },
+          ],
+        },
+      ],
+    });
+    expect(evaluatePredicate(standaloneCancelledVsActive, { kind: "pr_ci", prNumber: 60 }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "GREEN" },
+    });
+  });
+
+  it("does not let passing partial job mask a cancelled or failed workflow_run without ignore", () => {
+    const cancelledRun = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      workflowRuns: [
+        {
+          id: 100,
+          workflowId: 10,
+          name: "Pipeline",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "cancelled",
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 1,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 1,
+          name: "job-1",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          workflowRunId: 100,
+          updatedAt: T0,
+        },
+      ],
+    });
+    expect(evaluatePredicate(cancelledRun, { kind: "run", runId: 100 }, T0_MS + 10_000)).toMatchObject({
+      status: "pending",
+      reason: "CANCEL_GRACE",
+    });
+    expect(evaluatePredicate(cancelledRun, { kind: "run", runId: 100 }, T0_MS + 90_001)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED" },
+    });
+
+    const failedRun = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      workflowRuns: [
+        {
+          id: 101,
+          workflowId: 10,
+          name: "Pipeline",
+          triggerEvent: "push",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          createdAt: T0,
+          updatedAt: T0,
+          runAttempt: 1,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 2,
+          name: "job-1",
+          headSha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          workflowRunId: 101,
+          updatedAt: T0,
+        },
+      ],
+    });
+    expect(evaluatePredicate(failedRun, { kind: "run", runId: 101 }, T0_MS + 10_000)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED" },
+    });
+  });
+
+  it("decrements un-enumerated snapshot unresolvedThreadsCount when a thread resolves", () => {
+    const seeded = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 77,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          unresolvedThreads: 1,
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: T0,
+            },
+          ],
+        },
+      ],
+    });
+    expect(evaluatePredicate(seeded, { kind: "pr_ready", prNumber: 77 }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "THREADS_OPEN", unresolvedThreads: 1 },
+    });
+
+    const resolved = applyWebhookEvent(
+      seeded,
+      mustNormalize("del-unenum-res", "pull_request_review_thread", {
+        action: "resolved",
+        repository: { full_name: REPO },
+        pull_request: { number: 77, head: { sha: SHA_1 } },
+        thread: { node_id: "PRRT_unknown_in_snapshot", is_resolved: true, updated_at: T0 },
+      }),
+    );
+    expect(evaluatePredicate(resolved, { kind: "pr_ready", prNumber: 77 }, T0_MS)).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", unresolvedThreads: 0 },
+    });
+  });
+
+  it("prefers newer startedAt before cancelled tie-breaker while keeping active over cancelled", () => {
+    const newerCancelledWinsSecond = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 78,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              startedAt: "2026-12-26T16:00:00.000Z",
+              completedAt: "2026-12-26T16:00:10.000Z",
+              updatedAt: "2026-12-26T16:00:10.000Z",
+            },
+            {
+              id: 2,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              startedAt: "2026-12-26T16:00:05.000Z",
+              completedAt: "2026-12-26T16:00:15.000Z",
+              updatedAt: "2026-12-26T16:00:15.000Z",
+            },
+          ],
+        },
+      ],
+    });
+    expect(
+      evaluatePredicate(newerCancelledWinsSecond, { kind: "pr_ci", prNumber: 78 }, T0_MS + 120_000),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "CI_FAILED" },
+    });
+
+    const activeBeatsCancelled = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 79,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_1,
+          labels: [],
+          updatedAt: T0,
+          checkRuns: [
+            {
+              id: 1,
+              name: "lint",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "cancelled",
+              startedAt: "2026-12-26T16:00:05.000Z",
+              completedAt: "2026-12-26T16:00:10.000Z",
+              updatedAt: "2026-12-26T16:00:10.000Z",
+            },
+            {
+              id: 2,
+              name: "lint",
+              headSha: SHA_1,
+              status: "in_progress",
+              conclusion: null,
+              startedAt: "2026-12-26T16:00:00.000Z",
+              updatedAt: "2026-12-26T16:00:15.000Z",
+            },
+          ],
+        },
+      ],
+    });
+    expect(
+      evaluatePredicate(activeBeatsCancelled, { kind: "pr_ci", prNumber: 79 }, T0_MS + 120_000),
+    ).toMatchObject({
+      status: "pending",
+      reason: "CHECKS_PENDING",
+    });
+  });
+});

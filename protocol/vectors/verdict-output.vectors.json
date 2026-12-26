@@ -1,0 +1,315 @@
+{
+  "valid": [
+    {
+      "name": "ready_exit_0",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "cursor": "seq_42",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "unresolvedThreads": 0,
+        "url": "https://github.com/acme/widgets/pull/42"
+      }
+    },
+    {
+      "name": "green_exit_0",
+      "payload": {
+        "verdict": "GREEN",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "cursor": "seq_43",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "complete_exit_0",
+      "payload": {
+        "verdict": "COMPLETE",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "run#2002",
+        "cursor": "seq_44",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "merged_exit_0",
+      "payload": {
+        "verdict": "MERGED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:queue",
+        "cursor": "seq_45",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "MERGED"
+      }
+    },
+    {
+      "name": "reviewed_exit_0",
+      "payload": {
+        "verdict": "REVIEWED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:review",
+        "cursor": "seq_46",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "APPROVED"
+      }
+    },
+    {
+      "name": "commented_exit_0",
+      "payload": {
+        "verdict": "COMMENTED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:comment",
+        "cursor": "seq_47",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "label_matched_exit_0",
+      "payload": {
+        "verdict": "LABEL_MATCHED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:label",
+        "cursor": "seq_48",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "deployed_exit_0",
+      "payload": {
+        "verdict": "DEPLOYED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "deploy:production",
+        "cursor": "seq_49",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "event_matched_exit_0",
+      "payload": {
+        "verdict": "EVENT_MATCHED",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "event:release.published",
+        "cursor": "seq_50",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "batch_ready_exit_0",
+      "payload": {
+        "verdict": "BATCH_READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "watch:digest",
+        "cursor": "seq_51",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "ci_failed_exit_1",
+      "payload": {
+        "verdict": "CI_FAILED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "cursor": "seq_52",
+        "failingChecks": ["unit-tests", "lint"],
+        "pendingChecks": [],
+        "reason": "2 checks failed",
+        "nextHint": "Inspect failing check logs"
+      }
+    },
+    {
+      "name": "changes_requested_exit_1",
+      "payload": {
+        "verdict": "CHANGES_REQUESTED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:review",
+        "cursor": "seq_53",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "reviewer requested changes"
+      }
+    },
+    {
+      "name": "ejected_exit_1",
+      "payload": {
+        "verdict": "EJECTED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:queue",
+        "cursor": "seq_54",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "checks_failed"
+      }
+    },
+    {
+      "name": "closed_unmerged_exit_1",
+      "payload": {
+        "verdict": "CLOSED_UNMERGED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:closed",
+        "cursor": "seq_55",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "conflicting_exit_1",
+      "payload": {
+        "verdict": "CONFLICTING",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "cursor": "seq_56",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "merge conflicts detected"
+      }
+    },
+    {
+      "name": "usage_error_exit_2",
+      "payload": {
+        "verdict": "USAGE_ERROR",
+        "exitCode": 2,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "cursor": "seq_57",
+        "failingChecks": [],
+        "pendingChecks": ["build"],
+        "reason": "awaitCheck patterns match 100% of registered checks"
+      }
+    },
+    {
+      "name": "threads_open_exit_3",
+      "payload": {
+        "verdict": "THREADS_OPEN",
+        "exitCode": 3,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "cursor": "seq_58",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "unresolvedThreads": 2
+      }
+    },
+    {
+      "name": "pending_deployment_exit_3",
+      "payload": {
+        "verdict": "PENDING_DEPLOYMENT",
+        "exitCode": 3,
+        "repo": "acme/widgets",
+        "target": "deploy:production",
+        "cursor": "seq_59",
+        "failingChecks": [],
+        "pendingChecks": ["production"],
+        "reason": "waiting for environment approval"
+      }
+    },
+    {
+      "name": "timeout_exit_4",
+      "payload": {
+        "verdict": "TIMEOUT",
+        "exitCode": 4,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "cursor": "seq_60",
+        "failingChecks": [],
+        "pendingChecks": ["integration-tests"]
+      }
+    },
+    {
+      "name": "superseded_exit_5",
+      "payload": {
+        "verdict": "SUPERSEDED",
+        "exitCode": 5,
+        "repo": "acme/widgets",
+        "target": "run#2001",
+        "cursor": "seq_61",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "unavailable_exit_6",
+      "payload": {
+        "verdict": "UNAVAILABLE",
+        "exitCode": 6,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "cursor": "seq_62",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "upstream unavailable"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown_verdict",
+      "payload": {
+        "verdict": "MAYBE",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "exit_code_out_of_range",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 7,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "failingChecks": [],
+        "pendingChecks": []
+      }
+    },
+    {
+      "name": "negative_unresolved_threads",
+      "payload": {
+        "verdict": "THREADS_OPEN",
+        "exitCode": 3,
+        "repo": "acme/widgets",
+        "target": "pr#42",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "unresolvedThreads": -1
+      }
+    },
+    {
+      "name": "missing_check_arrays",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42"
+      }
+    }
+  ]
+}

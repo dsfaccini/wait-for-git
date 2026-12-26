@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { EXIT_CODE, VerdictOutputSchema, WfgEventSchema } from "./index.js";
+import {
+  EXIT_CODE,
+  VerdictOutputSchema,
+  WfgEventSchema,
+  containsSensitiveToken,
+} from "./index.js";
 
 describe("@wfg/protocol schemas", () => {
   it("validates normalized webhook events and terminal verdict records", () => {
@@ -29,5 +34,14 @@ describe("@wfg/protocol schemas", () => {
       unresolvedThreads: 0,
     });
     expect(out.exitCode).toBe(0);
+  });
+
+  it("checks credentialed URLs linearly without catastrophic backtracking", () => {
+    const start = Date.now();
+    expect(containsSensitiveToken(`https://example.com/?x=http://${"a:".repeat(20_000)}`)).toBe(
+      false,
+    );
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(containsSensitiveToken("https://user:pass@example.test/path")).toBe(true);
   });
 });
