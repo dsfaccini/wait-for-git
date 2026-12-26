@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { WebSocketServer, type WebSocket } from "ws";
+import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
@@ -91,21 +91,33 @@ interface ArmedWaiter {
 }
 
 function locateWfgBinary(): string {
+  const overrideBin = process.env["WFG_E2E_BIN"];
+  if (overrideBin !== undefined && overrideBin.length > 0 && existsSync(overrideBin)) {
+    return overrideBin;
+  }
   const debugPath = resolve(REPO_ROOT, "cli/target/debug/wfg");
-  const releasePath = resolve(REPO_ROOT, "cli/target/release/wfg");
-  if (existsSync(debugPath)) {
-    return debugPath;
-  }
-  if (existsSync(releasePath)) {
-    return releasePath;
-  }
-  execFileSync("cargo", ["build", "--manifest-path", resolve(REPO_ROOT, "cli/Cargo.toml")], {
-    stdio: "inherit",
-  });
+  execFileSync(
+    "cargo",
+    ["build", "--manifest-path", resolve(REPO_ROOT, "cli/Cargo.toml"), "--bin", "wfg"],
+    { stdio: "inherit" },
+  );
   if (!existsSync(debugPath)) {
     throw new Error(`Expected compiled wfg binary at ${debugPath}`);
   }
   return debugPath;
+}
+
+function decodeWsRawData(data: RawData): string {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString("utf8");
+  }
+  return Buffer.from(data).toString("utf8");
 }
 
 function buildIsolatedEnv(rootDir: string): NodeJS.ProcessEnv {
@@ -209,7 +221,7 @@ async function sendSignedWebhook(
 ): Promise<Response> {
   const rawBody = JSON.stringify(payload);
   const signature = signWebhookPayload(WEBHOOK_SECRET, rawBody);
-  return fetch(`${baseUrl}/webhooks/github`, {
+  const res = await fetch(`${baseUrl}/webhooks/github`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -219,6 +231,8 @@ async function sendSignedWebhook(
     },
     body: rawBody,
   });
+  expect(res.status).toBe(202);
+  return res;
 }
 
 describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
@@ -474,25 +488,24 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
           const socketId = `sock_${String(nextSocketSeq)}`;
           nextSocketSeq += 1;
           const wrapped = wrapWsSocket(ws, wsDebugLog);
-          const attachPromise = hub.attachSocket(
+          let messageChain: Promise<void> = hub.attachSocket(
             wrapped,
             {
               socketId,
-              principalId: `user:${String(authInfo.ownerUserId)}`,
+              principalId: `key:${authInfo.record.id}`,
             },
             authInfo.record,
           );
-          ws.on("message", (data) => {
-            void attachPromise.then(() => {
-              const raw =
-                typeof data === "string"
-                  ? data
-                  : Buffer.isBuffer(data)
-                    ? data.toString("utf8")
-                    : String(data);
-              wsDebugLog.push(`C->S: ${raw}`);
-              return hub.handleClientMessage(wrapped, raw);
-            });
+          ws.on("message", (data: RawData) => {
+            const raw = decodeWsRawData(data);
+            wsDebugLog.push(`C->S: ${raw}`);
+            messageChain = messageChain
+              .then(() => hub.handleClientMessage(wrapped, raw))
+              .catch((err: unknown) => {
+                wsDebugLog.push(
+                  `MSG_ERR: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
           });
           ws.on("close", () => {
             activeWsClients.delete(ws);
@@ -536,7 +549,7 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
     spawnedProcesses = [];
     for (const ws of activeWsClients) {
       try {
-        ws.close();
+        ws.terminate();
       } catch {
         // already closed
       }
@@ -547,7 +560,9 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
       wss = null;
     }
     if (server !== null) {
-      await new Promise<void>((resolveClose) => server?.close(() => resolveClose()));
+      const closing = new Promise<void>((resolveClose) => server?.close(() => resolveClose()));
+      server.closeAllConnections();
+      await closing;
       server = null;
     }
     if (tempRoot.length > 0) {
@@ -650,6 +665,22 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
     });
     expect(prOpenRes.status).toBe(202);
 
+    const holdTarget = encodeURIComponent(JSON.stringify({ kind: "pr_ready", prNumber: 42 }));
+    const EvalEnvelopeSchema = z.object({
+      evaluation: z.object({
+        status: z.string(),
+        reason: z.string().optional(),
+      }),
+    });
+    const gapStateRes = await fetch(
+      `${baseUrl}/v1/state?repo=acme/app&target=${holdTarget}`,
+      { headers: { Authorization: `Bearer ${exchanged.token}` } },
+    );
+    expect(gapStateRes.status).toBe(200);
+    const gapEval = EvalEnvelopeSchema.parse(await gapStateRes.json());
+    expect(gapEval.evaluation.status).toBe("pending");
+    expect(gapEval.evaluation.reason).toBe("NO_CHECKS");
+
     const prWaitProc = spawnWfg([
       "pr",
       "42",
@@ -692,22 +723,14 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
       updated_at: new Date().toISOString(),
     });
 
-    const holdTarget = encodeURIComponent(JSON.stringify({ kind: "pr_ready", prNumber: 42 }));
     const holdStateRes = await fetch(
       `${baseUrl}/v1/state?repo=acme/app&target=${holdTarget}`,
       { headers: { Authorization: `Bearer ${exchanged.token}` } },
     );
     expect(holdStateRes.status).toBe(200);
-    const holdStateJson: unknown = await holdStateRes.json();
-    const holdEval = z
-      .object({
-        evaluation: z.object({
-          status: z.string(),
-          reason: z.string().optional(),
-        }),
-      })
-      .parse(holdStateJson);
+    const holdEval = EvalEnvelopeSchema.parse(await holdStateRes.json());
     expect(holdEval.evaluation.status).toBe("pending");
+    expect(holdEval.evaluation.reason).toBe("COMMIT_STATUS_HOLD");
     expect(prWaitProc.exited()).toBe(false);
 
     // Resolve commit status to success while CI check is still in progress, then finish CI -> READY immediately

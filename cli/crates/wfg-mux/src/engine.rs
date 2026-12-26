@@ -14,7 +14,7 @@ use wfg_proto::eval::{
 };
 use wfg_proto::parse::{MAX_TIMEOUT_SECS, format_cursor, parse_cursor};
 use wfg_proto::{
-    ExitCode, GatewayClientFrame, GatewayServerFrame, IssueEventMode, MAX_IPC_FRAME_BYTES,
+    CiUntil, ExitCode, GatewayClientFrame, GatewayServerFrame, IssueEventMode, MAX_IPC_FRAME_BYTES,
     MuxRequest, MuxResponse, PrMode, SubscriptionSpec, Verdict, VerdictOutput, WaitSpec,
     WaitTarget, WfgEvent, WireInterest, WireWaitTarget, read_ipc_frame, write_ipc_frame,
 };
@@ -445,6 +445,12 @@ impl MuxEngine {
             old.close();
         }
 
+        if self.waiters.is_empty() {
+            replacement.close();
+            self.next_rotate_retry_at = None;
+            return Ok(());
+        }
+
         let now = Instant::now();
         self.primary = Some(replacement);
         self.primary_opened_at = Some(now);
@@ -499,9 +505,17 @@ impl MuxEngine {
     fn handle_server_frame(&mut self, frame: GatewayServerFrame) -> bool {
         self.last_primary_activity = Some(Instant::now());
         match frame {
-            GatewayServerFrame::Armed { .. }
-            | GatewayServerFrame::HeartbeatAck { .. }
-            | GatewayServerFrame::Pong => false,
+            GatewayServerFrame::Armed { latest_cursor, .. } => {
+                if let Ok(seq) = parse_cursor(&latest_cursor) {
+                    for waiter in &mut self.waiters {
+                        if waiter.latest_seq.is_none() && waiter.batch_start_cursor.is_none() {
+                            waiter.latest_seq = Some(seq);
+                        }
+                    }
+                }
+                false
+            }
+            GatewayServerFrame::HeartbeatAck { .. } | GatewayServerFrame::Pong => false,
             GatewayServerFrame::Rotate { .. } => true,
             GatewayServerFrame::Error {
                 interest_id,
@@ -1429,7 +1443,11 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
 
     match spec.target {
         WaitTarget::Pr(PrMode::Ready) => {
-            if spec.pr_numbers.len() != 1 {
+            if spec.pr_numbers.len() != 1
+                || spec.allow_threads
+                || spec.head.is_some()
+                || matches!(spec.until, CiUntil::Complete)
+            {
                 return None;
             }
             Some(WireWaitTarget::PrReady {
@@ -1443,7 +1461,11 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             })
         }
         WaitTarget::Pr(PrMode::Ci) => {
-            if spec.pr_numbers.len() != 1 {
+            if spec.pr_numbers.len() != 1
+                || spec.allow_threads
+                || spec.head.is_some()
+                || matches!(spec.until, CiUntil::Complete)
+            {
                 return None;
             }
             Some(WireWaitTarget::PrCi {
@@ -1486,16 +1508,29 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             if spec.pr_numbers.len() != 1 {
                 return None;
             }
-            let (label, mode) = if let Some(first) = spec.added.first() {
-                (first.clone(), Some("present".to_owned()))
+            if !spec.added.is_empty() && !spec.removed.is_empty() {
+                return None;
+            }
+            let (label, labels, mode) = if let Some(first) = spec.added.first() {
+                let extra = if spec.added.len() > 1 {
+                    Some(spec.added.clone())
+                } else {
+                    None
+                };
+                (first.clone(), extra, Some("present".to_owned()))
             } else {
                 let first = spec.removed.first()?;
-                (first.clone(), Some("absent".to_owned()))
+                let extra = if spec.removed.len() > 1 {
+                    Some(spec.removed.clone())
+                } else {
+                    None
+                };
+                (first.clone(), extra, Some("absent".to_owned()))
             };
             Some(WireWaitTarget::PrLabel {
                 pr_number: spec.pr_numbers[0],
                 label,
-                labels: None,
+                labels,
                 mode,
             })
         }
@@ -1535,15 +1570,16 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             let issue_number = spec.issue_number?;
             let (mode_str, label, state) = match mode {
                 IssueEventMode::Comment => (Some("comment".to_owned()), None, None),
-                IssueEventMode::Label => (
-                    Some("label".to_owned()),
-                    spec.added.first().or_else(|| spec.removed.first()).cloned(),
-                    None,
-                ),
+                IssueEventMode::Label => {
+                    if !spec.removed.is_empty() {
+                        return None;
+                    }
+                    (Some("label".to_owned()), spec.added.first().cloned(), None)
+                }
                 IssueEventMode::Closed => {
                     (Some("closed".to_owned()), None, Some("CLOSED".to_owned()))
                 }
-                IssueEventMode::Assigned => (Some("state".to_owned()), None, None),
+                IssueEventMode::Assigned => return None,
             };
             Some(WireWaitTarget::Issue {
                 issue_number,
@@ -1572,16 +1608,30 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
             since: None,
             since_seq,
         }),
-        WaitTarget::Event => Some(WireWaitTarget::Event {
-            event_type: spec.event_key.clone()?,
-            action: None,
-            actor: spec.reviewer.clone(),
-            exclude_author,
-            marker: spec.marker.clone(),
-            pr_number: spec.pr_numbers.first().copied(),
-            since: None,
-            since_seq,
-        }),
+        WaitTarget::Event => {
+            let raw_key = spec.event_key.as_deref()?;
+            let (event_type, action) = match raw_key.split_once('.') {
+                Some((ev, act)) => (ev, Some(act)),
+                None => (raw_key, None),
+            };
+            if event_type.is_empty()
+                || event_type.contains('*')
+                || event_type.contains('?')
+                || action.is_some_and(|a| a.is_empty() || a.contains('*') || a.contains('?'))
+            {
+                return None;
+            }
+            Some(WireWaitTarget::Event {
+                event_type: event_type.to_owned(),
+                action: action.map(str::to_owned),
+                actor: spec.reviewer.clone(),
+                exclude_author,
+                marker: spec.marker.clone(),
+                pr_number: spec.pr_numbers.first().copied(),
+                since: None,
+                since_seq,
+            })
+        }
     }
 }
 
@@ -2127,5 +2177,172 @@ mod tests {
             }
             other => panic!("expected Unavailable for dangling symlink, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_wire_wait_target_handles_edge_cases_and_modifiers() {
+        let glob_event = WaitSpec {
+            target: WaitTarget::Event,
+            event_key: Some("pull_request.*".to_owned()),
+            ..WaitSpec::default()
+        };
+        assert!(build_wire_wait_target(&glob_event).is_none());
+
+        let concrete_event = WaitSpec {
+            target: WaitTarget::Event,
+            event_key: Some("release.published".to_owned()),
+            ..WaitSpec::default()
+        };
+        match build_wire_wait_target(&concrete_event) {
+            Some(WireWaitTarget::Event {
+                event_type, action, ..
+            }) => {
+                assert_eq!(event_type, "release");
+                assert_eq!(action.as_deref(), Some("published"));
+            }
+            other => panic!("expected split Event target, got {other:?}"),
+        }
+
+        let mixed_labels = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Label),
+            pr_numbers: vec![42],
+            added: vec!["ready".to_owned()],
+            removed: vec!["wip".to_owned()],
+            ..WaitSpec::default()
+        };
+        assert!(build_wire_wait_target(&mixed_labels).is_none());
+
+        let multi_added = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Label),
+            pr_numbers: vec![42],
+            added: vec!["a".to_owned(), "b".to_owned()],
+            ..WaitSpec::default()
+        };
+        match build_wire_wait_target(&multi_added) {
+            Some(WireWaitTarget::PrLabel {
+                label,
+                labels,
+                mode,
+                ..
+            }) => {
+                assert_eq!(label, "a");
+                assert_eq!(labels, Some(vec!["a".to_owned(), "b".to_owned()]));
+                assert_eq!(mode.as_deref(), Some("present"));
+            }
+            other => panic!("expected multi PrLabel target, got {other:?}"),
+        }
+
+        let issue_assigned = WaitSpec {
+            target: WaitTarget::Issue(IssueEventMode::Assigned),
+            issue_number: Some(7),
+            ..WaitSpec::default()
+        };
+        assert!(build_wire_wait_target(&issue_assigned).is_none());
+
+        let issue_removed_label = WaitSpec {
+            target: WaitTarget::Issue(IssueEventMode::Label),
+            issue_number: Some(7),
+            removed: vec!["triage".to_owned()],
+            ..WaitSpec::default()
+        };
+        assert!(build_wire_wait_target(&issue_removed_label).is_none());
+
+        for spec in [
+            WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ready),
+                pr_numbers: vec![42],
+                allow_threads: true,
+                ..WaitSpec::default()
+            },
+            WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                pr_numbers: vec![42],
+                head: Some("abc".to_owned()),
+                ..WaitSpec::default()
+            },
+            WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                pr_numbers: vec![42],
+                until: CiUntil::Complete,
+                ..WaitSpec::default()
+            },
+        ] {
+            assert!(build_wire_wait_target(&spec).is_none());
+        }
+    }
+
+    #[test]
+    fn armed_frame_seeds_latest_cursor_when_waiter_has_none() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock, "test".to_owned());
+        let (tx, _rx) = mpsc::channel();
+        engine.add_waiter(
+            "w1".to_owned(),
+            SubscriptionSpec::Watch(Box::new(WatchSpec {
+                repo: "owner/repo".to_owned(),
+                ..WatchSpec::default()
+            })),
+            None,
+            tx,
+        );
+        let (tx2, _rx2) = mpsc::channel();
+        engine.add_waiter(
+            "w2".to_owned(),
+            SubscriptionSpec::Watch(Box::new(WatchSpec {
+                repo: "owner/repo".to_owned(),
+                since: Some("seq_2".to_owned()),
+                ..WatchSpec::default()
+            })),
+            Some("seq_2".to_owned()),
+            tx2,
+        );
+
+        let should_rotate = engine.handle_server_frame(GatewayServerFrame::Armed {
+            socket_id: "s1".to_owned(),
+            interest_ids: vec!["w1".to_owned(), "w2".to_owned()],
+            latest_cursor: "seq_17".to_owned(),
+            rotate_after_ms: 1000,
+            max_age_ms: 2000,
+            gap_detected: false,
+        });
+        assert!(!should_rotate);
+        assert_eq!(engine.waiters[0].latest_seq, Some(17));
+        assert_eq!(engine.waiters[1].latest_seq, Some(2));
+    }
+
+    #[test]
+    fn rotation_closes_replacement_when_last_waiter_exits_during_drain() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            cursor: None,
+            interest_id: None,
+            event: Box::new(make_check_event(1, "d-1", "success")),
+        })]);
+        mock.push_connection_script(vec![]);
+
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock.clone(), "test".to_owned());
+        let (tx, rx) = mpsc::channel();
+        engine.add_waiter(
+            "w1".to_owned(),
+            SubscriptionSpec::Wait(Box::new(WaitSpec {
+                target: WaitTarget::Pr(PrMode::Ci),
+                repo: "owner/repo".to_owned(),
+                pr_numbers: vec![42],
+                timeout_secs: 5,
+                ..WaitSpec::default()
+            })),
+            None,
+            tx,
+        );
+        engine.ensure_primary().expect("open primary");
+        engine
+            .rotate_make_before_break()
+            .expect("rotate drains terminal frame");
+
+        assert!(matches!(rx.try_recv(), Ok(MuxResponse::Verdict(_))));
+        assert!(engine.waiters.is_empty());
+        assert!(engine.primary.is_none());
+        assert_eq!(mock.total_connections(), 2);
+        assert_eq!(mock.closed_connections(), 2);
     }
 }

@@ -36,6 +36,8 @@ import {
   type RepoState,
 } from "./engine/index.js";
 import {
+  buildChallengeUrl,
+  generateChallengeToken,
   verifyDomainOwnership,
   type SsrfGuardOptions,
 } from "./relay/index.js";
@@ -53,6 +55,9 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
 };
 
 const MAX_API_BODY_BYTES = 64 * 1024;
+export const MAX_KEYS_PER_OWNER = 64;
+export const OAUTH_SESSION_COOKIE_NAME = "__Host-wfg_oauth";
+export const DEFAULT_RELAY_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 
 const CreateKeyBodySchema = z
   .object({
@@ -68,12 +73,20 @@ const DeleteKeyBodySchema = z
   })
   .strict();
 
-const RelayVerifyBodySchema = z
-  .object({
-    targetUrl: z.string().trim().min(1).max(2048),
-    expectedToken: z.string().trim().min(1).max(512),
-  })
-  .strict();
+const RelayVerifyBodySchema = z.union([
+  z
+    .object({
+      action: z.literal("challenge"),
+      targetUrl: z.string().trim().min(1).max(2048),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("verify").optional(),
+      targetUrl: z.string().trim().min(1).max(2048),
+    })
+    .strict(),
+]);
 
 const WebhookInstallationEnvelopeSchema = z.object({
   installation: z
@@ -171,17 +184,69 @@ function sanitizeKeyRecord(record: MachineKeyRecord): {
   };
 }
 
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (cookieHeader === null) {
+    return null;
+  }
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      continue;
+    }
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      const value = part.slice(eqIdx + 1).trim();
+      return value.length > 0 ? value : null;
+    }
+  }
+  return null;
+}
+
+export function buildOAuthSessionCookie(sessionId: string, maxAgeSec: number): string {
+  return `${OAUTH_SESSION_COOKIE_NAME}=${sessionId}; Path=/; Max-Age=${String(maxAgeSec)}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function isKeyScopeSubset(candidate: MachineKeyRecord, caller: MachineKeyRecord): boolean {
+  if (candidate.ownerUserId !== caller.ownerUserId) {
+    return false;
+  }
+  for (const instId of candidate.allowedInstallations) {
+    if (!caller.allowedInstallations.includes(instId)) {
+      return false;
+    }
+  }
+  if (caller.allowedRepos.length > 0) {
+    if (candidate.allowedRepos.length === 0) {
+      return false;
+    }
+    const callerRepoSet = new Set<string>();
+    for (const repo of caller.allowedRepos) {
+      const norm = normalizeRepoSlug(repo);
+      if (norm !== null) {
+        callerRepoSet.add(norm);
+      }
+    }
+    for (const repo of candidate.allowedRepos) {
+      const norm = normalizeRepoSlug(repo);
+      if (norm === null || !callerRepoSet.has(norm)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export class RepoInstallationRegistry {
-  private readonly installationsByRepo = new Map<string, Set<number>>();
+  private readonly installationsByRepo = new Map<string, number>();
 
   public record(repo: string, installationId: number): void {
     const normalized = normalizeRepoSlug(repo);
     if (normalized === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
       return;
     }
-    const existing = this.installationsByRepo.get(normalized) ?? new Set<number>();
-    existing.add(installationId);
-    this.installationsByRepo.set(normalized, existing);
+    // Overwrite stale historical installation IDs with latest authoritative value.
+    this.installationsByRepo.set(normalized, installationId);
   }
 
   public get(repo: string): number | undefined {
@@ -189,21 +254,12 @@ export class RepoInstallationRegistry {
     if (normalized === null) {
       return undefined;
     }
-    const set = this.installationsByRepo.get(normalized);
-    if (set === undefined) {
-      return undefined;
-    }
-    const first = set.values().next();
-    return first.done ? undefined : first.value;
+    return this.installationsByRepo.get(normalized);
   }
 
   public getAll(repo: string): readonly number[] {
-    const normalized = normalizeRepoSlug(repo);
-    if (normalized === null) {
-      return [];
-    }
-    const set = this.installationsByRepo.get(normalized);
-    return set === undefined ? [] : Array.from(set.values());
+    const current = this.get(repo);
+    return current === undefined ? [] : [current];
   }
 }
 
@@ -226,23 +282,72 @@ export function authorizeMachineKeyRepo(
 }
 
 export interface OAuthChallengeStore {
-  get(state: string): Promise<OAuthLoginChallenge | null>;
-  delete(state: string): Promise<void>;
+  get(sessionId: string): Promise<OAuthLoginChallenge | null>;
+  delete(sessionId: string): Promise<void>;
 }
 
 export class InMemoryOAuthChallengeStore implements OAuthChallengeStore {
   private readonly challenges = new Map<string, OAuthLoginChallenge>();
 
-  public set(challenge: OAuthLoginChallenge): void {
-    this.challenges.set(challenge.state, challenge);
+  public set(sessionId: string, challenge: OAuthLoginChallenge): void {
+    this.challenges.set(sessionId, challenge);
   }
 
-  public async get(state: string): Promise<OAuthLoginChallenge | null> {
-    return this.challenges.get(state) ?? null;
+  public async get(sessionId: string): Promise<OAuthLoginChallenge | null> {
+    return this.challenges.get(sessionId) ?? null;
   }
 
-  public async delete(state: string): Promise<void> {
-    this.challenges.delete(state);
+  public async delete(sessionId: string): Promise<void> {
+    this.challenges.delete(sessionId);
+  }
+}
+
+export interface StoredRelayChallenge {
+  readonly token: string;
+  readonly host: string;
+  readonly expiresAtMs: number;
+}
+
+export interface RelayChallengeStore {
+  set(ownerUserId: number, host: string, challenge: StoredRelayChallenge): Promise<void>;
+  get(ownerUserId: number, host: string, nowMs: number): Promise<StoredRelayChallenge | null>;
+  delete(ownerUserId: number, host: string): Promise<void>;
+}
+
+export class InMemoryRelayChallengeStore implements RelayChallengeStore {
+  private readonly challenges = new Map<string, StoredRelayChallenge>();
+
+  private makeKey(ownerUserId: number, host: string): string {
+    return `${String(ownerUserId)}\0${host.trim().toLowerCase()}`;
+  }
+
+  public async set(
+    ownerUserId: number,
+    host: string,
+    challenge: StoredRelayChallenge,
+  ): Promise<void> {
+    this.challenges.set(this.makeKey(ownerUserId, host), challenge);
+  }
+
+  public async get(
+    ownerUserId: number,
+    host: string,
+    nowMs: number,
+  ): Promise<StoredRelayChallenge | null> {
+    const key = this.makeKey(ownerUserId, host);
+    const entry = this.challenges.get(key);
+    if (entry === undefined) {
+      return null;
+    }
+    if (nowMs >= entry.expiresAtMs) {
+      this.challenges.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  public async delete(ownerUserId: number, host: string): Promise<void> {
+    this.challenges.delete(this.makeKey(ownerUserId, host));
   }
 }
 
@@ -312,13 +417,17 @@ export interface GatewayRuntimeDeps {
   readonly installationRegistry: RepoInstallationRegistry;
   readonly github?: GitHubAuthClient;
   readonly oauthChallenges?: OAuthChallengeStore;
+  readonly relayChallenges?: RelayChallengeStore;
+  readonly relayChallengeTtlMs?: number;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
+  readonly onKeyRevoked?: (keyId: string) => void | Promise<void>;
   readonly onWebhookRelay?: (ctx: WebhookRelayContext) => Promise<void>;
   readonly dispatchWebhook: (
     repo: string,
     record: NormalizedWebhookRecord,
     nowMs: number,
+    installationId?: number,
   ) => Promise<WebhookDispatchResult>;
   readonly queryRepoState: (
     repo: string,
@@ -444,7 +553,12 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           deps.installationRegistry.record(repo, installationId);
         }
 
-        const dispatched = await deps.dispatchWebhook(repo, normalized.record, nowMs);
+        const dispatched = await deps.dispatchWebhook(
+          repo,
+          normalized.record,
+          nowMs,
+          installationId,
+        );
 
         if (deps.onWebhookRelay !== undefined) {
           await deps.onWebhookRelay({
@@ -481,7 +595,14 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         if (deps.oauthChallenges === undefined) {
           return jsonNoStore({ error: "oauth_not_configured" }, 503);
         }
-        const challenge = await deps.oauthChallenges.get(state);
+        const sessionId = parseCookieValue(
+          request.headers.get("Cookie"),
+          OAUTH_SESSION_COOKIE_NAME,
+        );
+        if (sessionId === null) {
+          return jsonNoStore({ error: "missing_oauth_session" }, 400);
+        }
+        const challenge = await deps.oauthChallenges.get(sessionId);
         if (challenge === null) {
           return jsonNoStore({ error: "invalid_state" }, 400);
         }
@@ -490,11 +611,12 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           receivedState: state,
           nowMs,
         });
-        await deps.oauthChallenges.delete(state);
+        await deps.oauthChallenges.delete(sessionId);
+        const clearCookie = buildOAuthSessionCookie("", 0);
         if (!checked.ok) {
-          return jsonNoStore({ error: checked.reason }, 400);
+          return jsonNoStore({ error: checked.reason }, 400, { "Set-Cookie": clearCookie });
         }
-        return jsonNoStore({ ok: true, state }, 200);
+        return jsonNoStore({ ok: true, state }, 200, { "Set-Cookie": clearCookie });
       }
 
       case "/v1/auth/exchange": {
@@ -546,10 +668,17 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
 
         if (request.method === "GET") {
           const keys = await deps.keyStore.listByOwner(auth.record.ownerUserId);
-          return jsonNoStore({ keys: keys.map(sanitizeKeyRecord) }, 200);
+          const visible = keys.filter((entry) => isKeyScopeSubset(entry, auth.record));
+          return jsonNoStore({ keys: visible.map(sanitizeKeyRecord) }, 200);
         }
 
         if (request.method === "POST") {
+          const ownerKeys = await deps.keyStore.listByOwner(auth.record.ownerUserId);
+          const activeCount = ownerKeys.filter((entry) => !entry.revoked && entry.revokedAt === null).length;
+          if (activeCount >= MAX_KEYS_PER_OWNER) {
+            return jsonNoStore({ error: "key_limit_exceeded" }, 429);
+          }
+
           const bodyRead = await readBoundedBytes(request, MAX_API_BODY_BYTES);
           if (!bodyRead.ok) {
             return jsonNoStore(
@@ -647,9 +776,17 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           targetId = parsed.data.id;
         }
 
+        const ownerKeys = await deps.keyStore.listByOwner(auth.record.ownerUserId);
+        const targetRecord = ownerKeys.find((entry) => entry.id === targetId.trim());
+        if (targetRecord === undefined || !isKeyScopeSubset(targetRecord, auth.record)) {
+          return jsonNoStore({ error: "key_not_found" }, 404);
+        }
         const revoked = await deps.keyStore.revoke(targetId.trim(), auth.record.ownerUserId, nowIso);
         if (revoked === null) {
           return jsonNoStore({ error: "key_not_found" }, 404);
+        }
+        if (deps.onKeyRevoked !== undefined) {
+          await deps.onKeyRevoked(revoked.id);
         }
         return jsonNoStore({ revoked: true, key: sanitizeKeyRecord(revoked) }, 200);
       }
@@ -662,6 +799,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         );
         if (!auth.ok) {
           return jsonNoStore({ error: auth.reason }, 401);
+        }
+        if (deps.relayChallenges === undefined) {
+          return jsonNoStore({ error: "relay_challenges_not_configured" }, 503);
         }
 
         const bodyRead = await readBoundedBytes(request, MAX_API_BODY_BYTES);
@@ -682,13 +822,54 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           return jsonNoStore({ error: "invalid_request" }, 400);
         }
 
+        const built = buildChallengeUrl(parsed.data.targetUrl, deps.relaySsrfOptions);
+        if (!built.ok) {
+          return jsonNoStore(
+            { verified: false, reason: built.reason, detail: built.detail },
+            422,
+          );
+        }
+
+        if (parsed.data.action === "challenge") {
+          const challengeToken = generateChallengeToken();
+          const ttlMs = deps.relayChallengeTtlMs ?? DEFAULT_RELAY_CHALLENGE_TTL_MS;
+          const expiresAtMs = nowMs + ttlMs;
+          await deps.relayChallenges.set(auth.record.ownerUserId, built.host, {
+            token: challengeToken,
+            host: built.host,
+            expiresAtMs,
+          });
+          return jsonNoStore(
+            {
+              challengeToken,
+              challengeUrl: built.url,
+              host: built.host,
+              expiresAtMs,
+            },
+            201,
+          );
+        }
+
+        const storedChallenge = await deps.relayChallenges.get(
+          auth.record.ownerUserId,
+          built.host,
+          nowMs,
+        );
+        if (storedChallenge === null) {
+          return jsonNoStore({ error: "challenge_not_found" }, 404);
+        }
+
         const result = await verifyDomainOwnership({
           targetUrl: parsed.data.targetUrl,
-          expectedToken: parsed.data.expectedToken,
+          expectedToken: storedChallenge.token,
           ...(deps.relayFetchImpl !== undefined ? { fetchImpl: deps.relayFetchImpl } : {}),
           ...(deps.relaySsrfOptions !== undefined ? { ssrfOptions: deps.relaySsrfOptions } : {}),
         });
-        return jsonNoStore(result, result.verified ? 200 : 422);
+        if (result.verified) {
+          await deps.relayChallenges.delete(auth.record.ownerUserId, built.host);
+          return jsonNoStore(result, 200);
+        }
+        return jsonNoStore(result, 422);
       }
 
       case "/v1/state": {
@@ -787,7 +968,9 @@ class NoopAlarmScheduler implements AlarmScheduler {
 export class LocalGatewayHub {
   private readonly repoStates = new Map<string, RepoState>();
   private readonly activeSockets = new Set<HibernatableSocketLike>();
+  private readonly socketIds = new Map<HibernatableSocketLike, string>();
   private readonly socketAuthRecords = new Map<string, MachineKeyRecord>();
+  private readonly revokedKeyIds = new Set<string>();
   private readonly alarms: AlarmScheduler;
   public readonly core: RepoHubCore;
   public readonly installationRegistry: RepoInstallationRegistry;
@@ -809,7 +992,7 @@ export class LocalGatewayHub {
       nowMs: this.nowMs,
       authorizeRepo: (repo, context) => {
         const record = this.socketAuthRecords.get(context.socketId);
-        if (record === undefined) {
+        if (record === undefined || record.revoked || this.revokedKeyIds.has(record.id)) {
           return false;
         }
         return authorizeMachineKeyRepo(record, repo, this.installationRegistry);
@@ -822,6 +1005,22 @@ export class LocalGatewayHub {
         ? { onInterestArmed: options.onInterestArmed }
         : {}),
     });
+  }
+
+  public revokeKey(keyId: string): void {
+    this.revokedKeyIds.add(keyId);
+    for (const socket of Array.from(this.activeSockets)) {
+      const socketId = this.socketIds.get(socket);
+      const record = socketId !== undefined ? this.socketAuthRecords.get(socketId) : undefined;
+      if (socketId !== undefined && record?.id === keyId) {
+        this.detachSocket(socket, socketId);
+        try {
+          socket.close(1008, "key_revoked");
+        } catch {
+          // already closed
+        }
+      }
+    }
   }
 
   public getOrCreateRepoState(repo: string): RepoState {
@@ -841,13 +1040,22 @@ export class LocalGatewayHub {
     authRecord: MachineKeyRecord,
   ): Promise<void> {
     this.socketAuthRecords.set(options.socketId, authRecord);
+    this.socketIds.set(socket, options.socketId);
     this.activeSockets.add(socket);
-    await this.core.attachSocket(socket, options);
+    await this.core.attachSocket(socket, {
+      ...options,
+      principalId: `key:${authRecord.id}`,
+      keyId: authRecord.id,
+      allowedRepos: authRecord.allowedRepos,
+      allowedInstallations: authRecord.allowedInstallations,
+    });
   }
 
   public detachSocket(socket: HibernatableSocketLike, socketId: string): void {
     this.activeSockets.delete(socket);
+    this.socketIds.delete(socket);
     this.socketAuthRecords.delete(socketId);
+    this.core.detachSocket(socketId);
   }
 
   public async handleClientMessage(

@@ -524,9 +524,10 @@ fn build_watch_spec(args: &WatchArgs, repo: String) -> Result<WatchSpec, String>
 
 fn verdict_for_error_code(code: u8) -> Verdict {
     match code {
+        2 => Verdict::UsageError,
+        3 => Verdict::Conflicting,
         4 => Verdict::Timeout,
         5 => Verdict::Superseded,
-        3 => Verdict::Conflicting,
         _ => Verdict::Unavailable,
     }
 }
@@ -1301,7 +1302,7 @@ mod tests {
     fn embeds_skill_and_all_seven_doc_topics() {
         assert!(docs::EMBEDDED_SKILL_MD.contains("name: wfg"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("headSha"));
-        assert!(docs::EMBEDDED_SKILL_MD.contains("nextCursor"));
+        assert!(docs::EMBEDDED_SKILL_MD.contains("windowEndCursor"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("wait-for-git"));
         assert!(docs::EMBEDDED_SKILL_MD.contains("CHANGES_REQUESTED"));
         for slug in [

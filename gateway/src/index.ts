@@ -7,9 +7,12 @@ import {
 } from "./auth/index.js";
 import {
   RepoHubCore,
-  fromCloudflareSqlStorage,
+  parseSocketAttachment,
   type HibernatableSocketLike,
   type SocketAttachment,
+  type SqlParam,
+  type SqlRow,
+  type SqlStorageAdapter,
 } from "./do/index.js";
 import {
   applyWebhookEvent,
@@ -24,6 +27,7 @@ import {
   summarizeRepoState,
   toHubIncomingEvent,
   type OAuthChallengeStore,
+  type RelayChallengeStore,
   type RepoStateQueryResult,
   type WebhookDispatchResult,
 } from "./hub-runtime.js";
@@ -54,20 +58,16 @@ const DoWebhookBodySchema = z.object({
 const DoConnectHeaderSchema = z.object({
   socketId: z.string().min(1).max(128),
   principalId: z.string().min(1).max(128),
+  keyId: z.string().min(1).max(128).optional(),
   allowedRepos: z.array(z.string()),
   allowedInstallations: z.array(z.number().int().positive()),
   repoInstallations: z.record(z.string(), z.array(z.number().int().positive())).optional(),
 });
 
-const SocketAuthMetaSchema = z.object({
-  socketId: z.string().min(1),
-  allowedRepos: z.array(z.string()),
-  allowedInstallations: z.array(z.number().int().positive()),
-});
-
 const sharedKeyStore: MachineKeyStore = new InMemoryMachineKeyStore();
 const sharedInstallationRegistry = new RepoInstallationRegistry();
 const sharedOAuthChallenges: OAuthChallengeStore | undefined = undefined;
+const sharedRelayChallenges: RelayChallengeStore | undefined = undefined;
 
 function wrapCfWebSocket(ws: WebSocket): HibernatableSocketLike {
   return {
@@ -86,8 +86,38 @@ function wrapCfWebSocket(ws: WebSocket): HibernatableSocketLike {
   };
 }
 
+export interface RepoHubSqlLike {
+  exec(query: string, ...bindings: readonly SqlParam[]): { toArray(): SqlRow[] };
+}
+
+export interface RepoHubStorageLike {
+  readonly sql: RepoHubSqlLike;
+  transactionSync<T>(fn: () => T): T;
+  getAlarm(): Promise<number | null>;
+  setAlarm(timestampMs: number): Promise<void>;
+  deleteAlarm(): Promise<void>;
+}
+
+export interface RepoHubContextLike {
+  readonly storage: RepoHubStorageLike;
+  getWebSockets(): readonly WebSocket[];
+  acceptWebSocket(ws: WebSocket): void;
+}
+
+function adaptRepoHubSql(
+  sqlLike: RepoHubSqlLike,
+  transactionSync: <T>(fn: () => T) => T,
+): SqlStorageAdapter {
+  return {
+    exec(query: string, ...bindings: readonly SqlParam[]): readonly SqlRow[] {
+      return sqlLike.exec(query, ...bindings).toArray();
+    },
+    transactionSync,
+  };
+}
+
 export class RepoHubDO implements DurableObject {
-  private readonly ctx: DurableObjectState;
+  private readonly ctx: RepoHubContextLike;
   private readonly core: RepoHubCore;
   private readonly repoStates = new Map<string, RepoState>();
   private readonly socketScopes = new Map<
@@ -96,11 +126,22 @@ export class RepoHubDO implements DurableObject {
   >();
   private readonly installationRegistry = new RepoInstallationRegistry();
 
-  public constructor(ctx: DurableObjectState, _env: Env) {
+  public constructor(ctx: RepoHubContextLike, _env: Env) {
     this.ctx = ctx;
-    const sql = fromCloudflareSqlStorage(this.ctx.storage.sql, (fn) =>
+    const sql = adaptRepoHubSql(this.ctx.storage.sql, (fn) =>
       this.ctx.storage.transactionSync(fn),
     );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_installations (repo TEXT PRIMARY KEY, installation_id INTEGER NOT NULL)",
+    );
+    const savedInstalls = sql.exec("SELECT repo, installation_id FROM repo_hub_installations");
+    for (const row of savedInstalls) {
+      const repoVal = row["repo"];
+      const instVal = row["installation_id"];
+      if (typeof repoVal === "string" && typeof instVal === "number") {
+        this.installationRegistry.record(repoVal, instVal);
+      }
+    }
     this.core = new RepoHubCore(
       sql,
       {
@@ -117,7 +158,25 @@ export class RepoHubDO implements DurableObject {
       },
       {
         authorizeRepo: (repo, context) => {
-          const scope = this.socketScopes.get(context.socketId);
+          let scope = this.socketScopes.get(context.socketId);
+          if (scope === undefined) {
+            for (const ws of this.ctx.getWebSockets()) {
+              const attachment = parseSocketAttachment(ws.deserializeAttachment());
+              if (attachment !== null && attachment.socketId === context.socketId) {
+                if (
+                  attachment.allowedRepos !== undefined &&
+                  attachment.allowedInstallations !== undefined
+                ) {
+                  scope = {
+                    allowedRepos: attachment.allowedRepos,
+                    allowedInstallations: attachment.allowedInstallations,
+                  };
+                  this.socketScopes.set(context.socketId, scope);
+                }
+                break;
+              }
+            }
+          }
           if (scope === undefined) {
             return false;
           }
@@ -145,6 +204,16 @@ export class RepoHubDO implements DurableObject {
     );
   }
 
+  private persistInstallation(repo: string, installationId: number): void {
+    const key = repo.toLowerCase();
+    this.installationRegistry.record(key, installationId);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO repo_hub_installations (repo, installation_id) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET installation_id = excluded.installation_id",
+      key,
+      installationId,
+    );
+  }
+
   private getOrCreateState(repo: string): RepoState {
     const key = repo.toLowerCase();
     const existing = this.repoStates.get(key);
@@ -167,7 +236,7 @@ export class RepoHubDO implements DurableObject {
       }
       const key = parsed.data.repo.toLowerCase();
       if (parsed.data.installationId !== undefined) {
-        this.installationRegistry.record(key, parsed.data.installationId);
+        this.persistInstallation(key, parsed.data.installationId);
       }
       const nextState = applyWebhookEvent(this.getOrCreateState(key), parsed.data.record);
       this.repoStates.set(key, nextState);
@@ -236,7 +305,7 @@ export class RepoHubDO implements DurableObject {
       if (parsedMeta.data.repoInstallations !== undefined) {
         for (const [repoKey, instIds] of Object.entries(parsedMeta.data.repoInstallations)) {
           for (const instId of instIds) {
-            this.installationRegistry.record(repoKey, instId);
+            this.persistInstallation(repoKey, instId);
           }
         }
       }
@@ -247,11 +316,14 @@ export class RepoHubDO implements DurableObject {
       await this.core.attachSocket(wrapCfWebSocket(server), {
         socketId: parsedMeta.data.socketId,
         principalId: parsedMeta.data.principalId,
+        ...(parsedMeta.data.keyId !== undefined ? { keyId: parsedMeta.data.keyId } : {}),
+        allowedRepos: parsedMeta.data.allowedRepos,
+        allowedInstallations: parsedMeta.data.allowedInstallations,
       });
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return Response.json({ status: "ok", component: "RepoHubDO" });
+    return Response.json({ error: "not_found" }, { status: 404 });
   }
 
   public async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -263,16 +335,18 @@ export class RepoHubDO implements DurableObject {
   }
 
   public async webSocketClose(ws: WebSocket): Promise<void> {
-    const attachmentParsed = SocketAuthMetaSchema.safeParse(ws.deserializeAttachment());
-    if (attachmentParsed.success) {
-      this.socketScopes.delete(attachmentParsed.data.socketId);
+    const attachment = parseSocketAttachment(ws.deserializeAttachment());
+    if (attachment !== null) {
+      this.socketScopes.delete(attachment.socketId);
+      this.core.detachSocket(attachment.socketId);
     }
   }
 
   public async webSocketError(ws: WebSocket): Promise<void> {
-    const attachmentParsed = SocketAuthMetaSchema.safeParse(ws.deserializeAttachment());
-    if (attachmentParsed.success) {
-      this.socketScopes.delete(attachmentParsed.data.socketId);
+    const attachment = parseSocketAttachment(ws.deserializeAttachment());
+    if (attachment !== null) {
+      this.socketScopes.delete(attachment.socketId);
+      this.core.detachSocket(attachment.socketId);
     }
   }
 
@@ -290,9 +364,9 @@ export default {
       keyStore: sharedKeyStore,
       installationRegistry: sharedInstallationRegistry,
       ...(sharedOAuthChallenges !== undefined ? { oauthChallenges: sharedOAuthChallenges } : {}),
-      dispatchWebhook: async (repo, record, nowMs) => {
+      ...(sharedRelayChallenges !== undefined ? { relayChallenges: sharedRelayChallenges } : {}),
+      dispatchWebhook: async (repo, record, nowMs, installationId) => {
         const stub = env.REPO_HUB.getByName(repo);
-        const installationId = sharedInstallationRegistry.get(repo);
         const resp = await stub.fetch("https://repo-hub.internal/internal/webhook", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -371,7 +445,8 @@ export default {
             Upgrade: "websocket",
             "X-Wfg-Socket-Scope": JSON.stringify({
               socketId: crypto.randomUUID(),
-              principalId: `user:${String(record.ownerUserId)}`,
+              principalId: `key:${record.id}`,
+              keyId: record.id,
               allowedRepos: record.allowedRepos,
               allowedInstallations: record.allowedInstallations,
               repoInstallations,

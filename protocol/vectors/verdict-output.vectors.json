@@ -178,10 +178,10 @@
       }
     },
     {
-      "name": "conflicting_exit_1",
+      "name": "conflicting_exit_3",
       "payload": {
         "verdict": "CONFLICTING",
-        "exitCode": 1,
+        "exitCode": 3,
         "repo": "acme/widgets",
         "target": "pr#42",
         "cursor": "seq_56",

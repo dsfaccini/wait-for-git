@@ -673,6 +673,7 @@ describe("all 13 wait targets and PR/queue/review/comment/deployment/status edge
     });
     const conflictRes = evaluatePredicate(conflicting, { kind: "pr_ready", prNumber: 42 }, T0_MS);
     expect(conflictRes.status === "terminal" ? conflictRes.output.verdict : "").toBe("CONFLICTING");
+    expect(conflictRes.status === "terminal" ? conflictRes.output.exitCode : -1).toBe(3);
 
     const threadsOpen = createRepoState(REPO, {
       repo: REPO,

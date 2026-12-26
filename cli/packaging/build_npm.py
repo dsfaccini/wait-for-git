@@ -48,12 +48,22 @@ def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> 
     tf.addfile(info, io.BytesIO(data))
 
 
-def build_package_json(pkg_name: str, version: str, aliases: list[str]) -> bytes:
+def build_package_json(
+    pkg_name: str,
+    version: str,
+    aliases: list[str],
+    os_name: str = "linux",
+    cpu_arch: str = "x64",
+) -> bytes:
+    validate_token("os", os_name)
+    validate_token("cpu", cpu_arch)
     payload = {
         "name": pkg_name,
         "version": version,
         "description": "Wait on GitHub events via push and coalesced digests instead of polling.",
         "license": "Apache-2.0",
+        "os": [os_name],
+        "cpu": [cpu_arch],
         "repository": {
             "type": "git",
             "url": "https://github.com/dsfaccini/wait-for-git.git",
@@ -72,6 +82,8 @@ def build_npm_package(
     license_bytes: bytes,
     notice_bytes: bytes,
     out_dir: pathlib.Path,
+    os_name: str = "linux",
+    cpu_arch: str = "x64",
 ) -> tuple[pathlib.Path, pathlib.Path]:
     validate_token("pkg_name", pkg_name)
     validate_token("version", version)
@@ -87,7 +99,13 @@ def build_npm_package(
     bin_dir = pkg_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    pkg_json_bytes = build_package_json(pkg_name, version, aliases)
+    pkg_json_bytes = build_package_json(
+        pkg_name,
+        version,
+        aliases,
+        os_name=os_name,
+        cpu_arch=cpu_arch,
+    )
     files: list[tuple[str, bytes, int]] = [
         ("LICENSE", license_bytes, 0o644),
         ("NOTICE", notice_bytes, 0o644),
@@ -127,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", required=True, type=pathlib.Path)
     parser.add_argument("--version", required=True)
     parser.add_argument("--out-dir", required=True, type=pathlib.Path)
+    parser.add_argument("--os", default="linux", dest="os_name")
+    parser.add_argument("--cpu", default="x64", dest="cpu_arch")
     parser.add_argument(
         "--names",
         type=pathlib.Path,
@@ -152,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
             license_bytes=license_bytes,
             notice_bytes=notice_bytes,
             out_dir=args.out_dir,
+            os_name=args.os_name,
+            cpu_arch=args.cpu_arch,
         )
         print(tgz_path)
     return 0

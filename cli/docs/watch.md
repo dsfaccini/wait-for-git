@@ -19,7 +19,7 @@ wfg watch --repo owner/name --window 5m --stream --inbox-file events.jsonl
 
 ## Resume Without Losing Events
 
-Every emitted `DigestBatch` includes `cursor` (prior Sequence Cursor) and `nextCursor` (latest event Sequence Cursor, `seq_<n>`). Re-arm the next turn with `--since <nextCursor>` to guarantee zero missed events between turns.
+Every emitted `DigestBatch` includes `windowStartCursor` and `windowEndCursor` (latest event Sequence Cursor, `seq_<n>`). Re-arm the next turn with `--since <windowEndCursor>` to guarantee zero missed events between turns.
 
 ## Noise and Budget Controls
 
@@ -35,11 +35,14 @@ Every emitted `DigestBatch` includes `cursor` (prior Sequence Cursor) and `nextC
 ## JSON Output (`DigestBatch`)
 
 - `repo` — `owner/name` repository slug
-- `cursor` — optional starting Sequence Cursor (`seq_<n>`)
-- `nextCursor` — latest event Sequence Cursor (`seq_<n>`)
-- `windowStart` / `windowEnd` — UTC RFC3339 timestamps
-- `summary` — concise digest summary
-- `eventCount` — number of events in this batch
-- `events` — array of normalized `WfgEvent` objects
+- `windowStartCursor` — starting Sequence Cursor (`seq_<n>`) of the batch window
+- `windowEndCursor` — latest event Sequence Cursor (`seq_<n>`); pass to `--since` on the next turn
+- `latestHeadSha` — optional latest head commit SHA seen in the window
+- `supersededShas` — commit SHAs superseded by newer pushes in the window
 - `urgent` — boolean indicating whether an `--urgent-on` rule triggered immediate flush
-- `suppressedCount` — number of events suppressed by noise controls
+- `urgentTriggers` — array of matched `--urgent-on` triggers
+- `morningDigest` — boolean indicating whether this batch flushed after Quiet Hours
+- `droppedCount` — number of events collapsed or suppressed by noise controls
+- `checksSummary` — coalesced pass/fail/pending check summary
+- `commentSummaries` — coalesced comment and edit summaries
+- `events` — array of normalized `WfgEvent` objects

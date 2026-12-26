@@ -21,7 +21,9 @@ jobs:
           node-version: "24"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r run check
+      - run: pnpm --filter @wfg/protocol run check
+      - run: pnpm --filter @wfg/site run check
+      - run: pnpm --filter @wfg/gateway exec tsc --noEmit && pnpm --filter @wfg/gateway exec vitest run --exclude src/seam-e2e.test.ts
 
   rust-cli:
     name: Rust CLI (fmt, clippy, test, packaging)
@@ -64,7 +66,10 @@ jobs:
           node-version: "24"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
-      - run: cargo build --manifest-path cli/Cargo.toml
-      - run: pnpm -r run check
+      - run: cargo build --manifest-path cli/Cargo.toml --bin wfg
+      - name: Run full workspace check including seam E2E
+        env:
+          WFG_E2E_BIN: ${{ github.workspace }}/cli/target/debug/wfg
+        run: pnpm -r run check
       - name: Enforce zero any/as in TypeScript sources
         run: "! rg -n '\\b(any|as)\\b' protocol/src gateway/src site/src"

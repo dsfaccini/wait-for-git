@@ -108,6 +108,9 @@ export const SocketAttachmentSchema = z.object({
   rotateAtMs: z.number().int().nonnegative(),
   maxAgeAtMs: z.number().int().nonnegative(),
   lastCursor: z.string().regex(/^seq_\d+$/),
+  keyId: z.string().min(1).max(128).optional(),
+  allowedRepos: z.array(z.string().min(1).max(128)).optional(),
+  allowedInstallations: z.array(z.number().int().positive()).optional(),
 });
 export type SocketAttachment = z.infer<typeof SocketAttachmentSchema>;
 
