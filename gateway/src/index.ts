@@ -1,4 +1,4 @@
-import { PredicateEvaluationSchema, WaitTargetSchema } from "@wfg/protocol";
+import { PredicateEvaluationSchema, WaitTargetSchema, WfgEventSchema } from "@wfg/protocol";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
@@ -20,11 +20,13 @@ import {
   type SqlStorageAdapter,
 } from "./do/index.js";
 import {
+  DEFAULT_MAX_EVENTS,
   applyWebhookEvent,
   compactRepoStateForStorage,
   createRepoState,
   evaluatePredicate,
   parseRepoState,
+  type RecordedEventEntry,
   type RepoState,
 } from "./engine/index.js";
 import {
@@ -484,14 +486,92 @@ export class RepoHubDO implements DurableObject {
 
   private persistState(state: RepoState, nowMs: number): void {
     const key = state.repo.toLowerCase();
-    const compacted = compactRepoStateForStorage(state);
-    this.repoStates.set(key, compacted.state);
+    const warmEvents = state.events.slice(-DEFAULT_MAX_EVENTS);
+    const multiMarkerEvents = warmEvents.filter((entry) => entry.markers.length > 1);
+    const compacted = compactRepoStateForStorage({
+      ...state,
+      events: multiMarkerEvents,
+    });
+    this.repoStates.set(key, {
+      ...compacted.state,
+      events: warmEvents,
+    });
     this.ctx.storage.sql.exec(
       "INSERT INTO repo_hub_states (repo, state_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(repo) DO UPDATE SET state_json = excluded.state_json, updated_at_ms = excluded.updated_at_ms",
       key,
       compacted.json,
       nowMs,
     );
+  }
+
+  private rehydrateEventsFromRingBuffer(
+    repoKey: string,
+    persistedEvents: readonly RecordedEventEntry[],
+  ): readonly RecordedEventEntry[] {
+    const bySeq = new Map<number, RecordedEventEntry>();
+    const ingestRow = (row: SqlRow): void => {
+      const payloadJson = row["payload_json"];
+      if (typeof payloadJson !== "string") {
+        return;
+      }
+      try {
+        const parsedEvt = WfgEventSchema.safeParse(JSON.parse(payloadJson));
+        if (!parsedEvt.success) {
+          return;
+        }
+        const evt = parsedEvt.data;
+        if (evt.repo.toLowerCase() !== repoKey) {
+          return;
+        }
+        bySeq.set(evt.seq, {
+          seq: evt.seq,
+          deliveryId: evt.deliveryId,
+          event: evt.event,
+          ...(evt.action !== undefined ? { action: evt.action } : {}),
+          receivedAt: evt.receivedAt,
+          prNumbers: [...evt.prNumbers],
+          ...(evt.headSha !== undefined ? { headSha: evt.headSha } : {}),
+          ...(evt.actor !== undefined ? { actor: evt.actor } : {}),
+          actorIsBot: evt.actorIsBot,
+          ...(evt.marker !== undefined ? { marker: evt.marker } : {}),
+          markers: evt.marker !== undefined ? [evt.marker] : [],
+          ...(evt.url !== undefined ? { url: evt.url } : {}),
+        });
+      } catch {
+        // Ignore malformed event row.
+      }
+    };
+
+    const indexedRows = this.ctx.storage.sql
+      .exec(
+        "SELECT payload_json FROM repo_hub_events WHERE repo = ? ORDER BY seq DESC LIMIT ?",
+        repoKey,
+        DEFAULT_MAX_EVENTS,
+      )
+      .toArray();
+    for (const row of indexedRows) {
+      ingestRow(row);
+    }
+
+    if (bySeq.size < DEFAULT_MAX_EVENTS) {
+      const legacyRows = this.ctx.storage.sql
+        .exec("SELECT payload_json FROM repo_hub_events WHERE repo IS NULL ORDER BY seq DESC")
+        .toArray();
+      for (const row of legacyRows) {
+        if (bySeq.size >= DEFAULT_MAX_EVENTS) {
+          break;
+        }
+        ingestRow(row);
+      }
+    }
+
+    for (const entry of persistedEvents) {
+      bySeq.set(entry.seq, entry);
+    }
+    const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    return merged.length <= DEFAULT_MAX_EVENTS
+      ? merged
+      : merged.slice(merged.length - DEFAULT_MAX_EVENTS);
   }
 
   private getOrCreateState(repo: string): RepoState {
@@ -509,8 +589,12 @@ export class RepoHubDO implements DurableObject {
         const decoded: unknown = JSON.parse(rawJson);
         const parsed = parseRepoState(decoded);
         if (parsed !== null && parsed.repo.toLowerCase() === key) {
-          this.repoStates.set(key, parsed);
-          return parsed;
+          const rehydrated: RepoState = {
+            ...parsed,
+            events: this.rehydrateEventsFromRingBuffer(key, parsed.events),
+          };
+          this.repoStates.set(key, rehydrated);
+          return rehydrated;
         }
       } catch {
         // Fall through to fresh state on corrupted row.

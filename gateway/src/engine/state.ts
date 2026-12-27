@@ -223,6 +223,7 @@ export interface DeploymentRecord {
   readonly ref?: string;
   readonly state: string;
   readonly isPendingProtection: boolean;
+  readonly protectionResolvedAt?: string;
   readonly updatedAt: string;
   readonly seq: number;
   readonly url?: string;
@@ -410,7 +411,7 @@ function extractMarkersFromRecord(record: NormalizedWebhookRecord): readonly str
   }
 }
 
-function isWaitingDeploymentState(state: string): boolean {
+export function isWaitingDeploymentState(state: string): boolean {
   const lower = state.toLowerCase();
   return lower === "waiting" || lower === "pending_approval" || lower === "requested";
 }
@@ -494,19 +495,27 @@ function hasNewerNonWaitingDeployment(
     if (dep.environment.toLowerCase() !== envLower) {
       continue;
     }
+    const matchesTarget =
+      (deploymentId !== undefined && dep.id === deploymentId) ||
+      (headSha !== undefined && dep.headSha !== undefined && dep.headSha === headSha) ||
+      (deploymentId === undefined && headSha === undefined);
+    if (!matchesTarget) {
+      continue;
+    }
+    const matchesProtectionTarget =
+      deploymentId !== undefined ? dep.id === deploymentId : matchesTarget;
+    if (
+      matchesProtectionTarget &&
+      !dep.isPendingProtection &&
+      dep.protectionResolvedAt !== undefined &&
+      compareIsoTimestamps(dep.protectionResolvedAt, incomingUpdatedAt) >= 0
+    ) {
+      return true;
+    }
     if (isWaitingDeploymentState(dep.state) || dep.isPendingProtection) {
       continue;
     }
-    if (compareIsoTimestamps(dep.updatedAt, incomingUpdatedAt) <= 0) {
-      continue;
-    }
-    if (deploymentId !== undefined && dep.id === deploymentId) {
-      return true;
-    }
-    if (headSha !== undefined && dep.headSha !== undefined && dep.headSha === headSha) {
-      return true;
-    }
-    if (deploymentId === undefined && headSha === undefined) {
+    if (compareIsoTimestamps(dep.updatedAt, incomingUpdatedAt) > 0) {
       return true;
     }
   }
@@ -622,7 +631,7 @@ export function createRepoState(
         ...(dep.headSha !== undefined ? { headSha: dep.headSha } : {}),
         ...(dep.ref !== undefined ? { ref: dep.ref } : {}),
         state: dep.state,
-        isPendingProtection: dep.isPendingProtection === true,
+        isPendingProtection: dep.isPendingProtection ?? isWaitingDeploymentState(dep.state),
         updatedAt: dep.updatedAt,
         seq: 0,
         ...(dep.url !== undefined ? { url: dep.url } : {}),
@@ -1670,6 +1679,11 @@ export function applyWebhookEvent(
       const depKey = `${detail.environment.toLowerCase()}:${detail.deploymentId}`;
       const existing = dictGet(deployments, depKey);
       const waitingState = isWaitingDeploymentState(detail.state);
+      const protectionResolvedAt = existing?.protectionResolvedAt;
+      const suppressedByProtectionWatermark =
+        waitingState &&
+        protectionResolvedAt !== undefined &&
+        compareIsoTimestamps(detail.updatedAt, protectionResolvedAt) <= 0;
       if (existing === undefined || compareIsoTimestamps(detail.updatedAt, existing.updatedAt) >= 0) {
         deployments = dictSet(
           deployments,
@@ -1680,7 +1694,8 @@ export function applyWebhookEvent(
             ...(detail.headSha !== undefined ? { headSha: detail.headSha } : {}),
             ...(detail.ref !== undefined ? { ref: detail.ref } : {}),
             state: detail.state,
-            isPendingProtection: waitingState,
+            isPendingProtection: suppressedByProtectionWatermark ? false : waitingState,
+            ...(protectionResolvedAt !== undefined ? { protectionResolvedAt } : {}),
             updatedAt: detail.updatedAt,
             seq: nextSeq,
             ...(detail.url !== undefined ? { url: detail.url } : {}),
@@ -1742,6 +1757,42 @@ export function applyWebhookEvent(
         );
         pendingDeployments = cleared.pendingDeployments;
         workflowRuns = cleared.workflowRuns;
+
+        let changedDeps = false;
+        const nextDeployments: Record<string, DeploymentRecord> = {};
+        for (const [depKey, depVal] of Object.entries(deployments)) {
+          const matchesEnv =
+            depVal.environment.toLowerCase() === detail.environment.toLowerCase();
+          const notNewer = compareIsoTimestamps(detail.updatedAt, depVal.updatedAt) >= 0;
+          const matchesTarget =
+            detail.deploymentId !== undefined
+              ? depVal.id === detail.deploymentId
+              : detail.headSha !== undefined && depVal.headSha !== undefined
+                ? depVal.headSha === detail.headSha
+                : true;
+          const shouldUpdateWatermark =
+            depVal.isPendingProtection ||
+            depVal.protectionResolvedAt === undefined ||
+            compareIsoTimestamps(detail.updatedAt, depVal.protectionResolvedAt) > 0;
+          if (shouldUpdateWatermark && matchesEnv && notNewer && matchesTarget) {
+            changedDeps = true;
+            const nextResolvedAt =
+              depVal.protectionResolvedAt !== undefined &&
+              compareIsoTimestamps(depVal.protectionResolvedAt, detail.updatedAt) >= 0
+                ? depVal.protectionResolvedAt
+                : detail.updatedAt;
+            setMutableKey(nextDeployments, depKey, {
+              ...depVal,
+              isPendingProtection: false,
+              protectionResolvedAt: nextResolvedAt,
+            });
+          } else {
+            setMutableKey(nextDeployments, depKey, depVal);
+          }
+        }
+        if (changedDeps) {
+          deployments = nextDeployments;
+        }
       } else if (
         !hasNewerNonWaitingDeployment(
           deployments,
@@ -1969,6 +2020,7 @@ const DeploymentRecordSchema: z.ZodType<DeploymentRecord> = z.object({
   ref: z.string().exactOptional(),
   state: z.string(),
   isPendingProtection: z.boolean(),
+  protectionResolvedAt: z.string().exactOptional(),
   updatedAt: z.string(),
   seq: z.number().int().nonnegative(),
   url: z.string().exactOptional(),

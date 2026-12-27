@@ -163,7 +163,7 @@ struct PrArgs {
     /// Match reviews from the specified GitHub login.
     #[arg(long)]
     reviewer: Option<String>,
-    /// Match comments containing the specified marker text (optional `<!--` / `-->` wrappers stripped).
+    /// Match HTML comment markers `<!-- <MARKER> -->` inside comments/reviews (accepts bare `tag` or `<!-- tag -->`).
     #[arg(long)]
     marker: Option<String>,
     /// Ignore events at or before the specified Sequence Cursor (`seq_<n>`).
