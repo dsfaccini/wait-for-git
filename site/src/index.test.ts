@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
   DOC_PAGES,
@@ -16,7 +17,9 @@ import {
   extractInternalMarkdownLinks,
   extractLlmsMarkdownPaths,
   extractMarkdownAlternateHref,
+  extractMarkdownFragmentReferences,
   extractMarkdownH2Headings,
+  extractMarkdownHeadingSlugs,
   extractSitemapUrls,
   hasDollarPricing,
   listPublicFiles,
@@ -27,6 +30,225 @@ const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(CURRENT_DIR, "..", "..");
 const PUBLIC_DIR = join(CURRENT_DIR, "..", "public");
 const PROTOCOL_INDEX_PATH = join(REPO_ROOT, "protocol", "src", "core.ts");
+const GATEWAY_MANIFEST_PATH = join(REPO_ROOT, "gateway", "src", "auth", "manifest.ts");
+
+function parseObjectEntries(block: string): Record<string, string> {
+  const entries: Record<string, string> = {};
+  for (const match of block.matchAll(/\b([a-z_]+)\s*:\s*"([^"]+)"/g)) {
+    const key = match[1];
+    const value = match[2];
+    if (key !== undefined && value !== undefined) {
+      Object.defineProperty(entries, key, {
+        value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  return entries;
+}
+
+function parseQuotedList(block: string): readonly string[] {
+  const items: string[] = [];
+  for (const match of block.matchAll(/"([a-z0-9_]+)"/g)) {
+    const value = match[1];
+    if (value !== undefined) {
+      items.push(value);
+    }
+  }
+  return items;
+}
+
+function parseManifestSpec(source: string): {
+  readonly permissions: Record<string, string>;
+  readonly events: readonly string[];
+  readonly defaultAppName: string;
+  readonly defaultDescription: string;
+  readonly redirectPath: string;
+} {
+  const permsMatch = /const SOVEREIGN_APP_PERMISSIONS[\s\S]*?=\s*(?:Object\.freeze\()?\{([\s\S]*?)\}(?:\))?;/.exec(
+    source,
+  );
+  const eventsMatch = /const SOVEREIGN_APP_EVENTS[\s\S]*?=\s*(?:Object\.freeze\()?\[([\s\S]*?)\](?:\))?;/.exec(
+    source,
+  );
+  const nameMatch = /input\.appName\s*\?\?\s*"([^"]+)"/.exec(source);
+  const descMatch = /input\.description\s*\?\?\s*"([^"]+)"/.exec(source);
+  const redirectMatch = /input\.redirectPath\s*\?\?\s*"([^"]+)"/.exec(source);
+  return {
+    permissions: parseObjectEntries(permsMatch?.[1] ?? ""),
+    events: parseQuotedList(eventsMatch?.[1] ?? ""),
+    defaultAppName: nameMatch?.[1] ?? "",
+    defaultDescription: descMatch?.[1] ?? "",
+    redirectPath: redirectMatch?.[1] ?? "",
+  };
+}
+
+function decodeHtmlEntitiesAndStripControl(raw: string): string {
+  const decoded = raw
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d+);?/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;/gi, "\t")
+    .replace(/&newline;/gi, "\n")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'");
+  return decoded.replace(/[\u0000-\u0020\u007f]+/g, "");
+}
+
+interface StubClassList {
+  add(...tokens: string[]): void;
+  remove(...tokens: string[]): void;
+  contains(token: string): boolean;
+}
+
+interface StubElement {
+  id: string;
+  value: string;
+  checked: boolean;
+  disabled: boolean;
+  placeholder: string;
+  action: string;
+  textContent: string;
+  classList: StubClassList;
+  addEventListener(type: string, listener: (event: { preventDefault(): void }) => void): void;
+  dispatchEvent(type: string): { readonly defaultPrevented: boolean };
+}
+
+function createStubElement(id: string, initialValue = "", checked = false): StubElement {
+  const classes = new Set<string>();
+  const listeners = new Map<string, ((event: { preventDefault(): void }) => void)[]>();
+  return {
+    id,
+    value: initialValue,
+    checked,
+    disabled: false,
+    placeholder: "",
+    action: "",
+    textContent: "",
+    classList: {
+      add(...tokens: string[]): void {
+        for (const token of tokens) {
+          classes.add(token);
+        }
+      },
+      remove(...tokens: string[]): void {
+        for (const token of tokens) {
+          classes.delete(token);
+        }
+      },
+      contains(token: string): boolean {
+        return classes.has(token);
+      },
+    },
+    addEventListener(type: string, listener: (event: { preventDefault(): void }) => void): void {
+      const existing = listeners.get(type) ?? [];
+      existing.push(listener);
+      listeners.set(type, existing);
+    },
+    dispatchEvent(type: string): { readonly defaultPrevented: boolean } {
+      let defaultPrevented = false;
+      const event = {
+        preventDefault(): void {
+          defaultPrevented = true;
+        },
+      };
+      for (const listener of listeners.get(type) ?? []) {
+        listener(event);
+      }
+      return { defaultPrevented };
+    },
+  };
+}
+
+function runConsoleJsHarness(consoleJs: string): {
+  readonly elements: ReadonlyMap<string, StubElement>;
+  readonly radios: readonly StubElement[];
+} {
+  const elements = new Map<string, StubElement>();
+  const register = (id: string, value = "", checked = false): StubElement => {
+    const el = createStubElement(id, value, checked);
+    elements.set(id, el);
+    return el;
+  };
+
+  const hostedRadio = register("setup-mode-hosted", "hosted", true);
+  const relayRadio = register("setup-mode-relay", "relay", false);
+  const sovereignRadio = register("setup-mode-sovereign", "sovereign", false);
+  const radios = [hostedRadio, relayRadio, sovereignRadio];
+
+  register("setup-gateway-url", "");
+  register("setup-api-key-stdin", "", false);
+  register("setup-validation-status");
+  register("setup-command-output");
+  register("setup-copy-button");
+  register("setup-copy-status");
+
+  const form = register("sovereign-manifest-form");
+  form.action = "https://github.com/settings/apps/new";
+  register("manifest-gateway-url", "");
+  register("manifest-app-name", "wait-for-git Sovereign");
+  register("manifest-org-slug", "");
+  register("manifest-hidden-input", "");
+  register("manifest-json-output");
+  register("manifest-validation-status");
+  register("manifest-copy-button");
+  register("manifest-copy-status");
+  register("manifest-submit-button");
+
+  const docListeners = new Map<string, (() => void)[]>();
+  const context = {
+    URL,
+    Object,
+    Array,
+    JSON,
+    Number,
+    Boolean,
+    String,
+    RegExp,
+    encodeURIComponent,
+    navigator: {},
+    window: {
+      setTimeout: () => 0,
+    },
+    document: {
+      getElementById(id: string): StubElement | null {
+        return elements.get(id) ?? null;
+      },
+      querySelectorAll(selector: string): readonly StubElement[] {
+        if (selector === 'input[name="setup-mode"]') {
+          return radios;
+        }
+        return [];
+      },
+      addEventListener(type: string, listener: () => void): void {
+        const list = docListeners.get(type) ?? [];
+        list.push(listener);
+        docListeners.set(type, list);
+      },
+    },
+  };
+
+  vm.runInNewContext(consoleJs, context, { filename: "console.js" });
+  for (const listener of docListeners.get("DOMContentLoaded") ?? []) {
+    listener();
+  }
+  return { elements, radios };
+}
 
 function readPublic(relativePath: string): string {
   return readFileSync(join(PUBLIC_DIR, relativePath), "utf8");
@@ -80,10 +302,19 @@ describe("@wfg/site verification", () => {
       const links = extractInternalAssetPaths(html);
       expect(links.length, `${file} should link local assets`).toBeGreaterThan(0);
       for (const link of links) {
-        expect(
-          resolvePublicPath(PUBLIC_DIR, link, file),
-          `broken internal link ${link} in ${file}`,
-        ).not.toBeNull();
+        const resolved = resolvePublicPath(PUBLIC_DIR, link, file);
+        expect(resolved, `broken internal link ${link} in ${file}`).not.toBeNull();
+        const hashIndex = link.indexOf("#");
+        if (hashIndex !== -1 && resolved !== null && resolved.endsWith(".html")) {
+          const fragment = link.slice(hashIndex + 1);
+          if (fragment.length > 0) {
+            const targetIds = extractElementIds(readFileSync(resolved, "utf8"));
+            expect(
+              targetIds.has(fragment),
+              `missing target fragment #${fragment} for ${link} in ${file}`,
+            ).toBe(true);
+          }
+        }
       }
       const ids = extractElementIds(html);
       for (const fragment of extractFragmentReferences(html)) {
@@ -94,11 +325,32 @@ describe("@wfg/site verification", () => {
     const mdFiles = files.filter((file) => file.endsWith(".md"));
     for (const file of mdFiles) {
       const md = readPublic(file);
+      const localSlugs = extractMarkdownHeadingSlugs(md);
+      for (const fragment of extractMarkdownFragmentReferences(md)) {
+        expect(localSlugs.has(fragment), `missing markdown fragment #${fragment} in ${file}`).toBe(
+          true,
+        );
+      }
       for (const link of extractInternalMarkdownLinks(md)) {
-        expect(
-          resolvePublicPath(PUBLIC_DIR, link, file),
-          `broken markdown link ${link} in ${file}`,
-        ).not.toBeNull();
+        const resolved = resolvePublicPath(PUBLIC_DIR, link, file);
+        expect(resolved, `broken markdown link ${link} in ${file}`).not.toBeNull();
+        const hashIndex = link.indexOf("#");
+        if (hashIndex !== -1 && resolved !== null) {
+          const fragment = link.slice(hashIndex + 1);
+          if (fragment.length > 0 && resolved.endsWith(".html")) {
+            const targetIds = extractElementIds(readFileSync(resolved, "utf8"));
+            expect(
+              targetIds.has(fragment),
+              `missing target fragment #${fragment} for ${link} in ${file}`,
+            ).toBe(true);
+          } else if (fragment.length > 0 && resolved.endsWith(".md")) {
+            const targetSlugs = extractMarkdownHeadingSlugs(readFileSync(resolved, "utf8"));
+            expect(
+              targetSlugs.has(fragment),
+              `missing target markdown fragment #${fragment} for ${link} in ${file}`,
+            ).toBe(true);
+          }
+        }
       }
     }
   });
@@ -204,7 +456,7 @@ describe("@wfg/site verification", () => {
     expect(hasDollarPricing("$XDG_RUNTIME_DIR/wfg.sock")).toBe(false);
 
     const files = listPublicFiles(PUBLIC_DIR).filter((file) =>
-      /\.(html|css|md|txt|xml)$/.test(file),
+      /\.(html|css|js|md|txt|xml)$/.test(file),
     );
     expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
@@ -301,13 +553,171 @@ describe("@wfg/site verification", () => {
     expect(notFound).toContain('<meta name="robots" content="noindex" />');
   });
 
-  it("resolves every https://waitforgit.dev URL and fragment across CLI docs, docs.rs, SKILL.md, and README.md", () => {
+  it("enforces strict CSP hygiene across all HTML files in site/public", () => {
+    const htmlFiles = listPublicFiles(PUBLIC_DIR).filter((file) => file.endsWith(".html"));
+    expect(htmlFiles.length).toBeGreaterThanOrEqual(8);
+    for (const file of htmlFiles) {
+      const html = readPublic(file);
+      expect(/<style\b/i.test(html), `inline <style> tag in ${file}`).toBe(false);
+
+      const scriptOpenMatches = Array.from(html.matchAll(/<script\b/gi));
+      const scriptFullMatches = Array.from(
+        html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi),
+      );
+      expect(
+        scriptFullMatches.length,
+        `unclosed or malformed <script> tag in ${file}`,
+      ).toBe(scriptOpenMatches.length);
+      for (const match of scriptFullMatches) {
+        const attrs = match[1] ?? "";
+        const body = match[2] ?? "";
+        const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+        const src = srcMatch?.[1] ?? srcMatch?.[2] ?? "";
+        expect(/^\/(?!\/)/.test(src), `script must use same-origin path src in ${file}: ${src}`).toBe(
+          true,
+        );
+        expect(body.trim().length, `inline script body in ${file}`).toBe(0);
+      }
+
+      for (const tagMatch of html.matchAll(/<[a-z][a-z0-9-]*\b([^>]*)>/gi)) {
+        const attrs = tagMatch[1] ?? "";
+        expect(/\bon[a-z]+\s*=/i.test(attrs), `inline event handler in ${file}: ${attrs}`).toBe(
+          false,
+        );
+        expect(/\bstyle\s*=/i.test(attrs), `inline style attribute in ${file}: ${attrs}`).toBe(
+          false,
+        );
+        for (const urlMatch of attrs.matchAll(
+          /\b(?:href|src|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+        )) {
+          const rawVal = urlMatch[1] ?? urlMatch[2] ?? "";
+          const normalized = decodeHtmlEntitiesAndStripControl(rawVal);
+          expect(/^javascript:/i.test(normalized), `javascript: URL in ${file}: ${rawVal}`).toBe(
+            false,
+          );
+        }
+      }
+    }
+  });
+
+  it("executes console.js in vm with DOM stub and verifies exact Sovereign App manifest parity", () => {
+    const consoleHtml = readPublic("console/index.html");
+    expect(consoleHtml).toContain('<script src="/console/console.js" defer></script>');
+    expect(consoleHtml).toContain('id="setup-builder"');
+    expect(consoleHtml).toContain('id="sovereign-manifest"');
+    expect(consoleHtml).toContain("<noscript>");
+    expect(consoleHtml).toContain("Create Sovereign App on GitHub");
+    expect(consoleHtml).toContain('value="wait-for-git Sovereign"');
+    expect(consoleHtml).toMatch(
+      /<form\b[^>]*id="sovereign-manifest-form"[^>]*action="https:\/\/github\.com\/settings\/apps\/new"/i,
+    );
+
+    const consoleJs = readPublic("console/console.js");
+    const gatewayManifestSource = readFileSync(GATEWAY_MANIFEST_PATH, "utf8");
+    const gatewaySpec = parseManifestSpec(gatewayManifestSource);
+    expect(Object.keys(gatewaySpec.permissions).length).toBe(7);
+    expect(gatewaySpec.events.length).toBe(15);
+    expect(gatewaySpec.defaultAppName).toBe("wait-for-git Sovereign");
+    expect(gatewaySpec.defaultDescription).toBe("Read-only webhook delivery for wait-for-git (wfg)");
+    expect(gatewaySpec.redirectPath).toBe("/v1/auth/github/callback");
+
+    const { elements, radios } = runConsoleJsHarness(consoleJs);
+    const getEl = (id: string): StubElement => {
+      const el = elements.get(id);
+      if (el === undefined) {
+        throw new Error(`Missing stub element #${id}`);
+      }
+      return el;
+    };
+
+    const form = getEl("sovereign-manifest-form");
+    const originInput = getEl("manifest-gateway-url");
+    const orgInput = getEl("manifest-org-slug");
+    const hiddenInput = getEl("manifest-hidden-input");
+    const jsonOutput = getEl("manifest-json-output");
+    const submitBtn = getEl("manifest-submit-button");
+
+    expect(submitBtn.disabled).toBe(true);
+    originInput.value = "https://api.example.com";
+    originInput.dispatchEvent("input");
+
+    expect(submitBtn.disabled).toBe(false);
+    expect(form.action).toBe("https://github.com/settings/apps/new");
+
+    const expectedManifest = {
+      name: gatewaySpec.defaultAppName,
+      url: "https://api.example.com",
+      description: gatewaySpec.defaultDescription,
+      public: false,
+      redirect_url: `https://api.example.com${gatewaySpec.redirectPath}`,
+      hook_attributes: {
+        url: "https://api.example.com/webhooks/github",
+        active: true,
+      },
+      default_permissions: gatewaySpec.permissions,
+      default_events: gatewaySpec.events,
+    };
+
+    const hiddenParsed: unknown = JSON.parse(hiddenInput.value);
+    const outputParsed: unknown = JSON.parse(jsonOutput.textContent);
+    expect(hiddenParsed).toEqual(expectedManifest);
+    expect(outputParsed).toEqual(expectedManifest);
+    expect(hiddenInput.value).not.toContain('"contents"');
+
+    orgInput.value = "acme-org";
+    orgInput.dispatchEvent("input");
+    expect(form.action).toBe("https://github.com/organizations/acme-org/settings/apps/new");
+
+    for (const badOrigin of ["http://127.0.0.1:18787", "https://@api.example.com?#"]) {
+      originInput.value = badOrigin;
+      originInput.dispatchEvent("input");
+      expect(submitBtn.disabled, `expected submit disabled for ${badOrigin}`).toBe(true);
+      expect(form.action).toBe("https://github.com/settings/apps/new");
+      expect(form.dispatchEvent("submit").defaultPrevented).toBe(true);
+    }
+
+    const hostedRadio = radios[0];
+    const relayRadio = radios[1];
+    const sovereignRadio = radios[2];
+    const setupOrigin = getEl("setup-gateway-url");
+    const setupOutput = getEl("setup-command-output");
+    const setupCopyBtn = getEl("setup-copy-button");
+    if (hostedRadio === undefined || relayRadio === undefined || sovereignRadio === undefined) {
+      throw new Error("Missing setup mode radios");
+    }
+
+    hostedRadio.checked = false;
+    relayRadio.checked = false;
+    sovereignRadio.checked = true;
+    sovereignRadio.dispatchEvent("change");
+    setupOrigin.value = "http://127.0.0.1:18787";
+    setupOrigin.dispatchEvent("input");
+    expect(setupCopyBtn.disabled).toBe(true);
+    expect(setupOutput.textContent).not.toContain("--print-manifest");
+
+    sovereignRadio.checked = false;
+    relayRadio.checked = true;
+    relayRadio.dispatchEvent("change");
+    setupOrigin.value = "http://127.0.0.1:18787";
+    setupOrigin.dispatchEvent("input");
+    expect(setupCopyBtn.disabled).toBe(false);
+    expect(setupOutput.textContent).not.toContain("/v1/relay/verify");
+
+    expect(readPublic("docs/self-hosting.md")).toContain("/console/#sovereign-manifest");
+    expect(readPublic("docs/self-hosting/index.html")).toContain("/console/#sovereign-manifest");
+  });
+
+  it("resolves every https://waitforgit.dev URL and fragment across CLI docs, docs.rs, SKILL.md, README.md, and site/public", () => {
     const cliDocsDir = join(REPO_ROOT, "cli", "docs");
     const cliDocsFiles = readdirSync(cliDocsDir)
       .filter((name) => name.endsWith(".md"))
       .map((name) => join(cliDocsDir, name));
+    const sitePublicDocFiles = listPublicFiles(PUBLIC_DIR)
+      .filter((file) => file.endsWith(".html") || file.endsWith(".md"))
+      .map((file) => join(PUBLIC_DIR, file));
     const sources = [
       ...cliDocsFiles,
+      ...sitePublicDocFiles,
       join(REPO_ROOT, "cli", "crates", "wfg-cli", "src", "docs.rs"),
       join(REPO_ROOT, "cli", "crates", "wfg-cli", "src", "main.rs"),
       join(REPO_ROOT, "skills", "wfg", "SKILL.md"),

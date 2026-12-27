@@ -5,7 +5,9 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "check": "pnpm -r run check"
+    "check": "pnpm -r run check",
+    "playground": "node scripts/playground.mjs",
+    "playground:smoke": "node scripts/playground.mjs --smoke-test"
   },
   "keywords": [],
   "author": "",

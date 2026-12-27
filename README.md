@@ -18,6 +18,20 @@ wfg setup
 
 Also published as `waitforgit` and `wait-for-git` on PyPI and npm.
 
+## Local Playground
+
+Spin up a self-contained local `workerd` Gateway, static Site/Console, mock GitHub OAuth/REST/webhook server, and interactive control dashboard with one command:
+
+```bash
+pnpm run playground
+```
+
+Run the automated end-to-end smoke test (ephemeral ports, Device Flow, PR readiness, issue close, and automatic teardown):
+
+```bash
+pnpm run playground:smoke
+```
+
 ## Contributing & Security
 
 - Feature requests and bug reports are welcome in GitHub Issues ([CONTRIBUTING.md](CONTRIBUTING.md)). External pull requests are not accepted.

@@ -39,6 +39,7 @@ export const REQUIRED_PUBLIC_FILES: readonly string[] = [
   "_headers",
   "styles.css",
   "console/index.html",
+  "console/console.js",
   "llms.txt",
   "robots.txt",
   "sitemap.xml",
@@ -53,9 +54,10 @@ const ALT_MARKDOWN_REVERSED_REGEX =
   /<link\b[^>]*type="text\/markdown"[^>]*rel="alternate"[^>]*href="([^"]+)"/i;
 const LLMS_MD_REGEX = /(?:https:\/\/waitforgit\.dev)?(\/docs(?:\/[a-z0-9-]+)*\.md)\b/g;
 const ANY_HTTPS_URL_REGEX = /https:\/\/[^\s)>\]"'`,\\]+/g;
-const MARKDOWN_LINK_REGEX = /\[[^\]]+\]\(([^)\s]+)\)/g;
+const MARKDOWN_LINK_REGEX = /\[[^\]]+\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
 const SITEMAP_LOC_REGEX = /<loc>([^<]+)<\/loc>/gi;
 const HEADING_TAG_REGEX = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+const MD_HEADING_REGEX = /^#{1,6}\s+(.+)$/gm;
 const MD_H2_REGEX = /^##\s+(.+)$/gm;
 const DOLLAR_OR_CURRENCY_PRICE_REGEX =
   /\$\s*\d|\d\s*\$|&#36;|&dollar;|\b\d+(?:[.,]\d+)?\s*(?:USD|EUR|GBP)\b|\b(?:USD|EUR|GBP)\s*\d+(?:[.,]\d+)?\b/i;
@@ -240,6 +242,40 @@ export function extractMarkdownH2Headings(markdown: string): readonly string[] {
     headings.push(normalizeHeadingText(match[1] ?? ""));
   }
   return headings;
+}
+
+export function slugifyHeading(raw: string): string {
+  return normalizeHeadingText(raw)
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+export function extractMarkdownHeadingSlugs(markdown: string): ReadonlySet<string> {
+  const slugs = new Set<string>();
+  const counts = new Map<string, number>();
+  for (const match of markdown.matchAll(MD_HEADING_REGEX)) {
+    const base = slugifyHeading(match[1] ?? "");
+    if (base.length === 0) {
+      continue;
+    }
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    slugs.add(seen === 0 ? base : `${base}-${String(seen)}`);
+  }
+  return slugs;
+}
+
+export function extractMarkdownFragmentReferences(markdown: string): readonly string[] {
+  const fragments: string[] = [];
+  for (const match of markdown.matchAll(MARKDOWN_LINK_REGEX)) {
+    const target = match[1];
+    if (target !== undefined && target.startsWith("#") && target.length > 1) {
+      fragments.push(target.slice(1));
+    }
+  }
+  return fragments;
 }
 
 export function hasDollarPricing(content: string): boolean {
