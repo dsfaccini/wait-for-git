@@ -513,6 +513,7 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
   private readonly schedules = new Map<string, ScheduleRow>();
   private readonly wakeHistory = new Map<string, WakeHistoryRow>();
   private readonly suppressedCounts = new Map<string, number>();
+  private readonly suppressedWatermarks = new Map<string, number>();
   private readonly relayQuota = new Map<string, QuotaRow>();
   private readonly waitChecks = new Map<
     string,
@@ -671,6 +672,19 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
       return Array.from(this.socketInterests.values())
         .filter((row) => row.socketId === socketId)
         .map((row) => ({ interest_json: row.interestJson }));
+    }
+
+    if (
+      normalized ===
+      "SELECT PRINCIPAL_ID, INTEREST_JSON FROM REPO_HUB_SOCKET_INTERESTS WHERE SOCKET_ID = ?"
+    ) {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      return Array.from(this.socketInterests.values())
+        .filter((row) => row.socketId === socketId)
+        .map((row) => ({
+          principal_id: row.principalId,
+          interest_json: row.interestJson,
+        }));
     }
 
     if (
@@ -842,6 +856,35 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
     ) {
       const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
       this.suppressedCounts.delete(subscriptionKey);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT LAST_SEQ FROM REPO_HUB_SUPPRESSED_WATERMARKS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const lastSeq = this.suppressedWatermarks.get(subscriptionKey);
+      return lastSeq === undefined ? [] : [{ last_seq: lastSeq }];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_SUPPRESSED_WATERMARKS (SUBSCRIPTION_KEY, LAST_SEQ) VALUES (?, ?) ON CONFLICT(SUBSCRIPTION_KEY) DO UPDATE SET LAST_SEQ = MAX(LAST_SEQ, EXCLUDED.LAST_SEQ)"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const lastSeq = expectNumberParam(bindings[1], "last_seq");
+      const prev = this.suppressedWatermarks.get(subscriptionKey) ?? 0;
+      this.suppressedWatermarks.set(subscriptionKey, Math.max(prev, lastSeq));
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_SUPPRESSED_WATERMARKS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      this.suppressedWatermarks.delete(subscriptionKey);
       return [];
     }
 

@@ -738,22 +738,29 @@ impl MuxEngine {
                         keep.push(waiter);
                         continue;
                     }
-                    let matches = match interest_id.as_deref() {
-                        Some(id) => id == waiter.id,
-                        None => {
-                            waiter.is_watch()
-                                && waiter
-                                    .subscription
-                                    .repo()
-                                    .eq_ignore_ascii_case(&digest.repo)
-                        }
-                    };
+                    let matches = waiter.is_watch()
+                        && match interest_id.as_deref() {
+                            Some(id) => id == waiter.id,
+                            None => waiter
+                                .subscription
+                                .repo()
+                                .eq_ignore_ascii_case(&digest.repo),
+                        };
                     if matches {
                         if let Ok(seq) = parse_cursor(&digest.window_end_cursor) {
                             waiter.advance_cursor(seq);
                         }
                         waiter.batch_start_cursor = Some(digest.window_end_cursor.clone());
-                        let _ = waiter.tx.send(MuxResponse::Digest(digest.clone()));
+                        let out_digest = if waiter.suppressed_count > 0 {
+                            let mut batch = (*digest).clone();
+                            batch.dropped_count =
+                                batch.dropped_count.saturating_add(waiter.suppressed_count);
+                            waiter.suppressed_count = 0;
+                            Box::new(batch)
+                        } else {
+                            digest.clone()
+                        };
+                        let _ = waiter.tx.send(MuxResponse::Digest(out_digest));
                         if waiter.streaming {
                             keep.push(waiter);
                         }
@@ -768,7 +775,10 @@ impl MuxEngine {
                 false
             }
             GatewayServerFrame::Event {
-                interest_id, event, ..
+                interest_id,
+                event,
+                suppressed_count,
+                ..
             } => {
                 let evt = *event;
                 let before = self.waiters.len();
@@ -804,6 +814,10 @@ impl MuxEngine {
                             }
                         }
                         SubscriptionSpec::Watch(spec) => {
+                            if let Some(extra) = suppressed_count {
+                                waiter.suppressed_count =
+                                    waiter.suppressed_count.saturating_add(extra);
+                            }
                             if !event_matches_watch(spec, &evt) {
                                 if is_event_suppressed(spec, &evt) {
                                     waiter.suppressed_count =
@@ -2111,6 +2125,7 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(1, "d-1", "success")),
             }),
         ]);
@@ -2170,6 +2185,7 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(1, "d-dup", "neutral")),
             }),
             MockAction::Sleep(Duration::from_millis(100)),
@@ -2178,11 +2194,13 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(1, "d-dup", "neutral")),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(2, "d-2", "success")),
             }),
         ]);
@@ -2249,6 +2267,7 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(5, "d-5", "success")),
             }),
         ]);
@@ -2290,11 +2309,13 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(other),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(target),
             }),
         ]);
@@ -2328,11 +2349,13 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(10, "d-10", "success")),
             }),
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(11, "d-11", "success")),
             }),
         ]);
@@ -2376,6 +2399,7 @@ mod tests {
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
             cursor: None,
             interest_id: None,
+            suppressed_count: None,
             event: Box::new(make_check_event(3, "d-3", "success")),
         })]);
 
@@ -2414,6 +2438,7 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(10, "d-10", "success")),
             }),
             MockAction::Disconnect,
@@ -2456,6 +2481,7 @@ mod tests {
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
             cursor: None,
             interest_id: None,
+            suppressed_count: None,
             event: Box::new(make_check_event(20, "d-20", "success")),
         })]);
 
@@ -2747,6 +2773,7 @@ mod tests {
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
             cursor: None,
             interest_id: None,
+            suppressed_count: None,
             event: Box::new(make_check_event(1, "d-1", "success")),
         })]);
         mock.push_connection_script(vec![]);
@@ -2861,6 +2888,7 @@ mod tests {
             GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(gamma_evt),
             },
         );
@@ -2879,6 +2907,7 @@ mod tests {
             GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(alpha_evt),
             },
         );
@@ -2894,6 +2923,7 @@ mod tests {
             GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(beta_evt),
             },
         );
@@ -2910,6 +2940,7 @@ mod tests {
             MockAction::Frame(GatewayServerFrame::Event {
                 cursor: None,
                 interest_id: None,
+                suppressed_count: None,
                 event: Box::new(make_check_event(1, "d-buf-1", "success")),
             }),
             MockAction::AuthFailed("key_revoked".to_owned()),
@@ -2980,6 +3011,7 @@ mod tests {
         mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
             cursor: None,
             interest_id: None,
+            suppressed_count: None,
             event: Box::new(make_check_event(1, "d-alpha", "success")),
         })]);
         mock.push_connection_script(vec![]);
@@ -3069,5 +3101,127 @@ mod tests {
             "expected backoff sleep >= 30ms, got {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn realtime_event_suppressed_count_flows_to_digest_and_dedupes() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock, "test".to_owned());
+        let (tx, rx) = mpsc::channel();
+        engine.add_waiter(
+            "w-rt".to_owned(),
+            SubscriptionSpec::Watch(Box::new(WatchSpec {
+                repo: "owner/repo".to_owned(),
+                prs: vec![42],
+                realtime: true,
+                settle_secs: 60,
+                exit_on_batch: true,
+                timeout_secs: Some(5),
+                ..WatchSpec::default()
+            })),
+            None,
+            tx,
+        );
+
+        let evt = make_check_event(1, "d-sup-1", "success");
+        engine.handle_server_frame_for_owner(
+            "owner",
+            GatewayServerFrame::Event {
+                cursor: Some("seq_1".to_owned()),
+                interest_id: Some("w-rt".to_owned()),
+                suppressed_count: Some(2),
+                event: Box::new(evt.clone()),
+            },
+        );
+        // Duplicate delivery_id with suppressed_count must NOT double-count.
+        engine.handle_server_frame_for_owner(
+            "owner",
+            GatewayServerFrame::Event {
+                cursor: Some("seq_1".to_owned()),
+                interest_id: Some("w-rt".to_owned()),
+                suppressed_count: Some(2),
+                event: Box::new(evt),
+            },
+        );
+
+        let resp = engine.waiters[0]
+            .flush_collected_events()
+            .expect("flushed digest");
+        match resp {
+            MuxResponse::Digest(batch) => {
+                assert_eq!(batch.dropped_count, 2);
+                assert_eq!(batch.events.len(), 1);
+            }
+            other => panic!("expected Digest, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn digest_frame_folds_and_resets_accumulated_suppressed_count() {
+        let mock = Arc::new(MockUpstreamConnector::new());
+        let mut engine = MuxEngine::new(MuxConfig::default(), mock, "test".to_owned());
+        let (tx, rx) = mpsc::channel();
+        engine.add_waiter(
+            "w-dig".to_owned(),
+            SubscriptionSpec::Watch(Box::new(WatchSpec {
+                repo: "owner/repo".to_owned(),
+                prs: vec![42],
+                realtime: true,
+                settle_secs: 60,
+                exit_on_batch: false,
+                timeout_secs: Some(5),
+                ..WatchSpec::default()
+            })),
+            None,
+            tx,
+        );
+        engine.waiters[0].suppressed_count = 3;
+
+        let batch1 = wfg_proto::DigestBatch {
+            repo: "owner/repo".to_owned(),
+            window_start_cursor: "seq_1".to_owned(),
+            window_end_cursor: "seq_2".to_owned(),
+            latest_head_sha: None,
+            superseded_shas: Vec::new(),
+            urgent: false,
+            urgent_triggers: Vec::new(),
+            morning_digest: false,
+            dropped_count: 1,
+            checks_summary: wfg_proto::ChecksSummary::default(),
+            comment_summaries: Vec::new(),
+            events: Vec::new(),
+        };
+        engine.handle_server_frame_for_owner(
+            "owner",
+            GatewayServerFrame::Digest {
+                cursor: Some("seq_2".to_owned()),
+                interest_id: Some("w-dig".to_owned()),
+                digest: Box::new(batch1.clone()),
+            },
+        );
+
+        let mut batch2 = batch1;
+        batch2.window_start_cursor = "seq_2".to_owned();
+        batch2.window_end_cursor = "seq_3".to_owned();
+        batch2.dropped_count = 4;
+        engine.handle_server_frame_for_owner(
+            "owner",
+            GatewayServerFrame::Digest {
+                cursor: Some("seq_3".to_owned()),
+                interest_id: Some("w-dig".to_owned()),
+                digest: Box::new(batch2),
+            },
+        );
+
+        match rx.try_recv().expect("first digest") {
+            MuxResponse::Digest(b) => assert_eq!(b.dropped_count, 4),
+            other => panic!("expected first Digest, got {other:?}"),
+        }
+        match rx.try_recv().expect("second digest") {
+            MuxResponse::Digest(b) => assert_eq!(b.dropped_count, 4),
+            other => panic!("expected second Digest, got {other:?}"),
+        }
+        assert_eq!(engine.waiters[0].suppressed_count, 0);
     }
 }

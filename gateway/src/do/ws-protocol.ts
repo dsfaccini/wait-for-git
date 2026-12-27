@@ -70,6 +70,7 @@ export const ServerFrameSchema = z.discriminatedUnion("type", [
     cursor: z.string().regex(/^seq_\d+$/),
     interestId: z.string().min(1),
     event: WfgEventSchema,
+    suppressedCount: z.number().int().nonnegative().optional(),
   }),
   z.object({
     type: z.literal("verdict"),

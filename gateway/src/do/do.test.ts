@@ -1395,4 +1395,1007 @@ describe("RepoHubCore hibernatable WebSocket protocol, isolation & alarms", () =
       sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey),
     ).toEqual([]);
   });
+
+  it("forwards suppressedCount on realtime live events across rotated sockets and once on --since replay", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+    });
+
+    // Live ingest: two rotated sockets sharing the same principalId/interestId/repo.
+    const sock1 = new FakeSocket();
+    const sock2 = new FakeSocket();
+    liveSockets.push(sock1, sock2);
+    await hub.attachSocket(sock1, {
+      socketId: "rt-1",
+      principalId: "user-rt-live",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.attachSocket(sock2, {
+      socketId: "rt-2",
+      principalId: "user-rt-live",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    const rtSync = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "rt-watch",
+          repo: "acme/widget",
+          prNumbers: [42],
+          mode: "realtime",
+          ignoreSelf: "__self__",
+          ignoreBots: true,
+        },
+      ],
+    });
+    await hub.handleClientMessage(sock1, rtSync, baseMs);
+    await hub.handleClientMessage(sock2, rtSync, baseMs);
+
+    // One self event and one bot event -> suppressed count reaches 2 (not 4 across two sockets).
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rt-sup-self",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rt-sup-bot",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+        actor: "renovate[bot]",
+        actorIsBot: true,
+      }),
+      baseMs + 2000,
+    );
+    expect(sock1.parsedFrames().filter((f) => f.type === "event")).toHaveLength(0);
+    expect(sock2.parsedFrames().filter((f) => f.type === "event")).toHaveLength(0);
+
+    // Next non-suppressed event delivers suppressedCount: 2 to BOTH rotated sockets, then resets.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rt-live-1",
+        receivedAt: new Date(baseMs + 3000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 3000,
+    );
+    for (const s of [sock1, sock2]) {
+      const events = s.parsedFrames().filter((f) => f.type === "event");
+      expect(events).toHaveLength(1);
+      if (events[0]?.type === "event") {
+        expect(events[0].suppressedCount).toBe(2);
+      }
+    }
+
+    // Subsequent live event omits suppressedCount after reset.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rt-live-2",
+        receivedAt: new Date(baseMs + 4000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 4000,
+    );
+    for (const s of [sock1, sock2]) {
+      const events = s.parsedFrames().filter((f) => f.type === "event");
+      expect(events).toHaveLength(2);
+      if (events[1]?.type === "event") {
+        expect(events[1].suppressedCount).toBeUndefined();
+      }
+    }
+
+    // --since replay: reports suppressedCount only on the first replayed event and resets.
+    const replaySock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, replaySock);
+    await hub.attachSocket(replaySock, {
+      socketId: "rt-replay",
+      principalId: "user-rt-replay",
+      ownerLogin: "alice",
+      nowMs: baseMs + 5000,
+    });
+    await hub.handleClientMessage(
+      replaySock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-watch-replay",
+            repo: "acme/widget",
+            prNumbers: [42],
+            since: "seq_0",
+            mode: "realtime",
+            ignoreSelf: "__self__",
+            ignoreBots: true,
+          },
+        ],
+      }),
+      baseMs + 5000,
+    );
+    const replayed = replaySock.parsedFrames().filter((f) => f.type === "event");
+    expect(replayed).toHaveLength(2);
+    if (replayed[0]?.type === "event" && replayed[1]?.type === "event") {
+      expect(replayed[0].event.deliveryId).toBe("rt-live-1");
+      expect(replayed[0].suppressedCount).toBe(2);
+      expect(replayed[1].event.deliveryId).toBe("rt-live-2");
+      expect(replayed[1].suppressedCount).toBeUndefined();
+    }
+  });
+
+  it("does not double-count suppressed events across rotation --since replay for an existing subKey", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+    });
+
+    const sock1 = new FakeSocket();
+    liveSockets.push(sock1);
+    await hub.attachSocket(sock1, {
+      socketId: "rot-1",
+      principalId: "user-rot",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.handleClientMessage(
+      sock1,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-rot",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "realtime",
+            ignoreSelf: "__self__",
+            ignoreBots: true,
+          },
+        ],
+      }),
+      baseMs,
+    );
+
+    // Live suppressed events seq_1 and seq_2 on sock1.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rot-sup-1",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rot-sup-2",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+        actor: "renovate[bot]",
+        actorIsBot: true,
+      }),
+      baseMs + 2000,
+    );
+
+    // Rotation socket sock2 joins same subKey and replays from seq_0.
+    const sock2 = new FakeSocket();
+    liveSockets.push(sock2);
+    await hub.attachSocket(sock2, {
+      socketId: "rot-2",
+      principalId: "user-rot",
+      ownerLogin: "alice",
+      nowMs: baseMs + 2500,
+    });
+    await hub.handleClientMessage(
+      sock2,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-rot",
+            repo: "acme/widget",
+            prNumbers: [42],
+            since: "seq_0",
+            mode: "realtime",
+            ignoreSelf: "__self__",
+            ignoreBots: true,
+          },
+        ],
+      }),
+      baseMs + 2500,
+    );
+
+    // Live non-suppressed seq_3 must report suppressedCount: 2 (not 4) on both sockets.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rot-live-3",
+        receivedAt: new Date(baseMs + 3000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 3000,
+    );
+    for (const s of [sock1, sock2]) {
+      const events = s.parsedFrames().filter((f) => f.type === "event");
+      expect(events).toHaveLength(1);
+      if (events[0]?.type === "event") {
+        expect(events[0].event.deliveryId).toBe("rot-live-3");
+        expect(events[0].suppressedCount).toBe(2);
+      }
+    }
+
+    // Subsequent live seq_4 omits suppressedCount.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "rot-live-4",
+        receivedAt: new Date(baseMs + 4000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 4000,
+    );
+    for (const s of [sock1, sock2]) {
+      const events = s.parsedFrames().filter((f) => f.type === "event");
+      expect(events).toHaveLength(2);
+      if (events[1]?.type === "event") {
+        expect(events[1].suppressedCount).toBeUndefined();
+      }
+    }
+  });
+
+  it("attributes interleaved and trailing suppressed events in seq order during realtime --since replay", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+    });
+
+    // seq_1: suppressed, seq_2: matching, seq_3: suppressed tail.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "seq1-sup",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "seq2-match",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 2000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "seq3-sup-tail",
+        receivedAt: new Date(baseMs + 3000).toISOString(),
+        actor: "renovate[bot]",
+        actorIsBot: true,
+      }),
+      baseMs + 3000,
+    );
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, {
+      socketId: "seq-replay-1",
+      principalId: "user-seq",
+      ownerLogin: "alice",
+      nowMs: baseMs + 4000,
+    });
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-seq",
+            repo: "acme/widget",
+            prNumbers: [42],
+            since: "seq_0",
+            mode: "realtime",
+            ignoreSelf: "__self__",
+            ignoreBots: true,
+          },
+        ],
+      }),
+      baseMs + 4000,
+    );
+
+    const replayed = sock.parsedFrames().filter((f) => f.type === "event");
+    expect(replayed).toHaveLength(1);
+    if (replayed[0]?.type === "event") {
+      expect(replayed[0].event.deliveryId).toBe("seq2-match");
+      expect(replayed[0].suppressedCount).toBe(1);
+    }
+
+    // Live continuation delivering seq_4 reports suppressedCount: 1 for trailing seq_3.
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "seq4-live",
+        receivedAt: new Date(baseMs + 5000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 5000,
+    );
+    const afterLive = sock.parsedFrames().filter((f) => f.type === "event");
+    expect(afterLive).toHaveLength(2);
+    if (afterLive[1]?.type === "event") {
+      expect(afterLive[1].event.deliveryId).toBe("seq4-live");
+      expect(afterLive[1].suppressedCount).toBe(1);
+    }
+
+    // Fresh subscription (after removing previous interest) with --since seq_2 counts seq_3 once on seq_4.
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({ type: "interest.remove", interestIds: ["rt-seq"] }),
+      baseMs + 6000,
+    );
+    const freshSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, freshSock);
+    await hub.attachSocket(freshSock, {
+      socketId: "seq-replay-2",
+      principalId: "user-seq",
+      ownerLogin: "alice",
+      nowMs: baseMs + 6000,
+    });
+    await hub.handleClientMessage(
+      freshSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-seq",
+            repo: "acme/widget",
+            prNumbers: [42],
+            since: "seq_2",
+            mode: "realtime",
+            ignoreSelf: "__self__",
+            ignoreBots: true,
+          },
+        ],
+      }),
+      baseMs + 6000,
+    );
+    const freshEvents = freshSock.parsedFrames().filter((f) => f.type === "event");
+    expect(freshEvents).toHaveLength(1);
+    if (freshEvents[0]?.type === "event") {
+      expect(freshEvents[0].event.deliveryId).toBe("seq4-live");
+      expect(freshEvents[0].suppressedCount).toBe(1);
+    }
+  });
+
+  it("cleans up suppressed counts and watermarks on detach, empty alarm, and repo revocation while retaining active ones", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    let authorized = true;
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+      authorizeRepo: () => authorized,
+    });
+
+    const subKeyFor = (principalId: string, interestId: string, repo = "acme/widget") =>
+      `${encodeURIComponent(principalId)}::${encodeURIComponent(repo.toLowerCase())}::${encodeURIComponent(interestId)}`;
+    const readCount = (subKey: string) =>
+      sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey);
+    const readWatermark = (subKey: string) =>
+      sql.exec(
+        "SELECT last_seq FROM repo_hub_suppressed_watermarks WHERE subscription_key = ?",
+        subKey,
+      );
+
+    // 1. detachSocket clears count and watermark for a realtime subscription with no other live socket or schedule.
+    const rtSock1 = new FakeSocket();
+    liveSockets.push(rtSock1);
+    await hub.attachSocket(rtSock1, {
+      socketId: "clean-rt-1",
+      principalId: "user-clean-rt",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.handleClientMessage(
+      rtSock1,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-clean",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "realtime",
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "clean-rt-sup-1",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 1000,
+    );
+    const rtSubKey = subKeyFor("user-clean-rt", "rt-clean");
+    expect(readCount(rtSubKey)).toEqual([{ count: 1 }]);
+    expect(readWatermark(rtSubKey)).toEqual([{ last_seq: 1 }]);
+
+    // Detaching rtSock1 while rotated rtSock2 is still live preserves count & watermark.
+    const rtSock2 = new FakeSocket();
+    liveSockets.push(rtSock2);
+    await hub.attachSocket(rtSock2, {
+      socketId: "clean-rt-2",
+      principalId: "user-clean-rt",
+      ownerLogin: "alice",
+      nowMs: baseMs + 1500,
+    });
+    await hub.handleClientMessage(
+      rtSock2,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rt-clean",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "realtime",
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs + 1500,
+    );
+    hub.detachSocket("clean-rt-1", baseMs + 2000);
+    expect(readCount(rtSubKey)).toEqual([{ count: 1 }]);
+    expect(readWatermark(rtSubKey)).toEqual([{ last_seq: 1 }]);
+
+    // Detaching the last live socket with no pending schedule clears both rows.
+    hub.detachSocket("clean-rt-2", baseMs + 2500);
+    expect(readCount(rtSubKey)).toEqual([]);
+    expect(readWatermark(rtSubKey)).toEqual([]);
+
+    // 2. detachSocket preserves count & watermark when a digest schedule is pending (4001 rotation / Morning Digest).
+    const digSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, digSock);
+    await hub.attachSocket(digSock, {
+      socketId: "clean-dig-1",
+      principalId: "user-clean-dig",
+      ownerLogin: "alice",
+      nowMs: baseMs + 3000,
+    });
+    await hub.handleClientMessage(
+      digSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "dig-clean",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "digest",
+            window: "5m",
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs + 3000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "clean-dig-sup",
+        receivedAt: new Date(baseMs + 3100).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 3100,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "clean-dig-match",
+        receivedAt: new Date(baseMs + 3200).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 3200,
+    );
+    const digSubKey = subKeyFor("user-clean-dig", "dig-clean");
+    expect(readCount(digSubKey)).toEqual([{ count: 1 }]);
+    expect(readWatermark(digSubKey)).toEqual([{ last_seq: 2 }]);
+    hub.detachSocket("clean-dig-1", baseMs + 3500);
+    expect(readCount(digSubKey)).toEqual([{ count: 1 }]);
+    expect(readWatermark(digSubKey)).toEqual([{ last_seq: 2 }]);
+
+    // 3. onAlarm clears both count & watermark when an expired schedule has no pending events and no live socket.
+    sql.exec("DELETE FROM repo_hub_pending_digests WHERE interest_id = ?", digSubKey);
+    await hub.onAlarm(baseMs + 10 * 60_000);
+    expect(readCount(digSubKey)).toEqual([]);
+    expect(readWatermark(digSubKey)).toEqual([]);
+
+    // 4. ingestEvent repo revocation clears count & watermark when no live socket remains.
+    const revSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, revSock);
+    await hub.attachSocket(revSock, {
+      socketId: "clean-rev-1",
+      principalId: "user-clean-rev",
+      ownerLogin: "alice",
+      nowMs: baseMs + 11 * 60_000,
+    });
+    await hub.handleClientMessage(
+      revSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "rev-clean",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "realtime",
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs + 11 * 60_000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "clean-rev-sup",
+        receivedAt: new Date(baseMs + 11 * 60_000 + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 11 * 60_000 + 1000,
+    );
+    const revSubKey = subKeyFor("user-clean-rev", "rev-clean");
+    expect(readCount(revSubKey)).toEqual([{ count: 1 }]);
+    expect(readWatermark(revSubKey)).toEqual([{ last_seq: 4 }]);
+
+    authorized = false;
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "clean-rev-trigger",
+        receivedAt: new Date(baseMs + 11 * 60_000 + 2000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 11 * 60_000 + 2000,
+    );
+    expect(readCount(revSubKey)).toEqual([]);
+    expect(readWatermark(revSubKey)).toEqual([]);
+  });
+
+  it("cleans up suppressed counts and watermarks when a watch interest is replaced with a waitTarget via interest.add or interest.sync", async () => {
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const subKeyFor = (principalId: string, interestId: string, repo = "acme/widget") =>
+      `${encodeURIComponent(principalId)}::${encodeURIComponent(repo.toLowerCase())}::${encodeURIComponent(interestId)}`;
+
+    const replaceFrameTypes: readonly ("interest.add" | "interest.sync")[] = [
+      "interest.add",
+      "interest.sync",
+    ];
+    for (const replaceFrameType of replaceFrameTypes) {
+      const sql = new InMemoryRepoHubSqlAdapter();
+      const liveSockets: FakeSocket[] = [];
+      const alarms = new FakeAlarmScheduler();
+      const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+        nowMs: () => baseMs,
+        evaluateWaitTarget: (repo) => ({
+          status: "terminal",
+          output: {
+            verdict: "READY",
+            exitCode: 0,
+            repo,
+            target: "pr#42",
+            failingChecks: [],
+            pendingChecks: [],
+          },
+        }),
+      });
+
+      const sock = new FakeSocket();
+      liveSockets.push(sock);
+      await hub.attachSocket(sock, {
+        socketId: `wt-replace-${replaceFrameType}`,
+        principalId: "user-wt-replace",
+        ownerLogin: "alice",
+        nowMs: baseMs,
+      });
+      await hub.handleClientMessage(
+        sock,
+        JSON.stringify({
+          type: "interest.sync",
+          interests: [
+            {
+              id: "shared-id",
+              repo: "acme/widget",
+              prNumbers: [42],
+              mode: "realtime",
+              ignoreSelf: "__self__",
+            },
+          ],
+        }),
+        baseMs,
+      );
+      await hub.ingestEvent(
+        makeIncomingEvent({
+          deliveryId: `wt-sup-${replaceFrameType}`,
+          receivedAt: new Date(baseMs + 1000).toISOString(),
+          actor: "alice",
+        }),
+        baseMs + 1000,
+      );
+
+      const subKey = subKeyFor("user-wt-replace", "shared-id");
+      expect(
+        sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey),
+      ).toEqual([{ count: 1 }]);
+      expect(
+        sql.exec(
+          "SELECT last_seq FROM repo_hub_suppressed_watermarks WHERE subscription_key = ?",
+          subKey,
+        ),
+      ).toEqual([{ last_seq: 1 }]);
+
+      await hub.handleClientMessage(
+        sock,
+        JSON.stringify({
+          type: replaceFrameType,
+          interests: [
+            {
+              id: "shared-id",
+              repo: "acme/widget",
+              waitTarget: { kind: "pr_ready", prNumber: 42 },
+            },
+          ],
+        }),
+        baseMs + 2000,
+      );
+
+      expect(sock.parsedFrames().some((f) => f.type === "verdict")).toBe(true);
+      expect(
+        sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey),
+      ).toEqual([]);
+      expect(
+        sql.exec(
+          "SELECT last_seq FROM repo_hub_suppressed_watermarks WHERE subscription_key = ?",
+          subKey,
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it("reclaims wake history on orphan detach/alarm, clears stale wait checks on waitTarget-to-watch replace, and skips waitTarget sockets in broadcastDigest", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+      evaluateWaitTarget: () => ({
+        status: "pending",
+        reason: "waiting for checks",
+        pendingChecks: ["ci/test"],
+        failingChecks: [],
+        nextCheckAtMs: baseMs + 30_000,
+      }),
+    });
+
+    const subKeyFor = (principalId: string, interestId: string, repo = "acme/widget") =>
+      `${encodeURIComponent(principalId)}::${encodeURIComponent(repo.toLowerCase())}::${encodeURIComponent(interestId)}`;
+    const readWakeHistory = (subKey: string) =>
+      sql.exec(
+        "SELECT timestamps_json FROM repo_hub_wake_history WHERE subscription_key = ?",
+        subKey,
+      );
+
+    // 1. wake_history reclaimed on unscheduled detachSocket and empty orphan onAlarm, preserved while scheduled.
+    const rtSock = new FakeSocket();
+    liveSockets.push(rtSock);
+    await hub.attachSocket(rtSock, {
+      socketId: "wh-rt",
+      principalId: "user-wh-rt",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.handleClientMessage(
+      rtSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "wh-id", repo: "acme/widget", mode: "realtime" }],
+      }),
+      baseMs,
+    );
+    const rtSubKey = subKeyFor("user-wh-rt", "wh-id");
+    sql.exec(
+      "INSERT INTO repo_hub_wake_history (subscription_key, timestamps_json) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET timestamps_json = excluded.timestamps_json",
+      rtSubKey,
+      JSON.stringify([baseMs]),
+    );
+    hub.detachSocket("wh-rt", baseMs + 1000);
+    expect(readWakeHistory(rtSubKey)).toEqual([]);
+
+    const digSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, digSock);
+    await hub.attachSocket(digSock, {
+      socketId: "wh-dig",
+      principalId: "user-wh-dig",
+      ownerLogin: "alice",
+      nowMs: baseMs + 2000,
+    });
+    await hub.handleClientMessage(
+      digSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "wh-d", repo: "acme/widget", mode: "digest", window: "5m" }],
+      }),
+      baseMs + 2000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "wh-dig-ev",
+        receivedAt: new Date(baseMs + 2100).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 2100,
+    );
+    const digSubKey = subKeyFor("user-wh-dig", "wh-d");
+    sql.exec(
+      "INSERT INTO repo_hub_wake_history (subscription_key, timestamps_json) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET timestamps_json = excluded.timestamps_json",
+      digSubKey,
+      JSON.stringify([baseMs + 2000]),
+    );
+    // Still scheduled -> detach keeps wake_history.
+    hub.detachSocket("wh-dig", baseMs + 2500);
+    expect(readWakeHistory(digSubKey)).toHaveLength(1);
+    // Empty expired schedule with no live socket -> onAlarm clears wake_history.
+    sql.exec("DELETE FROM repo_hub_pending_digests WHERE interest_id = ?", digSubKey);
+    await hub.onAlarm(baseMs + 10 * 60_000);
+    expect(readWakeHistory(digSubKey)).toEqual([]);
+
+    // 2. Replacing a pending waitTarget interest with a watch interest clears repo_hub_wait_checks.
+    const replaceSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, replaceSock);
+    await hub.attachSocket(replaceSock, {
+      socketId: "wt-to-watch",
+      principalId: "user-wt-watch",
+      ownerLogin: "alice",
+      nowMs: baseMs + 11 * 60_000,
+    });
+    await hub.handleClientMessage(
+      replaceSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "flip-id",
+            repo: "acme/widget",
+            waitTarget: { kind: "pr_ready", prNumber: 42 },
+          },
+        ],
+      }),
+      baseMs + 11 * 60_000,
+    );
+    expect(sql.exec("SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks")).toEqual(
+      [{ socket_id: "wt-to-watch", interest_id: "flip-id", check_at_ms: baseMs + 30_000 }],
+    );
+    await hub.handleClientMessage(
+      replaceSock,
+      JSON.stringify({
+        type: "interest.add",
+        interests: [{ id: "flip-id", repo: "acme/widget", mode: "digest", window: "5m" }],
+      }),
+      baseMs + 11 * 60_000 + 1000,
+    );
+    expect(sql.exec("SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks")).toEqual(
+      [],
+    );
+
+    // 3. broadcastDigest does not send digest frames to a socket holding a waitTarget with the same id & repo.
+    const watchSock = new FakeSocket();
+    const waitSock = new FakeSocket();
+    liveSockets.splice(0, liveSockets.length, watchSock, waitSock);
+    const t0 = baseMs + 20 * 60_000;
+    await hub.attachSocket(watchSock, {
+      socketId: "bd-watch",
+      principalId: "user-bd",
+      ownerLogin: "alice",
+      nowMs: t0,
+    });
+    await hub.attachSocket(waitSock, {
+      socketId: "bd-wait",
+      principalId: "user-bd",
+      ownerLogin: "alice",
+      nowMs: t0,
+    });
+    await hub.handleClientMessage(
+      watchSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "same-id", repo: "acme/widget", mode: "digest", window: "5m" }],
+      }),
+      t0,
+    );
+    await hub.handleClientMessage(
+      waitSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "same-id",
+            repo: "acme/widget",
+            waitTarget: { kind: "pr_ready", prNumber: 42 },
+          },
+        ],
+      }),
+      t0,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "bd-ev-1",
+        receivedAt: new Date(t0 + 1000).toISOString(),
+        actor: "bob",
+      }),
+      t0 + 1000,
+    );
+    await hub.onAlarm(t0 + 6 * 60_000);
+    expect(watchSock.parsedFrames().filter((f) => f.type === "digest")).toHaveLength(1);
+    expect(waitSock.parsedFrames().filter((f) => f.type === "digest")).toHaveLength(0);
+  });
+
+  it("waitTarget termination, removal, and detach do not wipe an offline watch subscription's preserved state", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    let evalStatus: "pending" | "terminal" = "pending";
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+      evaluateWaitTarget: (repo) =>
+        evalStatus === "terminal"
+          ? {
+              status: "terminal",
+              output: {
+                verdict: "READY",
+                exitCode: 0,
+                repo,
+                target: "pr#42",
+                failingChecks: [],
+                pendingChecks: [],
+              },
+            }
+          : {
+              status: "pending",
+              reason: "waiting for checks",
+              pendingChecks: ["ci/test"],
+              failingChecks: [],
+              nextCheckAtMs: baseMs + 30_000,
+            },
+    });
+
+    const subKey = `${encodeURIComponent("user-iso")}::${encodeURIComponent("acme/widget")}::${encodeURIComponent("shared-id")}`;
+
+    // Watch socket buffers a digest + suppressed count + watermark + wake history, then goes offline (4001 rotation).
+    const watchSock = new FakeSocket();
+    liveSockets.push(watchSock);
+    await hub.attachSocket(watchSock, {
+      socketId: "iso-watch",
+      principalId: "user-iso",
+      ownerLogin: "alice",
+      nowMs: baseMs,
+    });
+    await hub.handleClientMessage(
+      watchSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "shared-id",
+            repo: "acme/widget",
+            prNumbers: [42],
+            mode: "digest",
+            window: "5m",
+            ignoreSelf: "__self__",
+          },
+        ],
+      }),
+      baseMs,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "iso-sup",
+        receivedAt: new Date(baseMs + 1000).toISOString(),
+        actor: "alice",
+      }),
+      baseMs + 1000,
+    );
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "iso-match",
+        receivedAt: new Date(baseMs + 2000).toISOString(),
+        actor: "bob",
+      }),
+      baseMs + 2000,
+    );
+    sql.exec(
+      "INSERT INTO repo_hub_wake_history (subscription_key, timestamps_json) VALUES (?, ?) ON CONFLICT(subscription_key) DO UPDATE SET timestamps_json = excluded.timestamps_json",
+      subKey,
+      JSON.stringify([baseMs]),
+    );
+    hub.detachSocket("iso-watch", baseMs + 3000);
+    liveSockets.splice(0, liveSockets.length);
+
+    const assertAllWatchTablesPreserved = () => {
+      expect(
+        sql.exec(
+          "SELECT payload_json FROM repo_hub_pending_digests WHERE interest_id = ? ORDER BY seq ASC",
+          subKey,
+        ),
+      ).toHaveLength(1);
+      expect(
+        sql.exec(
+          "SELECT subscription_key, due_at_ms, morning_digest, interest_json FROM repo_hub_schedules WHERE subscription_key = ?",
+          subKey,
+        ),
+      ).toHaveLength(1);
+      expect(
+        sql.exec(
+          "SELECT timestamps_json FROM repo_hub_wake_history WHERE subscription_key = ?",
+          subKey,
+        ),
+      ).toHaveLength(1);
+      expect(
+        sql.exec("SELECT count FROM repo_hub_suppressed_counts WHERE subscription_key = ?", subKey),
+      ).toEqual([{ count: 1 }]);
+      expect(
+        sql.exec(
+          "SELECT last_seq FROM repo_hub_suppressed_watermarks WHERE subscription_key = ?",
+          subKey,
+        ),
+      ).toEqual([{ last_seq: 1 }]);
+    };
+    assertAllWatchTablesPreserved();
+
+    // Another socket for the same (principalId, id, repo) removes a waitTarget, detaches a waitTarget,
+    // and terminates a waitTarget -> none of the offline watch's 5 tables may be wiped.
+    const waitSock = new FakeSocket();
+    liveSockets.push(waitSock);
+    await hub.attachSocket(waitSock, {
+      socketId: "iso-wait",
+      principalId: "user-iso",
+      ownerLogin: "alice",
+      nowMs: baseMs + 4000,
+    });
+    const waitSync = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "shared-id",
+          repo: "acme/widget",
+          waitTarget: { kind: "pr_ready", prNumber: 42 },
+        },
+      ],
+    });
+    await hub.handleClientMessage(waitSock, waitSync, baseMs + 4000);
+    await hub.handleClientMessage(
+      waitSock,
+      JSON.stringify({ type: "interest.remove", interestIds: ["shared-id"] }),
+      baseMs + 4500,
+    );
+    assertAllWatchTablesPreserved();
+
+    await hub.handleClientMessage(waitSock, waitSync, baseMs + 5000);
+    hub.detachSocket("iso-wait", baseMs + 5500);
+    assertAllWatchTablesPreserved();
+
+    evalStatus = "terminal";
+    await hub.handleClientMessage(waitSock, waitSync, baseMs + 6000);
+    expect(waitSock.parsedFrames().some((f) => f.type === "verdict")).toBe(true);
+    assertAllWatchTablesPreserved();
+  });
 });
