@@ -284,20 +284,33 @@ function randomSha() {
   return crypto.randomBytes(20).toString("hex");
 }
 
-function sendResponse(res, status, contentType, body, includeCsp = false, extraHeaders = {}) {
+function sendResponse(
+  res,
+  status,
+  contentType,
+  body,
+  includeCsp = false,
+  extraHeaders = {},
+  method = "GET",
+) {
   const headers = {
     ...SECURITY_HEADERS,
     "Content-Type": contentType,
+    "Content-Length": String(Buffer.byteLength(body, "utf8")),
     ...extraHeaders,
   };
   if (includeCsp) {
     headers["Content-Security-Policy"] = CSP_HEADER;
   }
   res.writeHead(status, headers);
+  if (method === "HEAD") {
+    res.end();
+    return;
+  }
   res.end(body);
 }
 
-function sendJson(res, status, payload, extraHeaders = {}) {
+function sendJson(res, status, payload, extraHeaders = {}, method = "GET") {
   sendResponse(
     res,
     status,
@@ -305,6 +318,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
     JSON.stringify(payload),
     false,
     extraHeaders,
+    method,
   );
 }
 
@@ -1645,19 +1659,19 @@ function requireJsonContentType(req) {
 
 function createMockServer(state) {
   const server = http.createServer(async (req, res) => {
+    const method = (req.method || "GET").toUpperCase();
     try {
       if (!isAllowedHostHeader(req, state.mockPort)) {
-        sendJson(res, 403, { error: "forbidden_host" });
+        sendJson(res, 403, { error: "forbidden_host" }, {}, method);
         return;
       }
 
       const parsedUrl = new URL(req.url || "/", `http://127.0.0.1:${state.mockPort}`);
       const pathname = parsedUrl.pathname;
-      const method = (req.method || "GET").toUpperCase();
 
       if (pathname.startsWith("/_sim/") || pathname.startsWith("/login/")) {
         if (!isAllowedSecFetchSite(req)) {
-          sendJson(res, 403, { error: "forbidden_fetch_site" });
+          sendJson(res, 403, { error: "forbidden_fetch_site" }, {}, method);
           return;
         }
       }
@@ -1670,12 +1684,14 @@ function createMockServer(state) {
           pathname === "/login/oauth/access_token")
       ) {
         if (!isAllowedOriginHeader(req, state.mockPort)) {
-          sendJson(res, 403, { error: "forbidden_origin" });
+          sendJson(res, 403, { error: "forbidden_origin" }, {}, method);
           return;
         }
       }
 
-      if (method === "GET" && pathname === "/") {
+      const isReadMethod = method === "GET" || method === "HEAD";
+
+      if (isReadMethod && pathname === "/") {
         const html = buildDashboardHtml({
           mockPort: state.mockPort,
           gatewayPort: state.gatewayPort,
@@ -1684,21 +1700,21 @@ function createMockServer(state) {
           defaultPrNumber: state.defaultPrNumber,
           defaultHeadSha: state.headSha,
         });
-        sendResponse(res, 200, "text/html; charset=utf-8", html, true);
+        sendResponse(res, 200, "text/html; charset=utf-8", html, true, {}, method);
         return;
       }
 
-      if (method === "GET" && pathname === "/playground.css") {
-        sendResponse(res, 200, "text/css; charset=utf-8", PLAYGROUND_CSS, true);
+      if (isReadMethod && pathname === "/playground.css") {
+        sendResponse(res, 200, "text/css; charset=utf-8", PLAYGROUND_CSS, true, {}, method);
         return;
       }
 
-      if (method === "GET" && pathname === "/playground.js") {
-        sendResponse(res, 200, "application/javascript; charset=utf-8", PLAYGROUND_JS, true);
+      if (isReadMethod && pathname === "/playground.js") {
+        sendResponse(res, 200, "application/javascript; charset=utf-8", PLAYGROUND_JS, true, {}, method);
         return;
       }
 
-      if (method === "GET" && pathname === "/login/device") {
+      if (isReadMethod && pathname === "/login/device") {
         res.writeHead(302, { ...SECURITY_HEADERS, Location: "/" });
         res.end();
         return;
@@ -1804,20 +1820,20 @@ function createMockServer(state) {
         return;
       }
 
-      if (method === "GET" && pathname === "/user") {
+      if (isReadMethod && pathname === "/user") {
         const user = getAuthenticatedMockUser(req, state);
         if (!user) {
-          sendJson(res, 401, { message: "Bad credentials" });
+          sendJson(res, 401, { message: "Bad credentials" }, {}, method);
           return;
         }
-        sendJson(res, 200, { id: user.id, login: user.login });
+        sendJson(res, 200, { id: user.id, login: user.login }, {}, method);
         return;
       }
 
-      if (method === "GET" && pathname === "/user/installations") {
+      if (isReadMethod && pathname === "/user/installations") {
         const user = getAuthenticatedMockUser(req, state);
         if (!user) {
-          sendJson(res, 401, { message: "Bad credentials" });
+          sendJson(res, 401, { message: "Bad credentials" }, {}, method);
           return;
         }
         const allInstallations = [
@@ -1844,20 +1860,21 @@ function createMockServer(state) {
             installations: pageItems,
           },
           nextLink !== undefined ? { Link: nextLink } : {},
+          method,
         );
         return;
       }
 
       const instReposMatch = /^\/user\/installations\/(\d+)\/repositories$/.exec(pathname);
-      if (method === "GET" && instReposMatch !== null) {
+      if (isReadMethod && instReposMatch !== null) {
         const user = getAuthenticatedMockUser(req, state);
         if (!user) {
-          sendJson(res, 401, { message: "Bad credentials" });
+          sendJson(res, 401, { message: "Bad credentials" }, {}, method);
           return;
         }
         const instId = Number(instReposMatch[1]);
         if (instId !== user.installationId) {
-          sendJson(res, 404, { message: "Not Found" });
+          sendJson(res, 404, { message: "Not Found" }, {}, method);
           return;
         }
         const allRepositories = Array.from(state.repos).map((fullName, idx) => ({
@@ -1882,11 +1899,12 @@ function createMockServer(state) {
             repositories: pageItems,
           },
           nextLink !== undefined ? { Link: nextLink } : {},
+          method,
         );
         return;
       }
 
-      if (method === "GET" && pathname === "/_sim/state") {
+      if (isReadMethod && pathname === "/_sim/state") {
         const deviceCodes = Array.from(state.deviceSessions.values()).map((session) => ({
           userCode: session.userCode,
           status: session.status,
@@ -1894,20 +1912,26 @@ function createMockServer(state) {
           pollCount: session.pollCount,
           createdAt: session.createdAt,
         }));
-        sendJson(res, 200, {
-          config: {
-            autoApprove: state.autoApprove,
-            gatewayPort: state.gatewayPort,
-            sitePort: state.sitePort,
-            mockPort: state.mockPort,
-            defaultRepo: state.defaultRepo,
-            defaultPrNumber: state.defaultPrNumber,
-            headSha: state.headSha,
-            repos: Array.from(state.repos),
+        sendJson(
+          res,
+          200,
+          {
+            config: {
+              autoApprove: state.autoApprove,
+              gatewayPort: state.gatewayPort,
+              sitePort: state.sitePort,
+              mockPort: state.mockPort,
+              defaultRepo: state.defaultRepo,
+              defaultPrNumber: state.defaultPrNumber,
+              headSha: state.headSha,
+              repos: Array.from(state.repos),
+            },
+            deviceCodes: deviceCodes.reverse(),
+            deliveries: state.deliveries,
           },
-          deviceCodes: deviceCodes.reverse(),
-          deliveries: state.deliveries,
-        });
+          {},
+          method,
+        );
         return;
       }
 
@@ -1968,7 +1992,7 @@ function createMockServer(state) {
         return;
       }
 
-      sendJson(res, 404, { error: "not_found" });
+      sendJson(res, 404, { error: "not_found" }, {}, method);
     } catch (err) {
       const status =
         typeof err === "object" && err !== null && typeof err.statusCode === "number"
@@ -1976,11 +2000,11 @@ function createMockServer(state) {
           : 500;
       const message = err instanceof Error ? err.message : "Internal server error";
       if (status === 413) {
-        sendJson(res, 413, { error: message }, { Connection: "close" });
+        sendJson(res, 413, { error: message }, { Connection: "close" }, method);
         req.socket.destroy();
         return;
       }
-      sendJson(res, status, { error: message });
+      sendJson(res, status, { error: message }, {}, method);
     }
   });
 
@@ -2154,6 +2178,26 @@ async function runSmokeTest(state) {
   assertOk(jsRes.status === 200, `GET /playground.js returned ${jsRes.status}`);
   const cssRes = await loopbackRequest({ port: state.mockPort, path: "/playground.css" });
   assertOk(cssRes.status === 200, `GET /playground.css returned ${cssRes.status}`);
+
+  for (const headPath of ["/", "/playground.js"]) {
+    const headRes = await loopbackRequest({
+      port: state.mockPort,
+      path: headPath,
+      method: "HEAD",
+    });
+    assertOk(headRes.status === 200, `HEAD ${headPath} returned ${headRes.status}`);
+    assertOk(
+      typeof headRes.headers["content-security-policy"] === "string" &&
+        headRes.headers["content-security-policy"].includes("script-src 'self'"),
+      `HEAD ${headPath} missing strict CSP header`,
+    );
+    const contentLength = Number(headRes.headers["content-length"]);
+    assertOk(
+      Number.isInteger(contentLength) && contentLength > 0,
+      `HEAD ${headPath} expected positive Content-Length, got ${String(headRes.headers["content-length"])}`,
+    );
+    assertOk(headRes.body === "", `HEAD ${headPath} expected empty body`);
+  }
 
   const badHostRes = await loopbackRequest({
     port: state.mockPort,

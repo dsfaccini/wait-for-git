@@ -1246,6 +1246,8 @@ pub enum GatewayServerFrame {
         cursor: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interest_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed_count: Option<u64>,
         event: Box<WfgEvent>,
     },
     #[serde(rename = "verdict", rename_all = "camelCase")]
@@ -1754,5 +1756,53 @@ mod tests {
         assert_eq!(invalid.as_u8(), 2);
         let encoded = serde_json::to_value(forbidden).expect("serialize");
         assert_eq!(encoded, serde_json::json!(6));
+    }
+
+    #[test]
+    fn gateway_event_frame_suppressed_count_roundtrip() {
+        let evt = WfgEvent {
+            seq: 1,
+            delivery_id: "d-1".to_owned(),
+            repo: "owner/repo".to_owned(),
+            event: "check_run".to_owned(),
+            action: Some("completed".to_owned()),
+            received_at: "2026-12-26T00:00:00Z".to_owned(),
+            pr_numbers: vec![42],
+            head_sha: Some("abc123".to_owned()),
+            run_id: Some(1),
+            run_attempt: Some(1),
+            actor: Some("octocat".to_owned()),
+            actor_is_bot: false,
+            state: Some("completed".to_owned()),
+            conclusion: Some("success".to_owned()),
+            context: Some("ci/build".to_owned()),
+            label: None,
+            marker: None,
+            url: None,
+        };
+
+        let none_frame = GatewayServerFrame::Event {
+            cursor: Some("seq_1".to_owned()),
+            interest_id: Some("w1".to_owned()),
+            suppressed_count: None,
+            event: Box::new(evt.clone()),
+        };
+        let none_wire = serde_json::to_value(&none_frame).expect("serialize None frame");
+        assert!(none_wire.get("suppressedCount").is_none());
+        let none_decoded: GatewayServerFrame =
+            serde_json::from_value(none_wire).expect("deserialize None frame");
+        assert_eq!(none_decoded, none_frame);
+
+        let some_frame = GatewayServerFrame::Event {
+            cursor: Some("seq_1".to_owned()),
+            interest_id: Some("w1".to_owned()),
+            suppressed_count: Some(3),
+            event: Box::new(evt),
+        };
+        let some_wire = serde_json::to_value(&some_frame).expect("serialize Some frame");
+        assert_eq!(some_wire["suppressedCount"], 3);
+        let some_decoded: GatewayServerFrame =
+            serde_json::from_value(some_wire).expect("deserialize Some frame");
+        assert_eq!(some_decoded, some_frame);
     }
 }
