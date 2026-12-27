@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,8 @@ use wfg_proto::parse::{MAX_TIMEOUT_SECS, format_cursor, parse_cursor};
 use wfg_proto::{
     CiUntil, ExitCode, GatewayClientFrame, GatewayServerFrame, IssueEventMode, MAX_IPC_FRAME_BYTES,
     MuxRequest, MuxResponse, PrMode, SubscriptionSpec, Verdict, VerdictOutput, WaitSpec,
-    WaitTarget, WfgEvent, WireInterest, WireWaitTarget, read_ipc_frame, write_ipc_frame,
+    WaitTarget, WfgEvent, WireInterest, WireWaitTarget, encode_ipc_frame, read_ipc_frame,
+    write_ipc_frame,
 };
 
 use crate::MuxError;
@@ -33,7 +35,12 @@ pub const SILENT_PEER_DROP_SECS: u64 = 75;
 pub const DEFAULT_DEDUP_CAPACITY: usize = 4096;
 pub const DEFAULT_MAX_WAITERS: usize = 256;
 pub const DEFAULT_MAX_BUFFERED_EVENTS: usize = 4096;
+pub const DEFAULT_CLIENT_READ_TIMEOUT_SECS: u64 = 5;
 const ROTATION_OVERLAP_MS: u64 = 150;
+const MAX_CLIENT_WRITE_BUF_BYTES: usize = MAX_IPC_FRAME_BYTES * 8;
+const MAX_ACCEPTS_PER_TICK: usize = 64;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const SHUTDOWN_DRAIN_DURATION: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct MuxConfig {
@@ -47,6 +54,7 @@ pub struct MuxConfig {
     pub reconnect_backoff_max: Duration,
     pub max_waiters: usize,
     pub max_buffered_events: usize,
+    pub client_read_timeout: Duration,
 }
 
 impl Default for MuxConfig {
@@ -62,6 +70,168 @@ impl Default for MuxConfig {
             reconnect_backoff_max: Duration::from_secs(10),
             max_waiters: DEFAULT_MAX_WAITERS,
             max_buffered_events: DEFAULT_MAX_BUFFERED_EVENTS,
+            client_read_timeout: Duration::from_secs(DEFAULT_CLIENT_READ_TIMEOUT_SECS),
+        }
+    }
+}
+
+enum OutboundItem {
+    Response(MuxResponse),
+    Close,
+}
+
+type OutboundQueue = Arc<Mutex<VecDeque<(u64, OutboundItem)>>>;
+
+struct WakeupPipe {
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+}
+
+impl WakeupPipe {
+    #[cfg(target_os = "linux")]
+    fn new() -> Result<Self, MuxError> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            return Err(MuxError::Io(format!(
+                "pipe2: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok(Self { read_fd, write_fd })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new() -> Result<Self, MuxError> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(MuxError::Io(format!(
+                "pipe: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // Wrap both ends immediately so any subsequent error closes both FDs via Drop.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_cloexec_and_nonblocking(read_fd.as_raw_fd())?;
+        set_cloexec_and_nonblocking(write_fd.as_raw_fd())?;
+        Ok(Self { read_fd, write_fd })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    fn notify(&self) {
+        let byte: [u8; 1] = [1];
+        loop {
+            let rc = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            if rc >= 0 {
+                return;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe => return,
+                _ => return,
+            }
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let rc =
+                unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                continue;
+            }
+            if rc == 0 {
+                return;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return,
+                _ => return,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_cloexec_and_nonblocking(fd: RawFd) -> Result<(), MuxError> {
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(MuxError::Io(format!(
+            "fcntl(F_GETFD): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(MuxError::Io(format!(
+            "fcntl(F_SETFD): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl_flags < 0 {
+        return Err(MuxError::Io(format!(
+            "fcntl(F_GETFL): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return Err(MuxError::Io(format!(
+            "fcntl(F_SETFL): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+enum ReplyChannel {
+    Direct(Sender<MuxResponse>),
+    Daemon {
+        client_id: u64,
+        queue: OutboundQueue,
+        wakeup: Arc<WakeupPipe>,
+    },
+}
+
+impl ReplyChannel {
+    fn send(&self, resp: MuxResponse) {
+        match self {
+            Self::Direct(tx) => {
+                let _ = tx.send(resp);
+            }
+            Self::Daemon {
+                client_id,
+                queue,
+                wakeup,
+            } => {
+                {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push_back((*client_id, OutboundItem::Response(resp)));
+                }
+                wakeup.notify();
+            }
+        }
+    }
+}
+
+impl Drop for ReplyChannel {
+    fn drop(&mut self) {
+        if let Self::Daemon {
+            client_id,
+            queue,
+            wakeup,
+        } = self
+        {
+            {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push_back((*client_id, OutboundItem::Close));
+            }
+            wakeup.notify();
         }
     }
 }
@@ -107,7 +277,7 @@ struct WaiterState {
     batch_start_cursor: Option<String>,
     latest_seq: Option<u64>,
     dedup: BoundedDedup,
-    tx: Sender<MuxResponse>,
+    tx: ReplyChannel,
     deadline: Option<Instant>,
     settle_duration: Option<Duration>,
     window_duration: Option<Duration>,
@@ -185,13 +355,13 @@ enum EngineCommand {
         waiter_id: String,
         subscription: SubscriptionSpec,
         since: Option<String>,
-        reply: Sender<MuxResponse>,
+        reply: ReplyChannel,
     },
     Unsubscribe {
         waiter_id: String,
     },
     Status {
-        reply: Sender<MuxResponse>,
+        reply: ReplyChannel,
     },
     Shutdown,
 }
@@ -307,10 +477,10 @@ impl MuxEngine {
         id: String,
         subscription: SubscriptionSpec,
         since: Option<String>,
-        tx: Sender<MuxResponse>,
+        tx: ReplyChannel,
     ) {
         if self.waiters.len() >= self.config.max_waiters {
-            let _ = tx.send(MuxResponse::Error {
+            tx.send(MuxResponse::Error {
                 code: ExitCode::Unavailable.as_u8(),
                 message: "multiplexer reached maximum concurrent waiter limit".to_owned(),
             });
@@ -319,7 +489,7 @@ impl MuxEngine {
         if let Some(secs) = subscription.timeout_secs()
             && (secs == 0 || secs > MAX_TIMEOUT_SECS)
         {
-            let _ = tx.send(MuxResponse::Error {
+            tx.send(MuxResponse::Error {
                 code: ExitCode::UsageError.as_u8(),
                 message: format!(
                     "timeout {secs}s out of range (expected 1s..={MAX_TIMEOUT_SECS}s)"
@@ -592,7 +762,7 @@ impl MuxEngine {
             }
             if !waiter.collected_events.is_empty() {
                 if let Some(resp) = waiter.flush_collected_events() {
-                    let _ = waiter.tx.send(resp);
+                    waiter.tx.send(resp);
                 }
                 if waiter.streaming && !fatal_no_retry {
                     keep.push(waiter);
@@ -607,7 +777,7 @@ impl MuxEngine {
                     target,
                     Some(err.to_string()),
                 );
-                let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
+                waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
             } else {
                 keep.push(waiter);
             }
@@ -675,9 +845,9 @@ impl MuxEngine {
                         if !waiter.collected_events.is_empty()
                             && let Some(resp) = waiter.flush_collected_events()
                         {
-                            let _ = waiter.tx.send(resp);
+                            waiter.tx.send(resp);
                         } else {
-                            let _ = waiter.tx.send(MuxResponse::Error {
+                            waiter.tx.send(MuxResponse::Error {
                                 code: code.as_u8(),
                                 message: message.clone(),
                             });
@@ -715,7 +885,7 @@ impl MuxEngine {
                         }
                     };
                     if matches {
-                        let _ = waiter.tx.send(MuxResponse::Verdict(verdict.clone()));
+                        waiter.tx.send(MuxResponse::Verdict(verdict.clone()));
                     } else {
                         keep.push(waiter);
                     }
@@ -760,7 +930,7 @@ impl MuxEngine {
                         } else {
                             digest.clone()
                         };
-                        let _ = waiter.tx.send(MuxResponse::Digest(out_digest));
+                        waiter.tx.send(MuxResponse::Digest(out_digest));
                         if waiter.streaming {
                             keep.push(waiter);
                         }
@@ -808,7 +978,7 @@ impl MuxEngine {
                     match &waiter.subscription {
                         SubscriptionSpec::Wait(spec) => {
                             if let Some(verdict) = evaluate_wait_event(spec, &evt) {
-                                let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(verdict)));
+                                waiter.tx.send(MuxResponse::Verdict(Box::new(verdict)));
                             } else {
                                 keep.push(waiter);
                             }
@@ -847,7 +1017,7 @@ impl MuxEngine {
                                 || waiter.settle_duration.is_some_and(|d| d == Duration::ZERO);
                             if immediate {
                                 if let Some(resp) = waiter.flush_collected_events() {
-                                    let _ = waiter.tx.send(resp);
+                                    waiter.tx.send(resp);
                                 }
                                 if waiter.streaming {
                                     keep.push(waiter);
@@ -879,7 +1049,7 @@ impl MuxEngine {
                 && now.duration_since(last_match) >= settle
             {
                 if let Some(resp) = waiter.flush_collected_events() {
-                    let _ = waiter.tx.send(resp);
+                    waiter.tx.send(resp);
                 }
                 if waiter.streaming {
                     keep.push(waiter);
@@ -895,7 +1065,7 @@ impl MuxEngine {
             {
                 if !waiter.collected_events.is_empty() {
                     if let Some(resp) = waiter.flush_collected_events() {
-                        let _ = waiter.tx.send(resp);
+                        waiter.tx.send(resp);
                     }
                     if waiter.streaming {
                         keep.push(waiter);
@@ -914,7 +1084,7 @@ impl MuxEngine {
             {
                 if !waiter.collected_events.is_empty() {
                     if let Some(resp) = waiter.flush_collected_events() {
-                        let _ = waiter.tx.send(resp);
+                        waiter.tx.send(resp);
                     }
                 } else {
                     let target = waiter.target_label();
@@ -924,7 +1094,7 @@ impl MuxEngine {
                         target,
                         Some("deadline reached".to_owned()),
                     );
-                    let _ = waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
+                    waiter.tx.send(MuxResponse::Verdict(Box::new(out)));
                 }
                 affected.insert(owner);
                 continue;
@@ -1122,10 +1292,10 @@ impl MuxEngine {
         for mut waiter in self.waiters.drain(..) {
             if !waiter.collected_events.is_empty() {
                 if let Some(resp) = waiter.flush_collected_events() {
-                    let _ = waiter.tx.send(resp);
+                    waiter.tx.send(resp);
                 }
             } else {
-                let _ = waiter.tx.send(MuxResponse::ShuttingDown);
+                waiter.tx.send(MuxResponse::ShuttingDown);
             }
         }
     }
@@ -1150,7 +1320,7 @@ pub fn run_direct_subscription_with_callback<F: FnMut(MuxResponse)>(
         std::process::id(),
         NEXT_DIRECT_WAITER_ID.fetch_add(1, Ordering::Relaxed)
     );
-    engine.add_waiter(waiter_id, subscription, since, tx);
+    engine.add_waiter(waiter_id, subscription, since, ReplyChannel::Direct(tx));
 
     let mut last_exit: Option<ExitCode> = None;
 
@@ -1216,8 +1386,10 @@ pub struct MuxDaemon {
     sock_ino: u64,
     _lock_guard: SocketLockGuard,
     shutdown_flag: Arc<AtomicBool>,
+    cmd_tx: Sender<EngineCommand>,
+    wakeup: Arc<WakeupPipe>,
     engine_handle: Option<thread::JoinHandle<MuxStats>>,
-    accept_handle: Option<thread::JoinHandle<()>>,
+    io_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MuxDaemon {
@@ -1245,11 +1417,24 @@ impl MuxDaemon {
             unlink_if_same_socket(&socket_path, sock_dev, sock_ino);
             return Err(MuxError::Io(format!("set_nonblocking: {e}")));
         }
+        let wakeup = match WakeupPipe::new() {
+            Ok(p) => Arc::new(p),
+            Err(err) => {
+                unlink_if_same_socket(&socket_path, sock_dev, sock_ino);
+                return Err(err);
+            }
+        };
 
+        let outbound_queue: OutboundQueue = Arc::new(Mutex::new(VecDeque::new()));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let engine_finished = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx): (Sender<EngineCommand>, Receiver<EngineCommand>) = mpsc::channel();
+        let max_clients = config.max_waiters.saturating_mul(2);
+        let client_read_timeout = config.client_read_timeout;
 
         let eng_shutdown = Arc::clone(&shutdown_flag);
+        let eng_finished = Arc::clone(&engine_finished);
+        let eng_wakeup = Arc::clone(&wakeup);
         let eng_sock_str = socket_path.display().to_string();
         let engine_handle = thread::spawn(move || {
             let mut engine = MuxEngine::new(config, connector, eng_sock_str);
@@ -1260,83 +1445,52 @@ impl MuxDaemon {
                     break;
                 }
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        EngineCommand::Subscribe {
-                            waiter_id,
-                            subscription,
-                            since,
-                            reply,
-                        } => {
-                            engine.add_waiter(waiter_id, subscription, since, reply);
-                        }
-                        EngineCommand::Unsubscribe { waiter_id } => {
-                            engine.remove_waiter(&waiter_id);
-                        }
-                        EngineCommand::Status { reply } => {
-                            let s = engine.stats();
-                            let _ = reply.send(MuxResponse::Status {
-                                pid: std::process::id(),
-                                uptime_secs: s.uptime_secs,
-                                active_waiters: s.active_waiters,
-                                primary_connected: s.primary_connected,
-                                rotation_count: s.rotation_count,
-                                reconnect_count: s.reconnect_count,
-                                socket_path: engine.socket_path.clone(),
-                            });
-                        }
-                        EngineCommand::Shutdown => {
-                            eng_shutdown.store(true, Ordering::SeqCst);
-                        }
-                    }
+                    handle_engine_command(cmd, &mut engine, &eng_shutdown);
                 }
                 if eng_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 engine.step_io();
                 engine.tick_timers();
-                if engine.waiters.is_empty() {
-                    thread::sleep(Duration::from_millis(15));
+                if engine.waiters.is_empty() && !eng_shutdown.load(Ordering::SeqCst) {
+                    match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(cmd) => {
+                            handle_engine_command(cmd, &mut engine, &eng_shutdown);
+                            while let Ok(extra) = cmd_rx.try_recv() {
+                                handle_engine_command(extra, &mut engine, &eng_shutdown);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             }
             engine.shutdown();
+            eng_shutdown.store(true, Ordering::SeqCst);
+            eng_finished.store(true, Ordering::SeqCst);
+            eng_wakeup.notify();
             engine.stats()
         });
 
-        let acc_shutdown = Arc::clone(&shutdown_flag);
-        let acc_started = Instant::now();
-        let max_clients = DEFAULT_MAX_WAITERS.saturating_mul(2);
-        let accept_handle = thread::spawn(move || {
-            let mut client_handles: Vec<thread::JoinHandle<()>> = Vec::new();
-            let mut next_id: u64 = 1;
-            while !acc_shutdown.load(Ordering::SeqCst)
-                && !external_shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst))
-            {
-                client_handles.retain(|h| !h.is_finished());
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if verify_peer_uid(&stream).is_err() {
-                            continue;
-                        }
-                        if client_handles.len() >= max_clients {
-                            continue;
-                        }
-                        let waiter_id = format!("w{next_id}");
-                        next_id += 1;
-                        let tx = cmd_tx.clone();
-                        let sf = Arc::clone(&acc_shutdown);
-                        client_handles.push(thread::spawn(move || {
-                            handle_client_connection(waiter_id, stream, tx, sf, acc_started);
-                        }));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => break,
-                }
-            }
-            for h in client_handles {
-                let _ = h.join();
-            }
+        let io_shutdown = Arc::clone(&shutdown_flag);
+        let io_engine_finished = Arc::clone(&engine_finished);
+        let io_wakeup = Arc::clone(&wakeup);
+        let io_queue = Arc::clone(&outbound_queue);
+        let io_cmd_tx = cmd_tx.clone();
+        let io_started = Instant::now();
+        let io_handle = thread::spawn(move || {
+            run_poll_io_loop(
+                listener,
+                io_cmd_tx,
+                io_queue,
+                io_wakeup,
+                io_shutdown,
+                io_engine_finished,
+                external_shutdown,
+                io_started,
+                max_clients,
+                client_read_timeout,
+            );
         });
 
         Ok(Self {
@@ -1345,8 +1499,10 @@ impl MuxDaemon {
             sock_ino,
             _lock_guard: lock_guard,
             shutdown_flag,
+            cmd_tx,
+            wakeup,
             engine_handle: Some(engine_handle),
-            accept_handle: Some(accept_handle),
+            io_handle: Some(io_handle),
         })
     }
 
@@ -1357,8 +1513,11 @@ impl MuxDaemon {
 
     pub fn stop(mut self) -> Option<MuxStats> {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
+        self.wakeup.notify();
         let stats = self.engine_handle.take().and_then(|h| h.join().ok());
-        if let Some(h) = self.accept_handle.take() {
+        self.wakeup.notify();
+        if let Some(h) = self.io_handle.take() {
             let _ = h.join();
         }
         unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
@@ -1368,7 +1527,8 @@ impl MuxDaemon {
     pub fn wait(mut self) -> Option<MuxStats> {
         let stats = self.engine_handle.take().and_then(|h| h.join().ok());
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept_handle.take() {
+        self.wakeup.notify();
+        if let Some(h) = self.io_handle.take() {
             let _ = h.join();
         }
         unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
@@ -1379,153 +1539,747 @@ impl MuxDaemon {
 impl Drop for MuxDaemon {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
+        self.wakeup.notify();
         if let Some(h) = self.engine_handle.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.accept_handle.take() {
+        self.wakeup.notify();
+        if let Some(h) = self.io_handle.take() {
             let _ = h.join();
         }
         unlink_if_same_socket(&self.socket_path, self.sock_dev, self.sock_ino);
     }
 }
 
-fn handle_client_connection(
-    waiter_id: String,
-    mut stream: UnixStream,
-    cmd_tx: Sender<EngineCommand>,
-    shutdown_flag: Arc<AtomicBool>,
-    started_at: Instant,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let reader_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(reader_stream);
-    let req = match read_ipc_frame::<MuxRequest, _>(&mut reader, MAX_IPC_FRAME_BYTES) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(err) => {
-            let _ = write_ipc_frame(
-                &mut stream,
-                &MuxResponse::Error {
-                    code: ExitCode::UsageError.as_u8(),
-                    message: err.to_string(),
-                },
-                MAX_IPC_FRAME_BYTES,
-            );
-            return;
-        }
-    };
-
-    match req {
-        MuxRequest::Ping => {
-            let _ = write_ipc_frame(
-                &mut stream,
-                &MuxResponse::Pong {
-                    pid: std::process::id(),
-                    uptime_secs: started_at.elapsed().as_secs(),
-                },
-                MAX_IPC_FRAME_BYTES,
-            );
-        }
-        MuxRequest::Status => {
-            let (tx, rx) = mpsc::channel();
-            if cmd_tx.send(EngineCommand::Status { reply: tx }).is_ok()
-                && let Ok(resp) = rx.recv_timeout(Duration::from_secs(2))
-            {
-                let _ = write_ipc_frame(&mut stream, &resp, MAX_IPC_FRAME_BYTES);
-            }
-        }
-        MuxRequest::Shutdown => {
-            shutdown_flag.store(true, Ordering::SeqCst);
-            let _ = cmd_tx.send(EngineCommand::Shutdown);
-            let _ = write_ipc_frame(&mut stream, &MuxResponse::ShuttingDown, MAX_IPC_FRAME_BYTES);
-        }
-        MuxRequest::Subscribe {
+fn handle_engine_command(cmd: EngineCommand, engine: &mut MuxEngine, eng_shutdown: &AtomicBool) {
+    match cmd {
+        EngineCommand::Subscribe {
+            waiter_id,
             subscription,
             since,
+            reply,
         } => {
-            let is_streaming = matches!(
-                &subscription,
-                SubscriptionSpec::Watch(w) if !w.exit_on_batch
-            );
-            let (tx, rx) = mpsc::channel();
-            if cmd_tx
-                .send(EngineCommand::Subscribe {
-                    waiter_id: waiter_id.clone(),
-                    subscription,
-                    since,
-                    reply: tx,
-                })
-                .is_err()
-            {
-                let _ = write_ipc_frame(
-                    &mut stream,
-                    &MuxResponse::Error {
-                        code: ExitCode::Unavailable.as_u8(),
-                        message: "multiplexer shutting down".to_owned(),
-                    },
-                    MAX_IPC_FRAME_BYTES,
-                );
-                return;
-            }
-
-            // Use a non-blocking clone to detect client EOF/disconnect immediately.
-            let peer_check = stream.try_clone().ok();
-            if let Some(ref ps) = peer_check {
-                let _ = ps.set_nonblocking(true);
-            }
-
-            loop {
-                if shutdown_flag.load(Ordering::SeqCst) {
-                    let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
-                    break;
-                }
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(resp) => {
-                        let keep_open = is_streaming && matches!(resp, MuxResponse::Digest(_));
-                        if write_ipc_frame(&mut stream, &resp, MAX_IPC_FRAME_BYTES).is_err() {
-                            let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
-                            break;
-                        }
-                        if !keep_open {
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(ref ps) = peer_check
-                            && peer_disconnected(ps)
-                        {
-                            let _ = cmd_tx.send(EngineCommand::Unsubscribe { waiter_id });
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
+            engine.add_waiter(waiter_id, subscription, since, reply);
+        }
+        EngineCommand::Unsubscribe { waiter_id } => {
+            engine.remove_waiter(&waiter_id);
+        }
+        EngineCommand::Status { reply } => {
+            let s = engine.stats();
+            reply.send(MuxResponse::Status {
+                pid: std::process::id(),
+                uptime_secs: s.uptime_secs,
+                active_waiters: s.active_waiters,
+                primary_connected: s.primary_connected,
+                rotation_count: s.rotation_count,
+                reconnect_count: s.reconnect_count,
+                socket_path: engine.socket_path.clone(),
+            });
+        }
+        EngineCommand::Shutdown => {
+            eng_shutdown.store(true, Ordering::SeqCst);
         }
     }
 }
 
-fn peer_disconnected(stream: &UnixStream) -> bool {
-    let mut buf = [0u8; 1];
-    let rc = unsafe {
-        libc::recv(
-            std::os::fd::AsRawFd::as_raw_fd(stream),
-            buf.as_mut_ptr().cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+enum ClientPhase {
+    ReadingRequest {
+        buf: Vec<u8>,
+        deadline: Option<Instant>,
+    },
+    Active {
+        subscribed: bool,
+        is_streaming: bool,
+    },
+    Closing,
+}
+
+struct ClientConn {
+    waiter_id: String,
+    stream: UnixStream,
+    phase: ClientPhase,
+    write_buf: VecDeque<u8>,
+    write_deadline: Option<Instant>,
+    close_after_flush: bool,
+}
+
+impl ClientConn {
+    fn is_subscribed(&self) -> bool {
+        matches!(
+            self.phase,
+            ClientPhase::Active {
+                subscribed: true,
+                ..
+            }
         )
+    }
+
+    fn is_streaming(&self) -> bool {
+        matches!(
+            self.phase,
+            ClientPhase::Active {
+                is_streaming: true,
+                ..
+            }
+        )
+    }
+
+    fn enqueue_response(&mut self, resp: &MuxResponse, write_timeout: Duration) -> bool {
+        let Ok(bytes) = encode_ipc_frame(resp, MAX_IPC_FRAME_BYTES) else {
+            return false;
+        };
+        if self.write_buf.len().saturating_add(bytes.len()) > MAX_CLIENT_WRITE_BUF_BYTES {
+            return false;
+        }
+        let was_empty = self.write_buf.is_empty();
+        self.write_buf.extend(bytes);
+        if was_empty {
+            self.write_deadline = Instant::now().checked_add(write_timeout);
+        }
+        if !(self.is_streaming() && matches!(resp, MuxResponse::Digest(_))) {
+            self.close_after_flush = true;
+            self.phase = ClientPhase::Closing;
+        }
+        true
+    }
+
+    fn try_flush(&mut self, write_timeout: Duration) -> FlushOutcome {
+        while !self.write_buf.is_empty() {
+            let (first, second) = self.write_buf.as_slices();
+            let slice = if !first.is_empty() { first } else { second };
+            match self.stream.write(slice) {
+                Ok(0) => return FlushOutcome::Error,
+                Ok(n) => {
+                    self.write_buf.drain(..n);
+                    if self.write_buf.is_empty() {
+                        self.write_deadline = None;
+                    } else if n > 0 {
+                        self.write_deadline = Instant::now().checked_add(write_timeout);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return FlushOutcome::Pending,
+                Err(_) => return FlushOutcome::Error,
+            }
+        }
+        self.write_deadline = None;
+        if self.close_after_flush {
+            FlushOutcome::DoneClose
+        } else {
+            FlushOutcome::Pending
+        }
+    }
+}
+
+enum FlushOutcome {
+    Pending,
+    DoneClose,
+    Error,
+}
+
+enum ReadRequestOutcome {
+    Incomplete,
+    Complete(Vec<u8>),
+    TooLarge,
+    EofEmpty,
+    Error,
+}
+
+fn read_request_nonblocking(stream: &mut UnixStream, buf: &mut Vec<u8>) -> ReadRequestOutcome {
+    let mut stack = [0u8; 4096];
+    let limit = MAX_IPC_FRAME_BYTES.saturating_add(1);
+    loop {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            return ReadRequestOutcome::TooLarge;
+        }
+        let to_read = stack.len().min(remaining);
+        match stream.read(&mut stack[..to_read]) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return ReadRequestOutcome::EofEmpty;
+                }
+                return ReadRequestOutcome::Complete(std::mem::take(buf));
+            }
+            Ok(n) => {
+                let chunk = &stack[..n];
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    buf.extend_from_slice(&chunk[..=pos]);
+                    if buf.len() > MAX_IPC_FRAME_BYTES {
+                        return ReadRequestOutcome::TooLarge;
+                    }
+                    return ReadRequestOutcome::Complete(std::mem::take(buf));
+                }
+                buf.extend_from_slice(chunk);
+                if buf.len() > MAX_IPC_FRAME_BYTES {
+                    return ReadRequestOutcome::TooLarge;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return ReadRequestOutcome::Incomplete;
+            }
+            Err(_) => return ReadRequestOutcome::Error,
+        }
+    }
+}
+
+fn active_peer_disconnected(stream: &mut UnixStream) -> bool {
+    const MAX_DRAIN_BYTES: usize = 4096;
+    let mut buf = [0u8; 256];
+    let mut drained = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                drained = drained.saturating_add(n);
+                if drained >= MAX_DRAIN_BYTES {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+fn remove_client(
+    clients: &mut BTreeMap<u64, ClientConn>,
+    client_id: u64,
+    cmd_tx: &Sender<EngineCommand>,
+    unsubscribe_if_subscribed: bool,
+) {
+    if let Some(conn) = clients.remove(&client_id)
+        && unsubscribe_if_subscribed
+        && conn.is_subscribed()
+    {
+        let _ = cmd_tx.send(EngineCommand::Unsubscribe {
+            waiter_id: conn.waiter_id,
+        });
+    }
+}
+
+fn duration_to_poll_timeout_ms(dur: Duration) -> libc::c_int {
+    let ms = dur.as_nanos().saturating_add(999_999) / 1_000_000;
+    ms.clamp(1, i32::MAX as u128) as libc::c_int
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_poll_io_loop(
+    listener: UnixListener,
+    cmd_tx: Sender<EngineCommand>,
+    outbound_queue: OutboundQueue,
+    wakeup: Arc<WakeupPipe>,
+    shutdown_flag: Arc<AtomicBool>,
+    engine_finished: Arc<AtomicBool>,
+    external_shutdown: Option<&'static AtomicBool>,
+    started_at: Instant,
+    max_clients: usize,
+    client_read_timeout: Duration,
+) {
+    let mut clients: BTreeMap<u64, ClientConn> = BTreeMap::new();
+    let mut next_id: u64 = 1;
+    let mut draining = false;
+    let mut shutdown_deadline: Option<Instant> = None;
+    let mut accept_paused_until: Option<Instant> = None;
+    let mut pollfds: Vec<libc::pollfd> = Vec::new();
+    let mut client_poll_entries: Vec<(u64, usize)> = Vec::new();
+    let mut local_out: VecDeque<(u64, OutboundItem)> = VecDeque::new();
+    let write_timeout = client_read_timeout;
+
+    let drain_outbound = |clients: &mut BTreeMap<u64, ClientConn>,
+                          local_out: &mut VecDeque<(u64, OutboundItem)>| {
+        {
+            let mut guard = outbound_queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *guard, local_out);
+        }
+        while let Some((cid, item)) = local_out.pop_front() {
+            let Some(conn) = clients.get_mut(&cid) else {
+                continue;
+            };
+            match item {
+                OutboundItem::Response(resp) => {
+                    if !conn.enqueue_response(&resp, write_timeout) {
+                        remove_client(clients, cid, &cmd_tx, true);
+                        continue;
+                    }
+                    match conn.try_flush(write_timeout) {
+                        FlushOutcome::Pending => {}
+                        FlushOutcome::DoneClose => remove_client(clients, cid, &cmd_tx, false),
+                        FlushOutcome::Error => remove_client(clients, cid, &cmd_tx, true),
+                    }
+                }
+                OutboundItem::Close => {
+                    conn.close_after_flush = true;
+                    conn.phase = ClientPhase::Closing;
+                    match conn.try_flush(write_timeout) {
+                        FlushOutcome::Pending => {}
+                        FlushOutcome::DoneClose | FlushOutcome::Error => {
+                            remove_client(clients, cid, &cmd_tx, false);
+                        }
+                    }
+                }
+            }
+        }
     };
-    if rc == 0 {
-        return true;
+
+    loop {
+        let now = Instant::now();
+        let should_drain = draining
+            || shutdown_flag.load(Ordering::SeqCst)
+            || external_shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
+        if should_drain && !draining {
+            draining = true;
+            shutdown_deadline = now.checked_add(SHUTDOWN_DRAIN_DURATION);
+            let reading_ids: Vec<u64> = clients
+                .iter()
+                .filter_map(|(&cid, conn)| {
+                    if matches!(conn.phase, ClientPhase::ReadingRequest { .. }) {
+                        Some(cid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for cid in reading_ids {
+                remove_client(&mut clients, cid, &cmd_tx, false);
+            }
+        }
+
+        // Load engine_finished BEFORE draining outbound so every response pushed before
+        // engine.shutdown() completed is guaranteed visible when checking all_flushed.
+        let finished = engine_finished.load(Ordering::SeqCst);
+        drain_outbound(&mut clients, &mut local_out);
+
+        if draining {
+            let all_flushed = clients.values().all(|c| c.write_buf.is_empty());
+            let dl_expired = shutdown_deadline.is_some_and(|dl| Instant::now() >= dl);
+            if clients.is_empty() || (finished && all_flushed) || dl_expired {
+                break;
+            }
+        } else {
+            // Expire stalled ReadingRequest and slow-writing clients without affecting siblings.
+            let expired_ids: Vec<(u64, bool)> = clients
+                .iter()
+                .filter_map(|(&cid, conn)| {
+                    let read_expired = matches!(
+                        conn.phase,
+                        ClientPhase::ReadingRequest {
+                            deadline: Some(deadline),
+                            ..
+                        } if now >= deadline
+                    );
+                    if read_expired {
+                        return Some((cid, false));
+                    }
+                    if conn.write_deadline.is_some_and(|dl| now >= dl) {
+                        return Some((cid, true));
+                    }
+                    None
+                })
+                .collect();
+            for (cid, unsub) in expired_ids {
+                remove_client(&mut clients, cid, &cmd_tx, unsub);
+            }
+        }
+
+        pollfds.clear();
+        client_poll_entries.clear();
+
+        pollfds.push(libc::pollfd {
+            fd: wakeup.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        let mut min_deadline: Option<Instant> = None;
+        let fold_deadline = |min_dl: &mut Option<Instant>, candidate: Option<Instant>| {
+            if let Some(dl) = candidate {
+                *min_dl = Some(match *min_dl {
+                    Some(prev) => prev.min(dl),
+                    None => dl,
+                });
+            }
+        };
+
+        let listener_idx = if draining {
+            None
+        } else if accept_paused_until.is_some_and(|until| now < until) {
+            fold_deadline(&mut min_deadline, accept_paused_until);
+            None
+        } else {
+            accept_paused_until = None;
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(idx)
+        };
+        for (&cid, conn) in &clients {
+            let mut events: libc::c_short = 0;
+            match conn.phase {
+                ClientPhase::ReadingRequest { deadline, .. } => {
+                    events |= libc::POLLIN;
+                    fold_deadline(&mut min_deadline, deadline);
+                }
+                ClientPhase::Active {
+                    subscribed: true, ..
+                } => {
+                    events |= libc::POLLIN;
+                }
+                ClientPhase::Active {
+                    subscribed: false, ..
+                }
+                | ClientPhase::Closing => {}
+            }
+            if !conn.write_buf.is_empty() {
+                events |= libc::POLLOUT;
+                fold_deadline(&mut min_deadline, conn.write_deadline);
+            }
+            // Omit half-closed async Status clients (events == 0) until a reply is queued
+            // so SHUT_WR does not drop them prematurely or spin on level-triggered POLLHUP.
+            if events == 0 {
+                continue;
+            }
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd: conn.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+            client_poll_entries.push((cid, idx));
+        }
+
+        let timeout_ms = if draining {
+            match shutdown_deadline {
+                Some(dl) => {
+                    duration_to_poll_timeout_ms(dl.saturating_duration_since(Instant::now()))
+                }
+                None => -1,
+            }
+        } else if let Some(dl) = min_deadline {
+            duration_to_poll_timeout_ms(dl.saturating_duration_since(Instant::now()))
+        } else {
+            -1
+        };
+
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            wakeup.drain();
+            drain_outbound(&mut clients, &mut local_out);
+        }
+
+        if let Some(l_idx) = listener_idx {
+            if (pollfds[l_idx].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pollfds[l_idx].revents & libc::POLLIN) != 0 && !draining {
+                let mut accepted = 0usize;
+                while accepted < MAX_ACCEPTS_PER_TICK {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted += 1;
+                            if verify_peer_uid(&stream).is_err() {
+                                continue;
+                            }
+                            if clients.len() >= max_clients {
+                                continue;
+                            }
+                            if stream.set_nonblocking(true).is_err() {
+                                continue;
+                            }
+                            let cid = next_id;
+                            next_id += 1;
+                            clients.insert(
+                                cid,
+                                ClientConn {
+                                    waiter_id: format!("w{cid}"),
+                                    stream,
+                                    phase: ClientPhase::ReadingRequest {
+                                        buf: Vec::new(),
+                                        deadline: Instant::now().checked_add(client_read_timeout),
+                                    },
+                                    write_buf: VecDeque::new(),
+                                    write_deadline: None,
+                                    close_after_flush: false,
+                                },
+                            );
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::Interrupted
+                                || e.kind() == io::ErrorKind::ConnectionAborted =>
+                        {
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            accept_paused_until = Instant::now().checked_add(ACCEPT_ERROR_BACKOFF);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (cid, p_idx) in client_poll_entries.drain(..) {
+            let revents = pollfds[p_idx].revents;
+            if revents == 0 {
+                continue;
+            }
+            if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                remove_client(&mut clients, cid, &cmd_tx, true);
+                continue;
+            }
+
+            if (revents & libc::POLLOUT) != 0 {
+                let flush_res = clients.get_mut(&cid).map(|c| c.try_flush(write_timeout));
+                match flush_res {
+                    Some(FlushOutcome::DoneClose) => {
+                        remove_client(&mut clients, cid, &cmd_tx, false);
+                        continue;
+                    }
+                    Some(FlushOutcome::Error) => {
+                        remove_client(&mut clients, cid, &cmd_tx, true);
+                        continue;
+                    }
+                    Some(FlushOutcome::Pending) | None => {}
+                }
+            }
+
+            let mut transitioned_from_read = false;
+            if (revents & libc::POLLIN) != 0 {
+                let mut remove_unsub: Option<bool> = None;
+                let mut trigger_shutdown = false;
+                if let Some(conn) = clients.get_mut(&cid) {
+                    match &mut conn.phase {
+                        ClientPhase::ReadingRequest { buf, .. } => {
+                            let outcome = read_request_nonblocking(&mut conn.stream, buf);
+                            match outcome {
+                                ReadRequestOutcome::Incomplete => {}
+                                ReadRequestOutcome::EofEmpty | ReadRequestOutcome::Error => {
+                                    remove_unsub = Some(false);
+                                }
+                                ReadRequestOutcome::TooLarge => {
+                                    transitioned_from_read = true;
+                                    let resp = MuxResponse::Error {
+                                        code: ExitCode::UsageError.as_u8(),
+                                        message: format!(
+                                            "frame too large (exceeded {MAX_IPC_FRAME_BYTES} bytes)"
+                                        ),
+                                    };
+                                    if !conn.enqueue_response(&resp, write_timeout) {
+                                        remove_unsub = Some(false);
+                                    } else {
+                                        match conn.try_flush(write_timeout) {
+                                            FlushOutcome::Pending => {}
+                                            FlushOutcome::DoneClose | FlushOutcome::Error => {
+                                                remove_unsub = Some(false);
+                                            }
+                                        }
+                                    }
+                                }
+                                ReadRequestOutcome::Complete(mut raw) => {
+                                    if raw.ends_with(b"\n") {
+                                        raw.pop();
+                                    }
+                                    if raw.ends_with(b"\r") {
+                                        raw.pop();
+                                    }
+                                    if raw.is_empty() {
+                                        remove_unsub = Some(false);
+                                    } else {
+                                        match serde_json::from_slice::<MuxRequest>(&raw) {
+                                            Err(err) => {
+                                                transitioned_from_read = true;
+                                                let resp = MuxResponse::Error {
+                                                    code: ExitCode::UsageError.as_u8(),
+                                                    message: format!("invalid frame: {err}"),
+                                                };
+                                                if !conn.enqueue_response(&resp, write_timeout) {
+                                                    remove_unsub = Some(false);
+                                                } else {
+                                                    match conn.try_flush(write_timeout) {
+                                                        FlushOutcome::Pending => {}
+                                                        FlushOutcome::DoneClose
+                                                        | FlushOutcome::Error => {
+                                                            remove_unsub = Some(false);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(MuxRequest::Ping) => {
+                                                transitioned_from_read = true;
+                                                let resp = MuxResponse::Pong {
+                                                    pid: std::process::id(),
+                                                    uptime_secs: started_at.elapsed().as_secs(),
+                                                };
+                                                if !conn.enqueue_response(&resp, write_timeout) {
+                                                    remove_unsub = Some(false);
+                                                } else {
+                                                    match conn.try_flush(write_timeout) {
+                                                        FlushOutcome::Pending => {}
+                                                        FlushOutcome::DoneClose
+                                                        | FlushOutcome::Error => {
+                                                            remove_unsub = Some(false);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(MuxRequest::Status) => {
+                                                transitioned_from_read = true;
+                                                conn.phase = ClientPhase::Active {
+                                                    subscribed: false,
+                                                    is_streaming: false,
+                                                };
+                                                let reply = ReplyChannel::Daemon {
+                                                    client_id: cid,
+                                                    queue: Arc::clone(&outbound_queue),
+                                                    wakeup: Arc::clone(&wakeup),
+                                                };
+                                                if cmd_tx
+                                                    .send(EngineCommand::Status { reply })
+                                                    .is_err()
+                                                {
+                                                    remove_unsub = Some(false);
+                                                }
+                                            }
+                                            Ok(MuxRequest::Shutdown) => {
+                                                transitioned_from_read = true;
+                                                trigger_shutdown = true;
+                                                if !conn.enqueue_response(
+                                                    &MuxResponse::ShuttingDown,
+                                                    write_timeout,
+                                                ) {
+                                                    remove_unsub = Some(false);
+                                                } else {
+                                                    match conn.try_flush(write_timeout) {
+                                                        FlushOutcome::Pending => {}
+                                                        FlushOutcome::DoneClose
+                                                        | FlushOutcome::Error => {
+                                                            remove_unsub = Some(false);
+                                                        }
+                                                    }
+                                                }
+                                                let _ = cmd_tx.send(EngineCommand::Shutdown);
+                                            }
+                                            Ok(MuxRequest::Subscribe {
+                                                subscription,
+                                                since,
+                                            }) => {
+                                                let is_streaming = matches!(
+                                                    &subscription,
+                                                    SubscriptionSpec::Watch(w) if !w.exit_on_batch
+                                                );
+                                                let reply = ReplyChannel::Daemon {
+                                                    client_id: cid,
+                                                    queue: Arc::clone(&outbound_queue),
+                                                    wakeup: Arc::clone(&wakeup),
+                                                };
+                                                if cmd_tx
+                                                    .send(EngineCommand::Subscribe {
+                                                        waiter_id: conn.waiter_id.clone(),
+                                                        subscription,
+                                                        since,
+                                                        reply,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    transitioned_from_read = true;
+                                                    let resp = MuxResponse::Error {
+                                                        code: ExitCode::Unavailable.as_u8(),
+                                                        message: "multiplexer shutting down"
+                                                            .to_owned(),
+                                                    };
+                                                    if !conn.enqueue_response(&resp, write_timeout)
+                                                    {
+                                                        remove_unsub = Some(false);
+                                                    } else {
+                                                        match conn.try_flush(write_timeout) {
+                                                            FlushOutcome::Pending => {}
+                                                            FlushOutcome::DoneClose
+                                                            | FlushOutcome::Error => {
+                                                                remove_unsub = Some(false);
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    transitioned_from_read = true;
+                                                    conn.phase = ClientPhase::Active {
+                                                        subscribed: true,
+                                                        is_streaming,
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ClientPhase::Active { .. } => {
+                            if active_peer_disconnected(&mut conn.stream) {
+                                remove_unsub = Some(true);
+                            }
+                        }
+                        ClientPhase::Closing => {}
+                    }
+                }
+                if let Some(unsub) = remove_unsub {
+                    remove_client(&mut clients, cid, &cmd_tx, unsub);
+                }
+                if trigger_shutdown {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+
+            if (revents & libc::POLLHUP) != 0
+                && let Some(conn) = clients.get(&cid)
+            {
+                let keep_for_half_close = matches!(
+                    conn.phase,
+                    ClientPhase::Active {
+                        subscribed: false,
+                        ..
+                    }
+                ) || (matches!(conn.phase, ClientPhase::Closing)
+                    && !conn.write_buf.is_empty()
+                    && (transitioned_from_read || (revents & libc::POLLOUT) != 0));
+                if !keep_for_half_close {
+                    remove_client(&mut clients, cid, &cmd_tx, true);
+                }
+            }
+        }
     }
-    if rc < 0 {
-        let err = io::Error::last_os_error();
-        return !matches!(err.kind(), io::ErrorKind::WouldBlock);
+
+    shutdown_flag.store(true, Ordering::SeqCst);
+    let _ = cmd_tx.send(EngineCommand::Shutdown);
+    for (_, conn) in clients {
+        if conn.is_subscribed() {
+            let _ = cmd_tx.send(EngineCommand::Unsubscribe {
+                waiter_id: conn.waiter_id,
+            });
+        }
     }
-    false
 }
 
 /// Send one request to a running Local Multiplexer daemon after verifying strict socket security.
@@ -2130,6 +2884,7 @@ mod tests {
             }),
         ]);
 
+        let _guard = daemon_test_guard();
         let daemon = MuxDaemon::start(
             sock.clone(),
             mock.clone(),
@@ -2205,6 +2960,7 @@ mod tests {
             }),
         ]);
 
+        let _guard = daemon_test_guard();
         let daemon = MuxDaemon::start(
             sock.clone(),
             mock.clone(),
@@ -2514,6 +3270,7 @@ mod tests {
 
     #[test]
     fn refuses_second_daemon_on_live_socket_and_rejects_dangling_symlink() {
+        let _guard = daemon_test_guard();
         let dir = tempfile::TempDir::new().expect("tempdir");
         let sock = dir.path().join("run").join("wfg.sock");
         let mock = Arc::new(MockUpstreamConnector::new());
@@ -2737,7 +3494,7 @@ mod tests {
                 ..WatchSpec::default()
             })),
             None,
-            tx,
+            ReplyChannel::Direct(tx),
         );
         let (tx2, _rx2) = mpsc::channel();
         engine.add_waiter(
@@ -2748,7 +3505,7 @@ mod tests {
                 ..WatchSpec::default()
             })),
             Some("seq_2".to_owned()),
-            tx2,
+            ReplyChannel::Direct(tx2),
         );
 
         let should_rotate = engine.handle_server_frame_for_owner(
@@ -2790,7 +3547,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx,
+            ReplyChannel::Direct(tx),
         );
         engine
             .ensure_primary_for_owner("owner")
@@ -2827,7 +3584,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx_a1,
+            ReplyChannel::Direct(tx_a1),
         );
         engine.add_waiter(
             "a2".to_owned(),
@@ -2839,7 +3596,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx_a2,
+            ReplyChannel::Direct(tx_a2),
         );
         engine.add_waiter(
             "b1".to_owned(),
@@ -2851,7 +3608,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx_b1,
+            ReplyChannel::Direct(tx_b1),
         );
 
         engine.step_io();
@@ -3029,7 +3786,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx1,
+            ReplyChannel::Direct(tx1),
         );
         engine.add_waiter(
             "w2".to_owned(),
@@ -3041,7 +3798,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx2,
+            ReplyChannel::Direct(tx2),
         );
 
         engine
@@ -3091,7 +3848,7 @@ mod tests {
                 ..WaitSpec::default()
             })),
             None,
-            tx,
+            ReplyChannel::Direct(tx),
         );
         engine.step_io(); // fails connect and enters backoff
         let started = Instant::now();
@@ -3120,7 +3877,7 @@ mod tests {
                 ..WatchSpec::default()
             })),
             None,
-            tx,
+            ReplyChannel::Direct(tx),
         );
 
         let evt = make_check_event(1, "d-sup-1", "success");
@@ -3174,7 +3931,7 @@ mod tests {
                 ..WatchSpec::default()
             })),
             None,
-            tx,
+            ReplyChannel::Direct(tx),
         );
         engine.waiters[0].suppressed_count = 3;
 
@@ -3223,5 +3980,455 @@ mod tests {
             other => panic!("expected second Digest, got {other:?}"),
         }
         assert_eq!(engine.waiters[0].suppressed_count, 0);
+    }
+
+    fn wait_for_active_waiters(sock: &Path, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match send_mux_request(sock, &MuxRequest::Status, Some(Duration::from_secs(1))) {
+                Ok(MuxResponse::Status { active_waiters, .. }) if active_waiters == expected => {
+                    return;
+                }
+                Ok(MuxResponse::Status { active_waiters, .. }) if Instant::now() >= deadline => {
+                    panic!("expected active_waiters={expected}, got {active_waiters}");
+                }
+                Err(err) if Instant::now() >= deadline => {
+                    panic!("status check failed waiting for active_waiters={expected}: {err}");
+                }
+                _ => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    struct ChannelUpstreamConn {
+        _keepalive_tx: Option<Sender<GatewayServerFrame>>,
+        rx: Receiver<GatewayServerFrame>,
+    }
+
+    impl UpstreamConnection for ChannelUpstreamConn {
+        fn send_frame(&mut self, _frame: &GatewayClientFrame) -> Result<(), UpstreamError> {
+            Ok(())
+        }
+
+        fn recv_frame(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<GatewayServerFrame>, UpstreamError> {
+            match self.rx.recv_timeout(timeout) {
+                Ok(frame) => Ok(Some(frame)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(UpstreamError::Disconnected(
+                    "test channel closed".to_owned(),
+                )),
+            }
+        }
+
+        fn close(&mut self) {}
+    }
+
+    struct ChannelUpstreamConnector {
+        rx: Mutex<Option<Receiver<GatewayServerFrame>>>,
+    }
+
+    impl ChannelUpstreamConnector {
+        fn new() -> (Arc<Self>, Sender<GatewayServerFrame>) {
+            let (tx, rx) = mpsc::channel();
+            (
+                Arc::new(Self {
+                    rx: Mutex::new(Some(rx)),
+                }),
+                tx,
+            )
+        }
+    }
+
+    impl UpstreamConnector for ChannelUpstreamConnector {
+        fn connect(&self) -> Result<Box<dyn UpstreamConnection>, UpstreamError> {
+            if let Some(rx) = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Ok(Box::new(ChannelUpstreamConn {
+                    _keepalive_tx: None,
+                    rx,
+                }))
+            } else {
+                let (keepalive_tx, rx) = mpsc::channel();
+                Ok(Box::new(ChannelUpstreamConn {
+                    _keepalive_tx: Some(keepalive_tx),
+                    rx,
+                }))
+            }
+        }
+    }
+
+    fn daemon_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static DAEMON_TEST_LOCK: Mutex<()> = Mutex::new(());
+        DAEMON_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn poll_daemon_multiplexes_12_clients_with_isolated_responses_and_drop_cleanup() {
+        let _guard = daemon_test_guard();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let (connector, event_tx) = ChannelUpstreamConnector::new();
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            connector,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        // 1. Subscribe all 12 clients first, then emit their isolated events and verify routing.
+        let mut streams = Vec::new();
+        for i in 1u64..=12 {
+            let mut stream = UnixStream::connect(&sock).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set_read_timeout");
+            let req = MuxRequest::Subscribe {
+                subscription: SubscriptionSpec::Wait(Box::new(WaitSpec {
+                    target: WaitTarget::Pr(PrMode::Ci),
+                    repo: format!("owner/repo-{i}"),
+                    pr_numbers: vec![i],
+                    timeout_secs: 5,
+                    ..WaitSpec::default()
+                })),
+                since: None,
+            };
+            write_ipc_frame(&mut stream, &req, MAX_IPC_FRAME_BYTES).expect("write req");
+            streams.push((i, stream));
+        }
+        wait_for_active_waiters(&sock, 12);
+
+        for i in 1u64..=12 {
+            let mut evt = make_check_event(i, &format!("d-iso-{i}"), "success");
+            evt.repo = format!("owner/repo-{i}");
+            evt.pr_numbers = vec![i];
+            event_tx
+                .send(GatewayServerFrame::Event {
+                    cursor: Some(format!("seq_{i}")),
+                    interest_id: None,
+                    suppressed_count: None,
+                    event: Box::new(evt),
+                })
+                .expect("send event");
+        }
+
+        for (i, stream) in streams {
+            let mut reader = BufReader::new(stream);
+            let resp = read_ipc_frame::<MuxResponse, _>(&mut reader, MAX_IPC_FRAME_BYTES)
+                .expect("read resp")
+                .expect("non-empty resp");
+            match resp {
+                MuxResponse::Verdict(v) => {
+                    assert_eq!(v.repo, format!("owner/repo-{i}"));
+                    assert_eq!(v.verdict, Verdict::Green);
+                }
+                other => panic!("client {i} expected Green Verdict, got {other:?}"),
+            }
+        }
+        wait_for_active_waiters(&sock, 0);
+
+        // 2. Subscribe 12 long-lived clients, then abruptly drop half and then all.
+        let mut live = Vec::new();
+        for i in 1u64..=12 {
+            let mut stream = UnixStream::connect(&sock).expect("connect live");
+            let req = MuxRequest::Subscribe {
+                subscription: SubscriptionSpec::Wait(Box::new(WaitSpec {
+                    target: WaitTarget::Pr(PrMode::Ci),
+                    repo: format!("owner/hold-{i}"),
+                    pr_numbers: vec![i],
+                    timeout_secs: 30,
+                    ..WaitSpec::default()
+                })),
+                since: None,
+            };
+            write_ipc_frame(&mut stream, &req, MAX_IPC_FRAME_BYTES).expect("write live req");
+            live.push(stream);
+        }
+        wait_for_active_waiters(&sock, 12);
+
+        live.truncate(6);
+        wait_for_active_waiters(&sock, 6);
+
+        live.clear();
+        wait_for_active_waiters(&sock, 0);
+
+        let _ = daemon.stop();
+    }
+
+    #[test]
+    fn poll_daemon_stalled_client_does_not_block_siblings_and_times_out() {
+        let _guard = daemon_test_guard();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let mock = Arc::new(MockUpstreamConnector::new());
+        mock.push_connection_script(vec![MockAction::Frame(GatewayServerFrame::Event {
+            cursor: Some("seq_1".to_owned()),
+            interest_id: None,
+            suppressed_count: None,
+            event: Box::new(make_check_event(1, "d-sib", "success")),
+        })]);
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                client_read_timeout: Duration::from_millis(150),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        // Connect a stalled client that writes partial bytes without newline.
+        let mut stalled = UnixStream::connect(&sock).expect("connect stalled");
+        stalled
+            .write_all(b"{\"type\":\"ping\"")
+            .expect("write partial");
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+
+        // Sibling Ping, Status, and Subscribe must all succeed immediately.
+        let start = Instant::now();
+        match send_mux_request(&sock, &MuxRequest::Ping, Some(Duration::from_secs(1)))
+            .expect("sibling ping")
+        {
+            MuxResponse::Pong { .. } => {}
+            other => panic!("expected Pong, got {other:?}"),
+        }
+        match send_mux_request(&sock, &MuxRequest::Status, Some(Duration::from_secs(1)))
+            .expect("sibling status")
+        {
+            MuxResponse::Status { .. } => {}
+            other => panic!("expected Status, got {other:?}"),
+        }
+        let sib_resp = send_mux_request(
+            &sock,
+            &MuxRequest::Subscribe {
+                subscription: SubscriptionSpec::Wait(Box::new(WaitSpec {
+                    target: WaitTarget::Pr(PrMode::Ci),
+                    repo: "owner/repo".to_owned(),
+                    pr_numbers: vec![42],
+                    timeout_secs: 5,
+                    ..WaitSpec::default()
+                })),
+                since: None,
+            },
+            Some(Duration::from_secs(2)),
+        )
+        .expect("sibling subscribe");
+        assert!(matches!(sib_resp, MuxResponse::Verdict(_)));
+        assert!(
+            start.elapsed() < Duration::from_millis(120),
+            "siblings blocked by stalled client: {:?}",
+            start.elapsed()
+        );
+
+        // Stalled client must be closed after client_read_timeout.
+        let mut buf = [0u8; 16];
+        let n = stalled.read(&mut buf).expect("read eof from stalled");
+        assert_eq!(n, 0, "expected stalled client socket to close on timeout");
+
+        let _ = daemon.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_daemon_holds_one_fd_per_waiter() {
+        let _guard = daemon_test_guard();
+        fn count_unix_socket_fds() -> usize {
+            let mut count = 0;
+            for entry in fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                let Ok(entry) = entry else { continue };
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(fd) = name.parse::<RawFd>() else {
+                    continue;
+                };
+                let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                if unsafe { libc::getsockname(fd, (&raw mut addr).cast(), &raw mut len) } == 0
+                    && i32::from(addr.sun_family) == libc::AF_UNIX
+                {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let mock = Arc::new(MockUpstreamConnector::new());
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        // Warm up with a ping so listener & wakeup pipe are already initialized.
+        let _ = send_mux_request(&sock, &MuxRequest::Ping, Some(Duration::from_secs(1)))
+            .expect("warmup ping");
+        let before = count_unix_socket_fds();
+
+        let mut clients = Vec::new();
+        for i in 1u64..=12 {
+            let mut stream = UnixStream::connect(&sock).expect("connect fd client");
+            let req = MuxRequest::Subscribe {
+                subscription: SubscriptionSpec::Wait(Box::new(WaitSpec {
+                    target: WaitTarget::Pr(PrMode::Ci),
+                    repo: format!("owner/fd-{i}"),
+                    pr_numbers: vec![i],
+                    timeout_secs: 30,
+                    ..WaitSpec::default()
+                })),
+                since: None,
+            };
+            write_ipc_frame(&mut stream, &req, MAX_IPC_FRAME_BYTES).expect("write fd req");
+            clients.push(stream);
+        }
+        wait_for_active_waiters(&sock, 12);
+
+        let during = count_unix_socket_fds();
+        let delta = during.saturating_sub(before);
+        // 12 client-side sockets + 12 daemon-side sockets = 24 AF_UNIX FDs total; allow a small
+        // margin (<= 27) for any concurrent transient socket activity.
+        assert!(
+            delta <= 27,
+            "expected <= 27 net AF_UNIX FDs for 12 active waiters (12 client + 12 daemon = 24), got delta={delta} (before={before}, during={during})"
+        );
+
+        drop(clients);
+        wait_for_active_waiters(&sock, 0);
+        let _ = daemon.stop();
+    }
+
+    #[test]
+    fn poll_daemon_closes_streaming_watch_socket_after_flushed_digest_on_waiter_drop() {
+        let _guard = daemon_test_guard();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let (connector, event_tx) = ChannelUpstreamConnector::new();
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            connector,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        let mut stream = UnixStream::connect(&sock).expect("connect watch client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set_read_timeout");
+        let req = MuxRequest::Subscribe {
+            subscription: SubscriptionSpec::Watch(Box::new(WatchSpec {
+                repo: "owner/repo".to_owned(),
+                prs: vec![42],
+                realtime: true,
+                settle_secs: 60,
+                exit_on_batch: false,
+                timeout_secs: Some(30),
+                ..WatchSpec::default()
+            })),
+            since: None,
+        };
+        write_ipc_frame(&mut stream, &req, MAX_IPC_FRAME_BYTES).expect("write watch req");
+        wait_for_active_waiters(&sock, 1);
+
+        // Buffer one event inside the streaming watch waiter, then terminate it via Error frame.
+        event_tx
+            .send(GatewayServerFrame::Event {
+                cursor: Some("seq_1".to_owned()),
+                interest_id: None,
+                suppressed_count: None,
+                event: Box::new(make_check_event(1, "d-stream-buf", "success")),
+            })
+            .expect("send buffered event");
+        event_tx
+            .send(GatewayServerFrame::Error {
+                interest_id: None,
+                code: wfg_proto::ServerErrorCode(ExitCode::Unavailable.as_u8()),
+                message: "upstream terminated".to_owned(),
+            })
+            .expect("send error frame");
+
+        let mut reader = BufReader::new(stream);
+        let resp = read_ipc_frame::<MuxResponse, _>(&mut reader, MAX_IPC_FRAME_BYTES)
+            .expect("read flushed digest")
+            .expect("non-empty digest");
+        match resp {
+            MuxResponse::Digest(batch) => {
+                assert_eq!(batch.events.len(), 1);
+            }
+            other => panic!("expected flushed Digest batch, got {other:?}"),
+        }
+
+        // After ReplyChannel drops with the waiter, the daemon must close the socket cleanly (EOF).
+        let mut eof_buf = [0u8; 16];
+        let n = reader.read(&mut eof_buf).expect("read eof after digest");
+        assert_eq!(
+            n, 0,
+            "expected EOF immediately after flushed Digest when waiter dropped"
+        );
+        wait_for_active_waiters(&sock, 0);
+
+        let _ = daemon.stop();
+    }
+
+    #[test]
+    fn poll_daemon_answers_half_closed_status_client() {
+        let _guard = daemon_test_guard();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("run").join("wfg.sock");
+        let mock = Arc::new(MockUpstreamConnector::new());
+
+        let daemon = MuxDaemon::start(
+            sock.clone(),
+            mock,
+            MuxConfig {
+                poll_interval: Duration::from_millis(10),
+                ..MuxConfig::default()
+            },
+            None,
+        )
+        .expect("start daemon");
+
+        let mut stream = UnixStream::connect(&sock).expect("connect status client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout");
+        write_ipc_frame(&mut stream, &MuxRequest::Status, MAX_IPC_FRAME_BYTES)
+            .expect("write status req");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+
+        let mut reader = BufReader::new(stream);
+        let resp = read_ipc_frame::<MuxResponse, _>(&mut reader, MAX_IPC_FRAME_BYTES)
+            .expect("read status resp")
+            .expect("non-empty status resp");
+        match resp {
+            MuxResponse::Status { active_waiters, .. } => assert_eq!(active_waiters, 0),
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        let _ = daemon.stop();
     }
 }

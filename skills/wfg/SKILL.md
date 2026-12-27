@@ -33,7 +33,7 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
 - Specific workflow run (optionally pinned to `--attempt <n>`) or latest run for a commit SHA:
   `wfg run <run-id> [--attempt <n>] --timeout 45m`
   `wfg run --workflow ci.yml --sha <commit-sha> --timeout 45m`
-- New review or comment since a Sequence Cursor (`--marker` accepts `<!-- tag -->` or bare `tag`):
+- New review or comment since a Sequence Cursor (`--marker` matches HTML comment markers `<!-- <MARKER> -->` inside comments/reviews; accepts bare `tag` or `<!-- tag -->`):
   `wfg pr <number> review --timeout 1h`
   `wfg pr <number> comment --marker <tag> --since <seq_n> --exclude-author <login>`
 - Merge-queue outcome (merged or ejected with reason):

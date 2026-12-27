@@ -2582,4 +2582,231 @@ describe("@wfg/gateway trunk routing", () => {
     expect(relay415.status).toBe(415);
     expect(relay415.headers.get("Cache-Control")).toBe("no-store");
   });
+
+  it("deduplicates single/zero-marker events in repo_hub_states and rehydrates them on cold wake", async () => {
+    const db = new DatabaseSync(":memory:");
+    let txDepth = 0;
+
+    const toParam = (value: unknown): SqlParam => {
+      if (value === null || typeof value === "string" || typeof value === "number") {
+        return value;
+      }
+      if (typeof value === "bigint") {
+        return Number(value);
+      }
+      if (value instanceof Uint8Array) {
+        const buf = new ArrayBuffer(value.byteLength);
+        new Uint8Array(buf).set(value);
+        return buf;
+      }
+      if (value instanceof ArrayBuffer) {
+        return value;
+      }
+      return null;
+    };
+
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((item) =>
+        item instanceof ArrayBuffer ? new Uint8Array(item) : item,
+      );
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (typeof raw === "object" && raw !== null) {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value: toParam(v),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const makeHub = () =>
+      new RepoHubDO(
+        {
+          storage: {
+            sql: {
+              exec: (query: string, ...bindings: readonly SqlParam[]) => {
+                const rows = execRows(query, ...bindings);
+                return { toArray: () => rows };
+              },
+            },
+            transactionSync: <T>(fn: () => T): T => {
+              const isOuter = txDepth === 0;
+              const sp = `sp_${String(txDepth)}`;
+              db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+              txDepth += 1;
+              try {
+                const out = fn();
+                txDepth -= 1;
+                db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+                return out;
+              } catch (err: unknown) {
+                txDepth -= 1;
+                db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+                throw err;
+              }
+            },
+            getAlarm: async () => null,
+            setAlarm: async () => undefined,
+            deleteAlarm: async () => undefined,
+          },
+          getWebSockets: () => [],
+          acceptWebSocket: () => undefined,
+        },
+        { REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) } },
+      );
+
+    const dispatch = async (hub: RepoHubDO, record: ReturnType<typeof normalizeGitHubWebhook>, nowMs: number) => {
+      if (!record.ok) {
+        throw new Error("expected normalized webhook");
+      }
+      const res = await hub.fetch(
+        new Request("https://repo-hub.internal/internal/webhook", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repo: "acme/dedup",
+            installationId: 77,
+            nowMs,
+            record: record.record,
+          }),
+        }),
+      );
+      expect(res.status).toBe(200);
+    };
+
+    const queryEventTarget = async (hub: RepoHubDO, target: Record<string, unknown>) => {
+      const u = new URL("https://repo-hub.internal/internal/state");
+      u.searchParams.set("repo", "acme/dedup");
+      u.searchParams.set("target", JSON.stringify(target));
+      const res = await hub.fetch(new Request(u.toString()));
+      expect(res.status).toBe(200);
+      return z
+        .object({
+          evaluation: z.object({
+            status: z.string(),
+            output: z.object({ verdict: z.string() }).optional(),
+          }),
+        })
+        .parse(await res.json());
+    };
+
+    const hub1 = makeHub();
+    // 0-marker status webhook
+    await dispatch(
+      hub1,
+      normalizeGitHubWebhook({
+        deliveryId: "dedup-0m",
+        event: "status",
+        payload: { repository: { full_name: "acme/dedup" }, sha: SHA_A, context: "ci/base", state: "success" },
+        receivedAt: "2026-12-27T10:00:00.000Z",
+      }),
+      1_000,
+    );
+    // 1-marker comment webhook
+    await dispatch(
+      hub1,
+      normalizeGitHubWebhook({
+        deliveryId: "dedup-1m",
+        event: "issue_comment",
+        payload: {
+          action: "created",
+          repository: { full_name: "acme/dedup" },
+          issue: { number: 10 },
+          comment: {
+            id: 501,
+            user: { login: "alice", type: "User" },
+            created_at: "2026-12-27T10:01:00.000Z",
+            updated_at: "2026-12-27T10:01:00.000Z",
+            body: "note <!-- single-tag -->",
+          },
+        },
+        receivedAt: "2026-12-27T10:01:00.000Z",
+      }),
+      2_000,
+    );
+
+    const stateRowBefore = db
+      .prepare("SELECT state_json FROM repo_hub_states WHERE repo = ?")
+      .get("acme/dedup");
+    const jsonBefore = z.object({ state_json: z.string() }).parse(stateRowBefore).state_json;
+    expect(jsonBefore).toContain('"events":[]');
+
+    // Multi-marker comment webhook
+    await dispatch(
+      hub1,
+      normalizeGitHubWebhook({
+        deliveryId: "dedup-2m",
+        event: "issue_comment",
+        payload: {
+          action: "created",
+          repository: { full_name: "acme/dedup" },
+          issue: { number: 11 },
+          comment: {
+            id: 502,
+            user: { login: "bob", type: "User" },
+            created_at: "2026-12-27T10:02:00.000Z",
+            updated_at: "2026-12-27T10:02:00.000Z",
+            body: "<!-- first-tag --> and <!-- second-tag -->",
+          },
+        },
+        receivedAt: "2026-12-27T10:02:00.000Z",
+      }),
+      3_000,
+    );
+
+    const stateRowAfter = db
+      .prepare("SELECT state_json FROM repo_hub_states WHERE repo = ?")
+      .get("acme/dedup");
+    const parsedPersisted = z
+      .object({ events: z.array(z.object({ deliveryId: z.string(), markers: z.array(z.string()) })) })
+      .parse(JSON.parse(z.object({ state_json: z.string() }).parse(stateRowAfter).state_json));
+    expect(parsedPersisted.events).toHaveLength(1);
+    expect(parsedPersisted.events[0]).toMatchObject({
+      deliveryId: "dedup-2m",
+      markers: ["first-tag", "second-tag"],
+    });
+
+    // Cold DO re-instantiation against the same SQLite DB.
+    const coldHub = makeHub();
+    expect(
+      await queryEventTarget(coldHub, { kind: "event", eventType: "status" }),
+    ).toMatchObject({ evaluation: { status: "terminal", output: { verdict: "EVENT_MATCHED" } } });
+    expect(
+      await queryEventTarget(coldHub, {
+        kind: "event",
+        eventType: "issue_comment",
+        action: "created",
+        marker: "single-tag",
+      }),
+    ).toMatchObject({ evaluation: { status: "terminal", output: { verdict: "EVENT_MATCHED" } } });
+    expect(
+      await queryEventTarget(coldHub, {
+        kind: "event",
+        eventType: "issue_comment",
+        action: "created",
+        marker: "first-tag",
+      }),
+    ).toMatchObject({ evaluation: { status: "terminal", output: { verdict: "EVENT_MATCHED" } } });
+    expect(
+      await queryEventTarget(coldHub, {
+        kind: "event",
+        eventType: "issue_comment",
+        action: "created",
+        marker: "second-tag",
+      }),
+    ).toMatchObject({ evaluation: { status: "terminal", output: { verdict: "EVENT_MATCHED" } } });
+
+    db.close();
+  });
 });

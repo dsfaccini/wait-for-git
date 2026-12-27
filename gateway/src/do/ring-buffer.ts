@@ -266,10 +266,18 @@ export class EventRingBuffer {
       "CREATE TABLE IF NOT EXISTS repo_hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     );
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS repo_hub_events (seq INTEGER PRIMARY KEY, delivery_id TEXT NOT NULL UNIQUE, received_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS repo_hub_events (seq INTEGER PRIMARY KEY, delivery_id TEXT NOT NULL UNIQUE, received_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL, repo TEXT)",
     );
+    try {
+      this.sql.exec("ALTER TABLE repo_hub_events ADD COLUMN repo TEXT");
+    } catch {
+      // Column already exists on migrated Durable Objects.
+    }
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_repo_hub_events_received_at ON repo_hub_events (received_at_ms)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_events_repo_seq ON repo_hub_events (repo, seq DESC)",
     );
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_socket_interests (socket_id TEXT NOT NULL, principal_id TEXT NOT NULL, interest_id TEXT NOT NULL, interest_json TEXT NOT NULL, PRIMARY KEY (socket_id, interest_id))",
@@ -387,11 +395,12 @@ export class EventRingBuffer {
         String(ingestedAtMs),
       );
       this.sql.exec(
-        "INSERT INTO repo_hub_events (seq, delivery_id, received_at_ms, payload_json) VALUES (?, ?, ?, ?)",
+        "INSERT INTO repo_hub_events (seq, delivery_id, received_at_ms, payload_json, repo) VALUES (?, ?, ?, ?, ?)",
         nextSeq,
         event.deliveryId,
         ingestedAtMs,
         payloadJson,
+        event.repo.toLowerCase(),
       );
 
       this.prune(ingestedAtMs);
@@ -453,6 +462,7 @@ interface StoredEventRow {
   readonly deliveryId: string;
   readonly receivedAtMs: number;
   readonly payloadJson: string;
+  readonly repo: string | null;
 }
 
 interface SocketInterestRow {
@@ -529,7 +539,8 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
 
     if (
       normalized.startsWith("CREATE TABLE") ||
-      normalized.startsWith("CREATE INDEX")
+      normalized.startsWith("CREATE INDEX") ||
+      normalized.startsWith("ALTER TABLE")
     ) {
       return [];
     }
@@ -620,6 +631,25 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
 
     if (
       normalized ===
+      "INSERT INTO REPO_HUB_EVENTS (SEQ, DELIVERY_ID, RECEIVED_AT_MS, PAYLOAD_JSON, REPO) VALUES (?, ?, ?, ?, ?)"
+    ) {
+      const seq = expectNumberParam(bindings[0], "seq");
+      const deliveryId = expectStringParam(bindings[1], "delivery_id");
+      const receivedAtMs = expectNumberParam(bindings[2], "received_at_ms");
+      const payloadJson = expectStringParam(bindings[3], "payload_json");
+      const repo = expectStringParam(bindings[4], "repo");
+      if (this.deliveryIndex.has(deliveryId)) {
+        throw new Error(
+          `UNIQUE constraint failed: repo_hub_events.delivery_id (${deliveryId})`,
+        );
+      }
+      this.events.set(seq, { seq, deliveryId, receivedAtMs, payloadJson, repo });
+      this.deliveryIndex.set(deliveryId, seq);
+      return [];
+    }
+
+    if (
+      normalized ===
       "INSERT INTO REPO_HUB_EVENTS (SEQ, DELIVERY_ID, RECEIVED_AT_MS, PAYLOAD_JSON) VALUES (?, ?, ?, ?)"
     ) {
       const seq = expectNumberParam(bindings[0], "seq");
@@ -631,9 +661,47 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
           `UNIQUE constraint failed: repo_hub_events.delivery_id (${deliveryId})`,
         );
       }
-      this.events.set(seq, { seq, deliveryId, receivedAtMs, payloadJson });
+      this.events.set(seq, {
+        seq,
+        deliveryId,
+        receivedAtMs,
+        payloadJson,
+        repo: null,
+      });
       this.deliveryIndex.set(deliveryId, seq);
       return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT PAYLOAD_JSON FROM REPO_HUB_EVENTS WHERE REPO = ? ORDER BY SEQ DESC LIMIT ?"
+    ) {
+      const repo = expectStringParam(bindings[0], "repo");
+      const limit = expectNumberParam(bindings[1], "limit");
+      return Array.from(this.events.values())
+        .filter((row) => row.repo === repo)
+        .sort((a, b) => b.seq - a.seq)
+        .slice(0, Math.max(0, limit))
+        .map((row) => ({ payload_json: row.payloadJson }));
+    }
+
+    if (
+      normalized ===
+      "SELECT PAYLOAD_JSON FROM REPO_HUB_EVENTS WHERE REPO IS NULL ORDER BY SEQ DESC"
+    ) {
+      return Array.from(this.events.values())
+        .filter((row) => row.repo === null)
+        .sort((a, b) => b.seq - a.seq)
+        .map((row) => ({ payload_json: row.payloadJson }));
+    }
+
+    if (
+      normalized ===
+      "SELECT PAYLOAD_JSON FROM REPO_HUB_EVENTS ORDER BY SEQ DESC"
+    ) {
+      return Array.from(this.events.values())
+        .sort((a, b) => b.seq - a.seq)
+        .map((row) => ({ payload_json: row.payloadJson }));
     }
 
     if (

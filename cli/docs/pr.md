@@ -18,8 +18,8 @@ With `--prs` or `--prs-file`, `wfg` waits until all listed PRs pass, or fails fa
 
 - `ready` (default): Requires checks, commit statuses, zero unresolved review threads (unless `--allow-threads`), and a non-conflicting merge state. Respects the Startup Gap grace timer (`--cancel-grace`, default `90s`).
 - `ci`: Waits for check suites, check runs, and commit statuses. Use `--until green` (default) or `--until complete` (with optional `--fail-fast`).
-- `review`: Waits for a new `pull_request_review` event. Filter with `--reviewer <login>` or `--exclude-author <login>`.
-- `comment`: Waits for a new PR or review comment. Filter with `--marker <text>` (matches `<!-- tag -->` or bare `tag`), `--since <seq_n>`, or `--exclude-author <login>`.
+- `review`: Waits for a new `pull_request_review` event. Filter with `--reviewer <login>`, `--marker <text>` (matches HTML comment markers `<!-- <MARKER> -->`; accepts bare `tag` or `<!-- tag -->`), or `--exclude-author <login>`.
+- `comment`: Waits for a new PR or review comment. Filter with `--marker <text>` (matches HTML comment markers `<!-- <MARKER> -->` inside comments/reviews; accepts bare `tag` or `<!-- tag -->`), `--since <seq_n>`, or `--exclude-author <login>`.
 - `label`: Waits for label additions (`--added <label>`) or removals (`--removed <label>`).
 - `queue`: Waits for merge-queue completion (`MERGED` exit `0`, `EJECTED` exit `1`, or `CLOSED_UNMERGED` exit `1`).
 - `closed`: Waits for the pull request to close (`MERGED` exit `0` or `CLOSED_UNMERGED` exit `1`).

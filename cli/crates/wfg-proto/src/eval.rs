@@ -314,6 +314,16 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
             {
                 return None;
             }
+            if let Some(marker) = &spec.marker {
+                let needle = normalize_marker(marker);
+                let matched = event
+                    .marker
+                    .as_deref()
+                    .is_some_and(|m| normalize_marker(m) == needle);
+                if !matched {
+                    return None;
+                }
+            }
             let verdict = match event.state.as_deref() {
                 Some("changes_requested") => Verdict::ChangesRequested,
                 _ => Verdict::Reviewed,
@@ -1312,5 +1322,54 @@ mod tests {
             .expect("marked comment");
         assert_eq!(marked.edit_count, 1);
         assert_eq!(marked.transitions, 2);
+    }
+
+    #[test]
+    fn pr_review_honors_marker_filter_with_or_without_html_comment_wrappers() {
+        let spec_bare = WaitSpec {
+            target: WaitTarget::Pr(PrMode::Review),
+            repo: "owner/repo".to_owned(),
+            pr_numbers: vec![42],
+            marker: Some("review-tag".to_owned()),
+            ..WaitSpec::default()
+        };
+        let spec_wrapped = WaitSpec {
+            marker: Some("<!-- review-tag -->".to_owned()),
+            ..spec_bare.clone()
+        };
+
+        let mut no_marker = sample_event(1, "pull_request_review", Some("submitted"));
+        no_marker.state = Some("approved".to_owned());
+        no_marker.marker = None;
+        assert!(evaluate_wait_event(&spec_bare, &no_marker).is_none());
+        assert!(evaluate_wait_event(&spec_wrapped, &no_marker).is_none());
+
+        let mut wrong_marker = no_marker.clone();
+        wrong_marker.marker = Some("other-tag".to_owned());
+        assert!(evaluate_wait_event(&spec_bare, &wrong_marker).is_none());
+
+        let mut bare_match = no_marker.clone();
+        bare_match.marker = Some("review-tag".to_owned());
+        assert_eq!(
+            evaluate_wait_event(&spec_bare, &bare_match)
+                .expect("bare match")
+                .verdict,
+            Verdict::Reviewed
+        );
+        assert_eq!(
+            evaluate_wait_event(&spec_wrapped, &bare_match)
+                .expect("wrapped spec matches bare event")
+                .verdict,
+            Verdict::Reviewed
+        );
+
+        let mut wrapped_match = no_marker;
+        wrapped_match.marker = Some("<!-- review-tag -->".to_owned());
+        assert_eq!(
+            evaluate_wait_event(&spec_bare, &wrapped_match)
+                .expect("bare spec matches wrapped event")
+                .verdict,
+            Verdict::Reviewed
+        );
     }
 }

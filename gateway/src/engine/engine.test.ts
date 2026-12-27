@@ -2754,4 +2754,567 @@ describe("PR 10 dogfood predicate parity", () => {
       ),
     ).toMatchObject({ status: "terminal", output: { verdict: "PENDING_DEPLOYMENT" } });
   });
+
+  it("supports glob patterns on status --context", () => {
+    const base = createRepoState(REPO);
+    expect(
+      evaluatePredicate(base, { kind: "status", ref: SHA_1, context: "deploy/*" }, T0_MS),
+    ).toMatchObject({ status: "pending", reason: "STATUS_MISSING", pendingChecks: ["deploy/*"] });
+
+    const withPending = reduceRepoState(base, [
+      mustNormalize("glob-st-1", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview-a",
+        state: "success",
+        target_url: "https://example.com/a",
+        updated_at: "2026-12-26T12:00:00.000Z",
+      }),
+      mustNormalize("glob-st-2", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview-b",
+        state: "pending",
+        updated_at: "2026-12-26T12:01:00.000Z",
+      }),
+    ]);
+    expect(
+      evaluatePredicate(withPending, { kind: "status", ref: SHA_1, context: "deploy/preview-?" }, T0_MS),
+    ).toMatchObject({
+      status: "pending",
+      reason: "STATUS_PENDING",
+      pendingChecks: ["deploy/preview-b"],
+    });
+
+    const allGreen = applyWebhookEvent(
+      withPending,
+      mustNormalize("glob-st-3", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview-b",
+        state: "success",
+        target_url: "https://example.com/b",
+        updated_at: "2026-12-26T12:02:00.000Z",
+      }),
+    );
+    expect(
+      evaluatePredicate(allGreen, { kind: "status", ref: SHA_1, context: "deploy/preview-?" }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "GREEN",
+        exitCode: 0,
+        headSha: SHA_1,
+        reason: "success",
+        url: "https://example.com/b",
+      },
+    });
+
+    const withFailures = reduceRepoState(allGreen, [
+      mustNormalize("glob-st-4", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview-a",
+        state: "failure",
+        target_url: "https://example.com/fail-a",
+        updated_at: "2026-12-26T12:03:00.000Z",
+      }),
+      mustNormalize("glob-st-5", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview-c",
+        state: "error",
+        target_url: "https://example.com/err-c",
+        updated_at: "2026-12-26T12:04:00.000Z",
+      }),
+      mustNormalize("glob-st-6", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "lint/check",
+        state: "success",
+        updated_at: "2026-12-26T12:05:00.000Z",
+      }),
+    ]);
+    const failRes = evaluatePredicate(
+      withFailures,
+      { kind: "status", ref: SHA_1, context: "deploy/*" },
+      T0_MS,
+    );
+    expect(failRes.status).toBe("terminal");
+    if (failRes.status === "terminal") {
+      expect(failRes.output.verdict).toBe("CI_FAILED");
+      expect(failRes.output.exitCode).toBe(1);
+      expect(failRes.output.headSha).toBe(SHA_1);
+      expect(failRes.output.reason).toBe("error");
+      expect(failRes.output.url).toBe("https://example.com/err-c");
+      expect([...failRes.output.failingChecks].sort()).toEqual([
+        "deploy/preview-a",
+        "deploy/preview-c",
+      ]);
+    }
+  });
+
+  it("returns PENDING_DEPLOYMENT on deployment_status waiting and pull_request.mergeable_state waiting", () => {
+    const readyBase = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 88,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          mergeableState: "clean",
+          headSha: SHA_1,
+          labels: [],
+          unresolvedThreads: 0,
+          updatedAt: "2026-12-26T12:00:00.000Z",
+          checkRuns: [
+            {
+              id: 8801,
+              name: "ci",
+              headSha: SHA_1,
+              status: "completed",
+              conclusion: "success",
+              updatedAt: "2026-12-26T12:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    });
+
+    // 1. deployment_status waiting -> PENDING_DEPLOYMENT (3), then success -> READY (0).
+    const depWaiting = applyWebhookEvent(
+      readyBase,
+      mustNormalize("dep-wait-1", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "waiting",
+          environment: "production",
+          updated_at: "2026-12-26T12:01:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(depWaiting, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "PENDING_DEPLOYMENT",
+        exitCode: 3,
+        pendingChecks: ["production"],
+      },
+    });
+
+    const depSucceeded = applyWebhookEvent(
+      depWaiting,
+      mustNormalize("dep-ok-1", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "success",
+          environment: "production",
+          updated_at: "2026-12-26T12:02:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(depSucceeded, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // deployment_status waiting cleared by deployment_protection_rule approved.
+    const depApproved = applyWebhookEvent(
+      depWaiting,
+      mustNormalize("dep-rule-ok", "deployment_protection_rule", {
+        action: "approved",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 901, sha: SHA_1 },
+        updated_at: "2026-12-26T12:02:00.000Z",
+      }),
+    );
+    expect(
+      evaluatePredicate(depApproved, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // 2. pull_request.mergeable_state === "waiting" -> PENDING_DEPLOYMENT (3).
+    const prWaiting = applyWebhookEvent(
+      readyBase,
+      mustNormalize("pr-ms-wait", "pull_request", {
+        action: "synchronize",
+        number: 88,
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 88,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          mergeable_state: "waiting",
+          head: { sha: SHA_1 },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: "2026-12-26T12:05:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(prWaiting, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "PENDING_DEPLOYMENT", exitCode: 3 },
+    });
+
+    // Cleared by pull_request.mergeable_state === "clean".
+    const prClean = applyWebhookEvent(
+      prWaiting,
+      mustNormalize("pr-ms-clean", "pull_request", {
+        action: "edited",
+        number: 88,
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 88,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          head: { sha: SHA_1 },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: "2026-12-26T12:06:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(prClean, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // Separately cleared by a newer deployment_status success on pr.headSha (updatedAt >= pr.updatedAt).
+    const prClearedByDep = applyWebhookEvent(
+      prWaiting,
+      mustNormalize("dep-clears-ms", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 902, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "success",
+          environment: "production",
+          updated_at: "2026-12-26T12:05:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(prClearedByDep, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // Non-progressed states (inactive, pending, queued) do NOT clear mergeableState === "waiting".
+    const nonProgressedStates: readonly string[] = ["inactive", "pending", "queued"];
+    for (const nonProgressed of nonProgressedStates) {
+      const stillWaiting = applyWebhookEvent(
+        prWaiting,
+        mustNormalize(`dep-nonprog-${nonProgressed}`, "deployment_status", {
+          repository: { full_name: REPO },
+          deployment: { id: 910, sha: SHA_1, environment: "production" },
+          deployment_status: {
+            state: nonProgressed,
+            environment: "production",
+            updated_at: "2026-12-26T12:06:00.000Z",
+          },
+        }),
+      );
+      expect(
+        evaluatePredicate(stillWaiting, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+      ).toMatchObject({
+        status: "terminal",
+        output: { verdict: "PENDING_DEPLOYMENT", exitCode: 3 },
+      });
+    }
+
+    // in_progress DOES clear mergeableState === "waiting".
+    const prClearedByInProgress = applyWebhookEvent(
+      prWaiting,
+      mustNormalize("dep-inprog-clears-ms", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 911, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "in_progress",
+          environment: "production",
+          updated_at: "2026-12-26T12:06:00.000Z",
+        },
+      }),
+    );
+    expect(
+      evaluatePredicate(prClearedByInProgress, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // Snapshot-seeded deployment with state: "waiting" and omitted isPendingProtection
+    // defaults to isPendingProtection: true and triggers PENDING_DEPLOYMENT on pr_ready and deploy.
+    const snapshotWaiting = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: T0,
+      pullRequests: [
+        {
+          number: 89,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          mergeableState: "clean",
+          headSha: SHA_1,
+          labels: [],
+          unresolvedThreads: 0,
+          updatedAt: "2026-12-26T12:00:00.000Z",
+        },
+      ],
+      deployments: [
+        {
+          id: 920,
+          environment: "production",
+          headSha: SHA_1,
+          state: "waiting",
+          updatedAt: "2026-12-26T12:01:00.000Z",
+        },
+      ],
+    });
+    expect(snapshotWaiting.deployments["production:920"]?.isPendingProtection).toBe(true);
+    expect(
+      evaluatePredicate(snapshotWaiting, { kind: "pr_ready", prNumber: 89 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "PENDING_DEPLOYMENT", exitCode: 3, pendingChecks: ["production"] },
+    });
+    expect(
+      evaluatePredicate(
+        snapshotWaiting,
+        { kind: "deploy", environment: "production", headSha: SHA_1 },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "PENDING_DEPLOYMENT", exitCode: 3, pendingChecks: ["production"] },
+    });
+
+    // Out-of-order deployment_status waiting older than deployment_protection_rule approved
+    // must NOT re-arm PENDING_DEPLOYMENT.
+    const outOfOrderWaiting = applyWebhookEvent(
+      depApproved,
+      mustNormalize("dep-wait-stale", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "waiting",
+          environment: "production",
+          updated_at: "2026-12-26T12:01:30.000Z",
+        },
+      }),
+    );
+    expect(outOfOrderWaiting.deployments["production:901"]?.isPendingProtection).toBe(false);
+    expect(outOfOrderWaiting.deployments["production:901"]?.protectionResolvedAt).toBe(
+      depApproved.deployments["production:901"]?.protectionResolvedAt,
+    );
+    expect(
+      evaluatePredicate(outOfOrderWaiting, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // A late deployment_protection_rule approval/rejection for an older waiting deployment
+    // (id: 901, T1) at T3 > T2 must NOT overtake a newer success deployment (id: 902, T2).
+    const olderWaitingThenNewerSuccess = reduceRepoState(readyBase, [
+      mustNormalize("dep-old-wait", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "waiting",
+          environment: "production",
+          updated_at: "2026-12-26T12:01:00.000Z",
+        },
+      }),
+      mustNormalize("dep-new-success", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 902, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "success",
+          environment: "production",
+          updated_at: "2026-12-26T12:05:00.000Z",
+        },
+      }),
+    ]);
+    const lateRuleRes = normalizeGitHubWebhook({
+      deliveryId: "dep-late-reject",
+      event: "deployment_protection_rule",
+      receivedAt: "2026-12-26T12:10:00.000Z",
+      payload: {
+        action: "rejected",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 901, sha: SHA_1 },
+      },
+    });
+    if (!lateRuleRes.ok) {
+      throw new Error("expected normalized late deployment_protection_rule");
+    }
+    const afterLateRule = applyWebhookEvent(olderWaitingThenNewerSuccess, lateRuleRes.record);
+    expect(afterLateRule.deployments["production:901"]?.updatedAt).toBe(
+      "2026-12-26T12:01:00.000Z",
+    );
+    expect(afterLateRule.deployments["production:901"]?.protectionResolvedAt).toBe(
+      "2026-12-26T12:10:00.000Z",
+    );
+    expect(
+      evaluatePredicate(
+        afterLateRule,
+        { kind: "deploy", environment: "production", headSha: SHA_1 },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "DEPLOYED", exitCode: 0 },
+    });
+    expect(
+      evaluatePredicate(afterLateRule, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // Same-second out-of-order deployment_protection_rule(requested) for the SAME id: 901
+    // at T == protectionResolvedAt MUST be suppressed.
+    const sameSecondReq901 = normalizeGitHubWebhook({
+      deliveryId: "dep-same-sec-req-901",
+      event: "deployment_protection_rule",
+      receivedAt: "2026-12-26T12:10:00.000Z",
+      payload: {
+        action: "requested",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 901, sha: SHA_1 },
+      },
+    });
+    if (!sameSecondReq901.ok) {
+      throw new Error("expected normalized same-second requested 901");
+    }
+    const afterSameSecReq901 = applyWebhookEvent(afterLateRule, sameSecondReq901.record);
+    expect(Object.keys(afterSameSecReq901.pendingDeployments)).toEqual([]);
+    expect(
+      evaluatePredicate(afterSameSecReq901, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // A late protectionResolvedAt on id: 901 at T3 MUST NOT suppress a genuine
+    // deployment_protection_rule(requested) for a different deployment id: 902 at T2 < T3.
+    const lateRuleOnly901Res = normalizeGitHubWebhook({
+      deliveryId: "dep-late-reject-only-901",
+      event: "deployment_protection_rule",
+      receivedAt: "2026-12-26T12:10:00.000Z",
+      payload: {
+        action: "rejected",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 901, sha: SHA_1 },
+      },
+    });
+    const req902Res = normalizeGitHubWebhook({
+      deliveryId: "dep-req-902",
+      event: "deployment_protection_rule",
+      receivedAt: "2026-12-26T12:04:00.000Z",
+      payload: {
+        action: "requested",
+        repository: { full_name: REPO },
+        environment: "production",
+        deployment: { id: 902, sha: SHA_1 },
+      },
+    });
+    if (!lateRuleOnly901Res.ok || !req902Res.ok) {
+      throw new Error("expected normalized deployment_protection_rule events");
+    }
+    const only901Waiting = applyWebhookEvent(
+      readyBase,
+      mustNormalize("dep-only-901-wait", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "waiting",
+          environment: "production",
+          updated_at: "2026-12-26T12:01:00.000Z",
+        },
+      }),
+    );
+    const after901RejectedThen902Requested = applyWebhookEvent(
+      applyWebhookEvent(only901Waiting, lateRuleOnly901Res.record),
+      req902Res.record,
+    );
+    expect(Object.keys(after901RejectedThen902Requested.pendingDeployments)).toContain(
+      "dep:902:production",
+    );
+    expect(
+      evaluatePredicate(
+        after901RejectedThen902Requested,
+        { kind: "pr_ready", prNumber: 88 },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "PENDING_DEPLOYMENT", exitCode: 3, pendingChecks: ["production"] },
+    });
+
+    // Same-second waiting (id: 900, seq: 1) + success (id: 901, seq: 2) tie-breaks identically
+    // across deploy (DEPLOYED) and pr_ready (READY).
+    const sameSecondDeps = reduceRepoState(readyBase, [
+      mustNormalize("dep-tie-wait", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 900, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "waiting",
+          environment: "production",
+          updated_at: "2026-12-26T12:10:00.000Z",
+        },
+      }),
+      mustNormalize("dep-tie-ok", "deployment_status", {
+        repository: { full_name: REPO },
+        deployment: { id: 901, sha: SHA_1, environment: "production" },
+        deployment_status: {
+          state: "success",
+          environment: "production",
+          updated_at: "2026-12-26T12:10:00.000Z",
+        },
+      }),
+    ]);
+    expect(
+      evaluatePredicate(
+        sameSecondDeps,
+        { kind: "deploy", environment: "production", headSha: SHA_1 },
+        T0_MS,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "DEPLOYED", exitCode: 0 },
+    });
+    expect(
+      evaluatePredicate(sameSecondDeps, { kind: "pr_ready", prNumber: 88 }, T0_MS),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+  });
 });

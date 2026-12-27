@@ -14,6 +14,7 @@ import {
   getCommentActivityTimestamp,
   type CheckRunRecord,
   type CommitStatusRecord,
+  type DeploymentRecord,
   type PendingDeploymentRecord,
   type PullRequestRecord,
   type RepoState,
@@ -450,14 +451,68 @@ function getMergeQueueRemovalReason(
   return pr.mergeQueueRemovalReason ?? dictGet(state.mergeGroupRemovals, pr.headSha)?.reason;
 }
 
+const PROGRESSED_DEPLOYMENT_STATES: readonly string[] = [
+  "in_progress",
+  "success",
+  "failure",
+  "error",
+];
+
+function compareDeploymentsNewestFirst(a: DeploymentRecord, b: DeploymentRecord): number {
+  const timeCmp = compareIsoTimestamps(b.updatedAt, a.updatedAt);
+  if (timeCmp !== 0) {
+    return timeCmp;
+  }
+  if (b.seq !== a.seq) {
+    return b.seq - a.seq;
+  }
+  return b.id - a.id;
+}
+
+function getLatestDeploymentsByEnv(
+  state: RepoState,
+  headSha: string,
+): Map<string, DeploymentRecord> {
+  const latestByEnv = new Map<string, DeploymentRecord>();
+  for (const dep of Object.values(state.deployments)) {
+    if (dep.headSha !== headSha) {
+      continue;
+    }
+    const envLower = dep.environment.toLowerCase();
+    const prev = latestByEnv.get(envLower);
+    if (prev === undefined || compareDeploymentsNewestFirst(dep, prev) < 0) {
+      latestByEnv.set(envLower, dep);
+    }
+  }
+  return latestByEnv;
+}
+
 function getPendingDeploymentsForSha(
   state: RepoState,
   headSha: string,
 ): readonly PendingDeploymentRecord[] {
   const matches: PendingDeploymentRecord[] = [];
+  const seenEnvs = new Set<string>();
   for (const pd of Object.values(state.pendingDeployments)) {
     if (pd.headSha === headSha) {
       matches.push(pd);
+      seenEnvs.add(pd.environment.toLowerCase());
+    }
+  }
+
+  for (const [envLower, latest] of getLatestDeploymentsByEnv(state, headSha).entries()) {
+    if (latest.isPendingProtection && !seenEnvs.has(envLower)) {
+      seenEnvs.add(envLower);
+      matches.push({
+        key: `dep:${latest.id}:${envLower}`,
+        environment: latest.environment,
+        state: latest.state,
+        deploymentId: latest.id,
+        ...(latest.headSha !== undefined ? { headSha: latest.headSha } : {}),
+        updatedAt: latest.updatedAt,
+        seq: latest.seq,
+        ...(latest.url !== undefined ? { url: latest.url } : {}),
+      });
     }
   }
   return matches;
@@ -943,6 +998,24 @@ function evaluateSinglePrTarget(
   }
 
   if (target.kind === "pr_ready") {
+    if (pr.mergeableState?.toLowerCase() === "waiting") {
+      const hasResolvedDeployment =
+        pr.headSha.length > 0 &&
+        Array.from(getLatestDeploymentsByEnv(state, pr.headSha).values()).some(
+          (dep) =>
+            !dep.isPendingProtection &&
+            PROGRESSED_DEPLOYMENT_STATES.includes(dep.state.toLowerCase()) &&
+            compareIsoTimestamps(dep.updatedAt, pr.updatedAt) >= 0,
+        );
+      if (!hasResolvedDeployment) {
+        return terminal(state, singleLabel, "PENDING_DEPLOYMENT", EXIT_CODE.BLOCKED, {
+          headSha: pr.headSha,
+          reason: "pull request mergeable state is waiting",
+          ...(pr.url !== undefined ? { url: pr.url } : {}),
+        });
+      }
+    }
+
     if (pr.mergeable === "CONFLICTING") {
       return terminal(state, singleLabel, "CONFLICTING", EXIT_CODE.BLOCKED, {
         headSha: pr.headSha,
@@ -1546,25 +1619,67 @@ export function evaluatePredicate(
 
     case "status": {
       const sha = target.headSha ?? target.ref;
-      const entry = dictGet(state.commitStatuses, `${sha}:${target.context}`);
-      if (entry === undefined) {
-        return pending("STATUS_MISSING", [target.context]);
-      }
-      if (entry.state === "pending") {
-        return pending("STATUS_PENDING", [target.context]);
-      }
-      if (entry.state === "success") {
-        return terminal(state, targetLabel, "GREEN", EXIT_CODE.MATCH, {
+      if (!target.context.includes("*") && !target.context.includes("?")) {
+        const entry = dictGet(state.commitStatuses, `${sha}:${target.context}`);
+        if (entry === undefined) {
+          return pending("STATUS_MISSING", [target.context]);
+        }
+        if (entry.state === "pending") {
+          return pending("STATUS_PENDING", [target.context]);
+        }
+        if (entry.state === "success") {
+          return terminal(state, targetLabel, "GREEN", EXIT_CODE.MATCH, {
+            headSha: entry.headSha,
+            reason: entry.state,
+            ...(entry.targetUrl !== undefined ? { url: entry.targetUrl } : {}),
+          });
+        }
+        return terminal(state, targetLabel, "CI_FAILED", EXIT_CODE.NEGATIVE_VERDICT, {
           headSha: entry.headSha,
+          failingChecks: [entry.context],
           reason: entry.state,
           ...(entry.targetUrl !== undefined ? { url: entry.targetUrl } : {}),
         });
       }
-      return terminal(state, targetLabel, "CI_FAILED", EXIT_CODE.NEGATIVE_VERDICT, {
-        headSha: entry.headSha,
-        failingChecks: [entry.context],
-        reason: entry.state,
-        ...(entry.targetUrl !== undefined ? { url: entry.targetUrl } : {}),
+
+      const matches = Object.values(state.commitStatuses).filter(
+        (st) => st.headSha === sha && matchGlob(target.context, st.context),
+      );
+      if (matches.length === 0) {
+        return pending("STATUS_MISSING", [target.context]);
+      }
+
+      const sortLatest = (a: CommitStatusRecord, b: CommitStatusRecord): number => {
+        const cmp = compareIsoTimestamps(b.updatedAt, a.updatedAt);
+        return cmp !== 0 ? cmp : b.context.localeCompare(a.context);
+      };
+
+      const failing = matches
+        .filter((st) => st.state === "failure" || st.state === "error")
+        .sort(sortLatest);
+      if (failing.length > 0) {
+        const latestFailing = failing[0];
+        return terminal(state, targetLabel, "CI_FAILED", EXIT_CODE.NEGATIVE_VERDICT, {
+          ...(latestFailing !== undefined ? { headSha: latestFailing.headSha } : {}),
+          failingChecks: failing.map((st) => st.context),
+          ...(latestFailing !== undefined ? { reason: latestFailing.state } : {}),
+          ...(latestFailing?.targetUrl !== undefined ? { url: latestFailing.targetUrl } : {}),
+        });
+      }
+
+      const pendingMatches = matches.filter((st) => st.state === "pending");
+      if (pendingMatches.length > 0) {
+        return pending(
+          "STATUS_PENDING",
+          pendingMatches.map((st) => st.context),
+        );
+      }
+
+      const latestSuccess = [...matches].sort(sortLatest)[0];
+      return terminal(state, targetLabel, "GREEN", EXIT_CODE.MATCH, {
+        ...(latestSuccess !== undefined ? { headSha: latestSuccess.headSha } : {}),
+        ...(latestSuccess !== undefined ? { reason: latestSuccess.state } : {}),
+        ...(latestSuccess?.targetUrl !== undefined ? { url: latestSuccess.targetUrl } : {}),
       });
     }
 
@@ -1827,9 +1942,7 @@ export function evaluatePredicate(
         return pending("AWAITING_DEPLOYMENT", pendingLabelChecks);
       }
 
-      const latest = matchingDeployments.sort((a, b) =>
-        compareIsoTimestamps(b.updatedAt, a.updatedAt),
-      )[0];
+      const latest = matchingDeployments.sort(compareDeploymentsNewestFirst)[0];
       if (latest === undefined) {
         return pending("AWAITING_DEPLOYMENT", pendingLabelChecks);
       }
