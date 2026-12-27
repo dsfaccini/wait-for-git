@@ -22,7 +22,7 @@ Then verify your Gateway domain via `POST https://api.<domain>/v1/relay/verify`.
 
 ## 2-Click Sovereign App
 
-For complete webhook isolation, generate the minimal read-only GitHub App Manifest JSON and run Sovereign App setup:
+Generate the manifest interactively in the [Console Manifest Generator](/console/#sovereign-manifest), or generate the minimal read-only GitHub App Manifest JSON from the CLI and run Sovereign App setup:
 
 ```bash
 wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-manifest

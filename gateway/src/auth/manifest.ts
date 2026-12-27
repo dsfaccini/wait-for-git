@@ -164,6 +164,17 @@ export function isForbiddenHost(rawHostname: string): boolean {
 }
 
 export function validateGatewayOrigin(rawOrigin: string): string {
+  if (rawOrigin.length === 0) {
+    throw new Error("gatewayOrigin must be a valid URL");
+  }
+  if (/[\u0000-\u001f\u007f\s\\]/.test(rawOrigin)) {
+    throw new Error("gatewayOrigin must not contain whitespace, control characters, or backslashes");
+  }
+  if (rawOrigin.includes("@") || rawOrigin.includes("?") || rawOrigin.includes("#")) {
+    throw new Error(
+      "gatewayOrigin must not embed credentials, query parameters, or fragments",
+    );
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawOrigin);
