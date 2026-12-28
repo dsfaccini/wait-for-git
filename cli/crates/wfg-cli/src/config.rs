@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::docs::EMBEDDED_SKILL_MD;
 
-pub const DEFAULT_GATEWAY_URL: &str = "https://waitforgit.dev";
+pub const DEFAULT_GATEWAY_URL: &str = "https://api.waitforgit.dev";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

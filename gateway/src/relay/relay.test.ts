@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryRepoHubSqlAdapter } from "../do/ring-buffer.js";
 import {
+  DEFAULT_RELAY_TIMEOUT_MS,
   InMemoryRelayQuotaStore,
   OfficialAppRelay,
   RELAY_SIGNATURE_HEADER,
@@ -608,5 +609,6 @@ describe("Relay signing, quota meter, circuit breaker, and forwarding", () => {
     if (!malformedPercent.ok) {
       expect(malformedPercent.reason).toBe("path_traversal");
     }
+    expect(DEFAULT_RELAY_TIMEOUT_MS).toBe(2_000);
   });
 });

@@ -1,3 +1,4 @@
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 import {
   GitHubInstallationReposResponseSchema,
   GitHubInstallationsResponseSchema,
@@ -12,7 +13,7 @@ export const DEFAULT_GITHUB_REST_TIMEOUT_MS = 10_000;
 export const MAX_GITHUB_REST_TIMEOUT_MS = 60_000;
 
 const PER_PAGE = 100;
-const MAX_PAGES = 10;
+const MAX_PAGES = PLATFORM_LIMITS.maxPagesPerGitHubList;
 const PRINTABLE_NON_WS_ASCII_REGEX = /^[\x21-\x7e]+$/;
 const LINK_NEXT_REL_REGEX = /;\s*rel="next"/i;
 
@@ -21,6 +22,7 @@ export interface GitHubRestAuthClientOptions {
   readonly allowLoopbackHttp?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly maxPages?: number;
 }
 
 function isStrictLoopbackHost(hostname: string): boolean {
@@ -90,6 +92,10 @@ export function createGitHubRestAuthClient(
     );
   }
   const fetchFn = options.fetchImpl ?? fetch;
+  const maxPages = options.maxPages ?? MAX_PAGES;
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0) {
+    throw new Error("GitHub API maxPages must be a positive safe integer");
+  }
 
   async function fetchJsonPage(
     pathAndQuery: string,
@@ -140,7 +146,7 @@ export function createGitHubRestAuthClient(
       const installations: GitHubInstallationsResponse["installations"] = [];
       let totalCount: number | undefined;
       let truncatedAtLimit = false;
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
+      for (let page = 1; page <= maxPages; page += 1) {
         const result = await fetchJsonPage(
           `/user/installations?per_page=${String(PER_PAGE)}&page=${String(page)}`,
           token,
@@ -154,7 +160,7 @@ export function createGitHubRestAuthClient(
         }
         const pageItems = parsed.data.installations;
         installations.push(...pageItems);
-        if (page === MAX_PAGES) {
+        if (page === maxPages) {
           if (result.hasNextLink || (pageItems.length === PER_PAGE && totalCount === undefined)) {
             truncatedAtLimit = true;
           }
@@ -188,7 +194,7 @@ export function createGitHubRestAuthClient(
       const repositories: GitHubInstallationReposResponse["repositories"] = [];
       let totalCount: number | undefined;
       let truncatedAtLimit = false;
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
+      for (let page = 1; page <= maxPages; page += 1) {
         const result = await fetchJsonPage(
           `/user/installations/${encodedId}/repositories?per_page=${String(PER_PAGE)}&page=${String(page)}`,
           token,
@@ -202,7 +208,7 @@ export function createGitHubRestAuthClient(
         }
         const pageItems = parsed.data.repositories;
         repositories.push(...pageItems);
-        if (page === MAX_PAGES) {
+        if (page === maxPages) {
           if (result.hasNextLink || (pageItems.length === PER_PAGE && totalCount === undefined)) {
             truncatedAtLimit = true;
           }

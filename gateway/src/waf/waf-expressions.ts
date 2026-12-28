@@ -97,6 +97,63 @@ const BLOCK_OR_CHALLENGE_ACTIONS: ReadonlySet<string> = new Set([
   "interactive_challenge",
 ]);
 
+function formatPathMatch(paths: readonly string[]): string {
+  const [singlePath] = paths;
+  if (paths.length === 1 && singlePath !== undefined) {
+    return `http.request.uri.path eq "${singlePath}"`;
+  }
+  const pathSet = paths.map((path) => `"${path}"`).join(" ");
+  return `http.request.uri.path in {${pathSet}}`;
+}
+
+function buildEdgePrecheckExpression(
+  routes: readonly GatewayRoute[],
+  apiHost: string,
+): string {
+  const clauses: string[] = [
+    "len(http.request.uri.query) gt 4096",
+    '(http.request.method eq "GET" and has_key(http.request.headers, "content-length") and http.request.headers["content-length"][0] ne "0")',
+  ];
+
+  const webhookHeaderPaths = routes
+    .filter((route) => route.requiresWebhookHeaders === true)
+    .map((route) => route.path);
+  if (webhookHeaderPaths.length > 0) {
+    clauses.push(
+      `(${formatPathMatch(webhookHeaderPaths)} and (not has_key(http.request.headers, "x-hub-signature-256") or not starts_with(lower(http.request.headers["x-hub-signature-256"][0]), "sha256=") or not has_key(http.request.headers, "x-github-event") or not has_key(http.request.headers, "x-github-delivery") or not has_key(http.request.headers, "content-type") or not starts_with(lower(http.request.headers["content-type"][0]), "application/json")))`,
+    );
+  }
+
+  const machineKeyPaths = routes
+    .filter((route) => route.requiresMachineKey === true)
+    .map((route) => route.path);
+  if (machineKeyPaths.length > 0) {
+    clauses.push(
+      `(${formatPathMatch(machineKeyPaths)} and (not has_key(http.request.headers, "authorization") or not starts_with(lower(http.request.headers["authorization"][0]), "bearer wfg_")))`,
+    );
+  }
+
+  const websocketPaths = routes
+    .filter((route) => route.requiresWebSocketUpgrade === true)
+    .map((route) => route.path);
+  if (websocketPaths.length > 0) {
+    clauses.push(
+      `(${formatPathMatch(websocketPaths)} and (not has_key(http.request.headers, "upgrade") or lower(http.request.headers["upgrade"][0]) ne "websocket"))`,
+    );
+  }
+
+  const jsonPostPaths = routes
+    .filter((route) => route.requiresJsonPostBody === true)
+    .map((route) => route.path);
+  if (jsonPostPaths.length > 0) {
+    clauses.push(
+      `(${formatPathMatch(jsonPostPaths)} and http.request.method eq "POST" and (not has_key(http.request.headers, "content-type") or not starts_with(lower(http.request.headers["content-type"][0]), "application/json")))`,
+    );
+  }
+
+  return `(lower(http.host) eq "${apiHost}" and (${clauses.join(" or ")}))`;
+}
+
 function formatRoutePredicate(route: GatewayRoute): string {
   const pathExpr = `http.request.uri.path eq "${route.path}" and raw.http.request.uri.path eq "${route.path}"`;
   const [singleMethod] = route.methods;
@@ -185,6 +242,12 @@ export function buildGatewayWafRules(
       expression: closedRouteExpression,
     },
     {
+      ref: "wfg_api_edge_precheck",
+      action: "block",
+      enabled: true,
+      expression: buildEdgePrecheckExpression(routes, apiHost),
+    },
+    {
       ref: "wfg_block_foreign_workers",
       action: "block",
       enabled: true,
@@ -244,6 +307,9 @@ function checkCommonExpressionConstraints(
     errors.push(`${ruleRef}: expression contains forbidden regex operator "matches"`);
   }
   const lowerExpression = expression.toLowerCase();
+  if (lowerExpression.includes("http.request.body.size")) {
+    errors.push(`${ruleRef}: expression contains Enterprise-only field "http.request.body.size"`);
+  }
   if (lowerExpression.includes(CLOUDFLARE_FREE_LIMITS.sharedCrossZoneWorkerIpv6)) {
     errors.push(
       `${ruleRef}: action "${action}" must not reference shared cross-zone Worker IP ${CLOUDFLARE_FREE_LIMITS.sharedCrossZoneWorkerIpv6}`,

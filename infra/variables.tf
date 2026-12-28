@@ -193,7 +193,7 @@ variable "access_team_domain" {
 variable "rate_limit_requests_per_10s" {
   description = "Maximum requests per 10-second window per colo and client IP on sensitive Gateway routes."
   type        = number
-  default     = 60
+  default     = 20
 
   validation {
     condition     = var.rate_limit_requests_per_10s >= 1 && floor(var.rate_limit_requests_per_10s) == var.rate_limit_requests_per_10s

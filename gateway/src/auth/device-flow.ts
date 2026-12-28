@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 import {
   type MachineKeyStore,
   bytesToBase64Url,
@@ -14,7 +15,7 @@ import { isForbiddenHost } from "./manifest.js";
 export const DEFAULT_OAUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 export const MAX_OAUTH_CHALLENGE_TTL_MS = 15 * 60 * 1000;
 export const MAX_AUTH_EXCHANGE_BODY_BYTES = 64 * 1024;
-export const MAX_UNNARROWED_INSTALLATIONS = 25;
+export const MAX_UNNARROWED_INSTALLATIONS = PLATFORM_LIMITS.maxInstallationsPerExchange;
 
 const PKCE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
 const BASE64URL_43_REGEX = /^[A-Za-z0-9_-]{43}$/;
@@ -215,7 +216,11 @@ export const AuthExchangeRequestSchema = z
     githubAccessToken: z.string().regex(PRINTABLE_NON_WS_TOKEN_REGEX),
     label: z.string().trim().min(1).max(100).optional(),
     repos: z.array(z.string().trim().min(3).max(200)).min(1).max(200).optional(),
-    installationIds: z.array(z.number().int().positive()).min(1).max(100).optional(),
+    installationIds: z
+      .array(z.number().int().positive())
+      .min(1)
+      .max(MAX_UNNARROWED_INSTALLATIONS)
+      .optional(),
   })
   .strict();
 
@@ -231,6 +236,33 @@ export interface HandleAuthExchangeDeps {
   readonly github: GitHubAuthClient;
   readonly store: MachineKeyStore;
   readonly nowIso?: string;
+  readonly admitAuthExchange?: (
+    ownerUserId: number,
+  ) => Promise<
+    | {
+        readonly allowed: true;
+        readonly retryAfterSeconds: number;
+        readonly resetAt?: string;
+      }
+    | {
+        readonly allowed: false;
+        readonly reason: "owner_quota_exceeded" | "global_budget_exceeded";
+        readonly retryAfterSeconds: number;
+        readonly resetAt?: string;
+      }
+  >;
+  readonly checkGlobalBudget?: () => Promise<{
+    readonly allowed: boolean;
+    readonly retryAfterSeconds: number;
+    readonly resetAt?: string;
+  }>;
+  readonly checkOwnerBudget?: (
+    ownerUserId: number,
+  ) => Promise<{
+    readonly allowed: boolean;
+    readonly retryAfterSeconds: number;
+    readonly resetAt?: string;
+  }>;
 }
 
 function jsonNoStore(body: unknown, status: number, extraHeaders?: Record<string, string>): Response {
@@ -355,6 +387,44 @@ export async function handleAuthExchange(
   const parsedUser = GitHubUserSchema.safeParse(rawUser);
   if (!parsedUser.success) {
     return jsonNoStore({ error: "invalid_github_user_response" }, 502);
+  }
+
+  if (deps.admitAuthExchange !== undefined) {
+    const admitted = await deps.admitAuthExchange(parsedUser.data.id);
+    if (!admitted.allowed) {
+      return jsonNoStore(
+        {
+          error:
+            admitted.reason === "owner_quota_exceeded"
+              ? "auth_exchange_rate_exceeded"
+              : "global_daily_budget_exceeded",
+        },
+        429,
+        { "Retry-After": String(Math.max(1, Math.ceil(admitted.retryAfterSeconds))) },
+      );
+    }
+  } else {
+    if (deps.checkOwnerBudget !== undefined) {
+      const ownerBudget = await deps.checkOwnerBudget(parsedUser.data.id);
+      if (!ownerBudget.allowed) {
+        return jsonNoStore(
+          { error: "auth_exchange_rate_exceeded" },
+          429,
+          { "Retry-After": String(Math.max(1, Math.ceil(ownerBudget.retryAfterSeconds))) },
+        );
+      }
+    }
+
+    if (deps.checkGlobalBudget !== undefined) {
+      const globalBudget = await deps.checkGlobalBudget();
+      if (!globalBudget.allowed) {
+        return jsonNoStore(
+          { error: "global_daily_budget_exceeded" },
+          429,
+          { "Retry-After": String(Math.max(1, Math.ceil(globalBudget.retryAfterSeconds))) },
+        );
+      }
+    }
   }
 
   let rawInstallations: unknown;

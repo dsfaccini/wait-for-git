@@ -30,20 +30,29 @@ import {
   type RepoState,
 } from "./engine/index.js";
 import {
+  OwnerWebhookQuotaExceededError,
   RepoInstallationRegistry,
   authorizeMachineKeyRepo,
   createGatewayHandler,
   summarizeRepoState,
   toHubIncomingEvent,
+  type BudgetCheckOutcome,
   type OAuthChallengeStore,
   type RelayChallengeStore,
   type RepoStateQueryResult,
   type WebhookDispatchResult,
 } from "./hub-runtime.js";
 import {
+  PLATFORM_LIMITS,
+  computeUtcWindow,
+  resolvePlatformLimits,
+  type ResolvedPlatformLimits,
+} from "./policies/platform-limits.js";
+import {
   ControlPlaneDO,
   RemoteControlPlaneClient,
   forwardOfficialAppRelay,
+  type RelayTargetBinding,
 } from "./registry/index.js";
 import type { SsrfGuardOptions } from "./relay/index.js";
 import type { NormalizedWebhookRecord } from "./webhooks/index.js";
@@ -66,6 +75,15 @@ export interface Env {
   readonly WFG_ALLOW_LOOPBACK_GITHUB?: string;
   readonly RELAY_SIGNING_SECRET?: string;
   readonly RELAY_DEFAULT_MONTHLY_LIMIT?: string;
+  readonly WFG_GLOBAL_INGEST_PAUSED?: string;
+  readonly WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY?: string;
+  readonly WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY?: string;
+  readonly WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY?: string;
+  readonly WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY?: string;
+}
+
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
 }
 
 export interface WorkerFetchOptions {
@@ -75,10 +93,20 @@ export interface WorkerFetchOptions {
   readonly nowMs?: () => number;
 }
 
-const DEFAULT_RELAY_MONTHLY_LIMIT = 10_000;
 const REVOKED_KEY_RETENTION_MS = 48 * 3600 * 1000;
 const MAX_SEEDED_REPO_INSTALLATIONS = 200;
 const OWNER_SEGMENT_REGEX = /^[a-z0-9_.-]+$/;
+
+function limitsFromEnv(env: Env): ResolvedPlatformLimits {
+  return resolvePlatformLimits({
+    RELAY_DEFAULT_MONTHLY_LIMIT: env.RELAY_DEFAULT_MONTHLY_LIMIT,
+    WFG_GLOBAL_INGEST_PAUSED: env.WFG_GLOBAL_INGEST_PAUSED,
+    WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY: env.WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY,
+    WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY: env.WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY,
+    WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY: env.WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY,
+    WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY: env.WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY,
+  });
+}
 
 function normalizeOwnerSlug(raw: string): string | null {
   const owner = raw.trim().toLowerCase();
@@ -124,21 +152,6 @@ function setRecordEntry(
   });
 }
 
-function parseMonthlyRelayLimit(raw: string | undefined): number {
-  if (raw === undefined) {
-    return DEFAULT_RELAY_MONTHLY_LIMIT;
-  }
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return DEFAULT_RELAY_MONTHLY_LIMIT;
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    return DEFAULT_RELAY_MONTHLY_LIMIT;
-  }
-  return parsed;
-}
-
 export async function buildRelayTargetId(
   ownerUserId: number,
   host: string,
@@ -155,6 +168,7 @@ export async function buildRelayTargetId(
 const DoWebhookBodySchema = z.object({
   repo: z.string().min(1),
   installationId: z.number().int().positive().optional(),
+  quotaAdmitted: z.boolean().optional(),
   nowMs: z.number().int().nonnegative(),
   record: z.custom<NormalizedWebhookRecord>(
     (value) => typeof value === "object" && value !== null && "event" in value && "detail" in value,
@@ -254,6 +268,7 @@ function adaptRepoHubSql(
 
 export class RepoHubDO implements DurableObject {
   private readonly ctx: RepoHubContextLike;
+  private readonly env: Env;
   private readonly core: RepoHubCore;
   private readonly repoStates = new Map<string, RepoState>();
   private readonly socketScopes = new Map<
@@ -267,8 +282,9 @@ export class RepoHubDO implements DurableObject {
   >();
   private readonly installationRegistry = new RepoInstallationRegistry();
 
-  public constructor(ctx: RepoHubContextLike, _env: Env) {
+  public constructor(ctx: RepoHubContextLike, env: Env) {
     this.ctx = ctx;
+    this.env = env;
     const sql = adaptRepoHubSql(this.ctx.storage.sql, (fn) =>
       this.ctx.storage.transactionSync(fn),
     );
@@ -283,6 +299,9 @@ export class RepoHubDO implements DurableObject {
     );
     sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_socket_scopes (socket_id TEXT PRIMARY KEY, key_id TEXT NOT NULL, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL, owner_login TEXT)",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_webhook_quotas (window_kind TEXT PRIMARY KEY, window_id TEXT NOT NULL, count INTEGER NOT NULL)",
     );
     try {
       sql.exec("ALTER TABLE repo_hub_socket_scopes ADD COLUMN owner_login TEXT");
@@ -455,9 +474,71 @@ export class RepoHubDO implements DurableObject {
     return rows.length > 0;
   }
 
+  private consumeWebhookQuota(
+    nowMs: number,
+  ):
+    | { readonly allowed: true }
+    | { readonly allowed: false; readonly scope: "minute" | "day"; readonly retryAfterSeconds: number } {
+    const limits = limitsFromEnv(this.env);
+    const minuteWindow = computeUtcWindow("utc_minute", nowMs);
+    const dayWindow = computeUtcWindow("utc_day", nowMs);
+
+    return this.ctx.storage.transactionSync(() => {
+      const readCount = (windowKind: "minute" | "day", windowId: string): number => {
+        const rows = this.ctx.storage.sql
+          .exec(
+            "SELECT window_id, count FROM repo_hub_webhook_quotas WHERE window_kind = ?",
+            windowKind,
+          )
+          .toArray();
+        const row = rows[0];
+        if (row === undefined || row["window_id"] !== windowId) {
+          return 0;
+        }
+        const raw = row["count"];
+        return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+      };
+
+      const minuteCount = readCount("minute", minuteWindow.windowId);
+      if (minuteCount >= limits.maxWebhookBurstPerOwnerPerMinute) {
+        return {
+          allowed: false,
+          scope: "minute",
+          retryAfterSeconds: minuteWindow.retryAfterSeconds,
+        };
+      }
+
+      const dayCount = readCount("day", dayWindow.windowId);
+      if (dayCount >= limits.maxWebhooksPerOwnerPerDay) {
+        return {
+          allowed: false,
+          scope: "day",
+          retryAfterSeconds: dayWindow.retryAfterSeconds,
+        };
+      }
+
+      this.ctx.storage.sql.exec(
+        "INSERT INTO repo_hub_webhook_quotas (window_kind, window_id, count) VALUES (?, ?, ?) ON CONFLICT(window_kind) DO UPDATE SET window_id = excluded.window_id, count = excluded.count",
+        "minute",
+        minuteWindow.windowId,
+        minuteCount + 1,
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT INTO repo_hub_webhook_quotas (window_kind, window_id, count) VALUES (?, ?, ?) ON CONFLICT(window_kind) DO UPDATE SET window_id = excluded.window_id, count = excluded.count",
+        "day",
+        dayWindow.windowId,
+        dayCount + 1,
+      );
+      return { allowed: true };
+    });
+  }
+
   private persistInstallation(repo: string, installationId: number): void {
     const key = normalizeRepoSlug(repo);
     if (key === null || !Number.isSafeInteger(installationId) || installationId <= 0) {
+      return;
+    }
+    if (this.installationRegistry.get(key) === installationId) {
       return;
     }
     this.installationRegistry.record(key, installationId);
@@ -619,6 +700,25 @@ export class RepoHubDO implements DurableObject {
       if (!parsed.success) {
         return Response.json({ error: "invalid_webhook_dispatch" }, { status: 400 });
       }
+      if (parsed.data.quotaAdmitted !== true) {
+        const quotaCheck = this.consumeWebhookQuota(parsed.data.nowMs);
+        if (!quotaCheck.allowed) {
+          return Response.json(
+            {
+              error: "owner_webhook_quota_exceeded",
+              scope: quotaCheck.scope,
+              retryAfterSeconds: quotaCheck.retryAfterSeconds,
+            },
+            {
+              status: 429,
+              headers: {
+                "Retry-After": String(quotaCheck.retryAfterSeconds),
+                "Cache-Control": "no-store",
+              },
+            },
+          );
+        }
+      }
       const key = parsed.data.repo.toLowerCase();
       if (parsed.data.installationId !== undefined) {
         this.persistInstallation(key, parsed.data.installationId);
@@ -751,6 +851,13 @@ export class RepoHubDO implements DurableObject {
       if (this.isKeyRevoked(parsedMeta.data.keyId)) {
         return jsonNoStore({ error: "key_revoked" }, 403);
       }
+      const capacity = this.core.checkSocketCapacity(parsedMeta.data.keyId, Date.now());
+      if (!capacity.allowed) {
+        return jsonNoStore(
+          { error: "socket_limit_exceeded", scope: capacity.scope },
+          429,
+        );
+      }
 
       const pair = new WebSocketPair();
       const client = pair[0];
@@ -816,15 +923,70 @@ export class RepoHubDO implements DurableObject {
 
 export function createWorkerFetch(
   options: WorkerFetchOptions = {},
-): (request: Request, env: Env) => Promise<Response> {
+): (
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContextLike,
+) => Promise<Response> {
   const nowMsFn = options.nowMs ?? (() => Date.now());
 
-  return async (request: Request, env: Env): Promise<Response> => {
+  type GlobalTripKey = "webhooks" | "auth_exchanges" | "relay_deliveries";
+  const globalTripUntilMs = new Map<
+    GlobalTripKey,
+    { readonly untilMs: number; readonly resetAt: string }
+  >();
+
+  const getTrippedBudget = (
+    key: GlobalTripKey,
+    nowMs: number,
+  ): BudgetCheckOutcome | null => {
+    const entry = globalTripUntilMs.get(key);
+    if (entry === undefined) {
+      return null;
+    }
+    if (nowMs >= entry.untilMs) {
+      globalTripUntilMs.delete(key);
+      return null;
+    }
+    const resetMs = Date.parse(entry.resetAt);
+    const retryAfterSeconds = Number.isFinite(resetMs)
+      ? Math.max(1, Math.ceil((resetMs - nowMs) / 1000))
+      : Math.max(1, Math.ceil((entry.untilMs - nowMs) / 1000));
+    return {
+      allowed: false,
+      retryAfterSeconds,
+      resetAt: entry.resetAt,
+    };
+  };
+
+  const markBudgetTripped = (
+    key: GlobalTripKey,
+    resetAt: string,
+    nowMs: number,
+    tripTtlMs: number,
+  ): void => {
+    const resetMs = Date.parse(resetAt);
+    const untilMs = Number.isFinite(resetMs)
+      ? Math.min(nowMs + tripTtlMs, resetMs)
+      : nowMs + tripTtlMs;
+    if (untilMs > nowMs) {
+      globalTripUntilMs.set(key, { untilMs, resetAt });
+    }
+  };
+
+  return async (
+    request: Request,
+    env: Env,
+    ctx?: ExecutionContextLike,
+  ): Promise<Response> => {
+    const limits = limitsFromEnv(env);
     const controlPlane =
       env.CONTROL_PLANE !== undefined
         ? new RemoteControlPlaneClient(env.CONTROL_PLANE.getByName("global"))
         : undefined;
     const reqPathname = new URL(request.url).pathname;
+    let admittedRelayTargets: readonly RelayTargetBinding[] | undefined;
+
     let github: GitHubAuthClient | undefined = options.github;
     if (github === undefined && reqPathname === "/v1/auth/exchange") {
       try {
@@ -895,7 +1057,16 @@ export function createWorkerFetch(
       ...(github !== undefined ? { github } : {}),
       keyStore: controlPlane ?? sharedKeyStore,
       installationRegistry: sharedInstallationRegistry,
-      ...(controlPlane !== undefined ? { installationStore: controlPlane } : {}),
+      ...(controlPlane !== undefined
+        ? {
+            installationStore: {
+              record: async (repo: string, installationId: number) => {
+                await controlPlane.record(repo, installationId);
+              },
+              getAll: (repo: string) => controlPlane.getAll(repo),
+            },
+          }
+        : {}),
       ...(controlPlane !== undefined
         ? { oauthChallenges: controlPlane }
         : sharedOAuthChallenges !== undefined
@@ -906,6 +1077,132 @@ export function createWorkerFetch(
         : sharedRelayChallenges !== undefined
           ? { relayChallenges: sharedRelayChallenges }
           : {}),
+      ingestPaused: limits.ingestPaused,
+      ...(ctx !== undefined
+        ? {
+            scheduleBackground: (promise: Promise<unknown>) => {
+              ctx.waitUntil(promise);
+            },
+          }
+        : {}),
+      ...(controlPlane !== undefined
+        ? {
+            isGlobalWebhookTripped: (nowMs) => getTrippedBudget("webhooks", nowMs),
+            isGlobalAuthExchangeTripped: (nowMs) => getTrippedBudget("auth_exchanges", nowMs),
+            admitWebhook: async (input) => {
+              const tripped = getTrippedBudget("webhooks", input.nowMs);
+              if (tripped !== null) {
+                return {
+                  allowed: false,
+                  reason: "global_budget_exceeded",
+                  retryAfterSeconds: tripped.retryAfterSeconds,
+                  resetAt: tripped.resetAt,
+                };
+              }
+              const owner = extractOwnerFromRepo(input.repo);
+              if (owner === null) {
+                throw new Error(`Invalid repository slug: ${input.repo}`);
+              }
+              const includeRelayTargets =
+                env.RELAY_SIGNING_SECRET !== undefined &&
+                env.RELAY_SIGNING_SECRET.length > 0;
+              const admitted = await controlPlane.admitWebhook({
+                owner,
+                repo: input.repo,
+                ...(input.installationId !== undefined
+                  ? { installationId: input.installationId }
+                  : {}),
+                includeRelayTargets,
+                ownerMinuteLimit: limits.maxWebhookBurstPerOwnerPerMinute,
+                ownerDailyLimit: limits.maxWebhooksPerOwnerPerDay,
+                globalDailyLimit: limits.maxGlobalWebhooksPerDay,
+                nowMs: input.nowMs,
+              });
+              if (!admitted.allowed) {
+                if (admitted.reason === "global_budget_exceeded") {
+                  markBudgetTripped(
+                    "webhooks",
+                    admitted.resetAt,
+                    input.nowMs,
+                    limits.globalTripCacheTtlMs,
+                  );
+                }
+                return admitted;
+              }
+              admittedRelayTargets = admitted.relayTargets;
+              return {
+                allowed: true,
+                retryAfterSeconds: admitted.retryAfterSeconds,
+                resetAt: admitted.resetAt,
+              };
+            },
+            admitAuthExchange: async (ownerUserId, nowMs) => {
+              const tripped = getTrippedBudget("auth_exchanges", nowMs);
+              if (tripped !== null) {
+                return {
+                  allowed: false,
+                  reason: "global_budget_exceeded",
+                  retryAfterSeconds: tripped.retryAfterSeconds,
+                  resetAt: tripped.resetAt,
+                };
+              }
+              const result = await controlPlane.admitAuthExchange({
+                ownerUserId,
+                ownerDailyLimit: limits.maxAuthExchangesPerOwnerPerDay,
+                globalDailyLimit: limits.maxGlobalAuthExchangesPerDay,
+                nowMs,
+              });
+              if (!result.allowed && result.reason === "global_budget_exceeded") {
+                markBudgetTripped(
+                  "auth_exchanges",
+                  result.resetAt,
+                  nowMs,
+                  limits.globalTripCacheTtlMs,
+                );
+              }
+              return result;
+            },
+            checkKeyMutationBudget: async (ownerUserId, nowMs) => {
+              const result = await controlPlane.consumeBudget(
+                `owner:${String(ownerUserId)}:key_mutations`,
+                "utc_day",
+                limits.maxKeyMutationsPerOwnerPerDay,
+                nowMs,
+              );
+              return {
+                allowed: result.allowed,
+                retryAfterSeconds: result.retryAfterSeconds,
+                resetAt: result.resetAt,
+              };
+            },
+            checkRelayVerifyBudget: async (ownerUserId, nowMs) => {
+              const hourRes = await controlPlane.consumeBudget(
+                `owner:${String(ownerUserId)}:relay_probes_hr`,
+                "utc_hour",
+                limits.maxRelayVerifyProbesPerOwnerPerHour,
+                nowMs,
+              );
+              if (!hourRes.allowed) {
+                return {
+                  allowed: false,
+                  retryAfterSeconds: hourRes.retryAfterSeconds,
+                  resetAt: hourRes.resetAt,
+                };
+              }
+              const dayRes = await controlPlane.consumeBudget(
+                `owner:${String(ownerUserId)}:relay_probes_day`,
+                "utc_day",
+                limits.maxRelayVerifyProbesPerOwnerPerDay,
+                nowMs,
+              );
+              return {
+                allowed: dayRes.allowed,
+                retryAfterSeconds: dayRes.retryAfterSeconds,
+                resetAt: dayRes.resetAt,
+              };
+            },
+          }
+        : {}),
       onKeyRevoked: async (keyId, record) => {
         const shards = new Set<string>();
         for (const repo of record.allowedRepos) {
@@ -951,7 +1248,7 @@ export function createWorkerFetch(
       ...(controlPlane !== undefined
         ? {
             onRelayVerified: async (ctx) => {
-              const monthlyLimit = parseMonthlyRelayLimit(env.RELAY_DEFAULT_MONTHLY_LIMIT);
+              const monthlyLimit = limits.defaultRelayMonthlyLimitPerOwner;
               for (const scope of ctx.resolvedScopes) {
                 const targetId = await buildRelayTargetId(
                   ctx.record.ownerUserId,
@@ -975,7 +1272,7 @@ export function createWorkerFetch(
                 });
               }
             },
-            onWebhookRelay: async (ctx) => {
+            onWebhookRelay: async (relayCtx) => {
               if (
                 env.RELAY_SIGNING_SECRET === undefined ||
                 env.RELAY_SIGNING_SECRET.length === 0
@@ -983,35 +1280,95 @@ export function createWorkerFetch(
                 return;
               }
               try {
-                const targets = await controlPlane.lookupRelayTargets({
-                  repo: ctx.repo,
-                  ...(ctx.installationId !== undefined
-                    ? { installationId: ctx.installationId }
-                    : {}),
-                });
+                const targets =
+                  admittedRelayTargets !== undefined
+                    ? admittedRelayTargets
+                    : await controlPlane.lookupRelayTargets({
+                        repo: relayCtx.repo,
+                        ...(relayCtx.installationId !== undefined
+                          ? { installationId: relayCtx.installationId }
+                          : {}),
+                      });
                 if (targets.length === 0) {
+                  return;
+                }
+                const relayNowMs = nowMsFn();
+                if (getTrippedBudget("relay_deliveries", relayNowMs) !== null) {
                   return;
                 }
                 await forwardOfficialAppRelay(
                   {
                     targets,
-                    rawBody: ctx.rawBody,
+                    rawBody: relayCtx.rawBody,
                     relaySecret: env.RELAY_SIGNING_SECRET,
-                    githubSignature256: ctx.signature256,
-                    githubEvent: ctx.event,
-                    githubDelivery: ctx.deliveryId,
-                    nowMs: nowMsFn(),
+                    githubSignature256: relayCtx.signature256,
+                    githubEvent: relayCtx.event,
+                    githubDelivery: relayCtx.deliveryId,
+                    maxMonthlyLimit: limits.defaultRelayMonthlyLimitPerOwner,
+                    nowMs: relayNowMs,
                   },
                   {
                     checkRelayCircuit: (targetId, ts) =>
                       controlPlane.checkRelayCircuit(targetId, ts),
                     consumeRelayQuota: (targetId, limit, ts) =>
                       controlPlane.consumeRelayQuota(targetId, limit, ts),
+                    admitRelayQuota: async (quotaKey, monthlyLimit, ts) => {
+                      const tripped = getTrippedBudget("relay_deliveries", ts);
+                      if (tripped !== null) {
+                        return {
+                          allowed: false,
+                          reason: "global_budget_exceeded",
+                          retryAfterSeconds: tripped.retryAfterSeconds,
+                          resetAt: tripped.resetAt,
+                        };
+                      }
+                      const res = await controlPlane.admitRelayQuota({
+                        quotaKey,
+                        monthlyLimit,
+                        globalDailyLimit: limits.maxGlobalRelayDeliveriesPerDay,
+                        nowMs: ts,
+                      });
+                      if (!res.allowed && res.reason === "global_budget_exceeded") {
+                        markBudgetTripped(
+                          "relay_deliveries",
+                          res.resetAt,
+                          ts,
+                          limits.globalTripCacheTtlMs,
+                        );
+                      }
+                      return res;
+                    },
+                    consumeGlobalRelayBudget: async (ts) => {
+                      const tripped = getTrippedBudget("relay_deliveries", ts);
+                      if (tripped !== null) {
+                        return tripped;
+                      }
+                      const res = await controlPlane.consumeBudget(
+                        "global:relay_deliveries",
+                        "utc_day",
+                        limits.maxGlobalRelayDeliveriesPerDay,
+                        ts,
+                      );
+                      if (!res.allowed) {
+                        markBudgetTripped(
+                          "relay_deliveries",
+                          res.resetAt,
+                          ts,
+                          limits.globalTripCacheTtlMs,
+                        );
+                      }
+                      return {
+                        allowed: res.allowed,
+                        retryAfterSeconds: res.retryAfterSeconds,
+                        resetAt: res.resetAt,
+                      };
+                    },
                     recordRelaySuccess: (targetId) => controlPlane.recordRelaySuccess(targetId),
                     recordRelayProbeSettled: (targetId) =>
                       controlPlane.recordRelayProbeSettled(targetId),
                     recordRelayFailure: (targetId, ts) =>
                       controlPlane.recordRelayFailure(targetId, ts),
+                    timeoutMs: PLATFORM_LIMITS.relayFetchTimeoutMs,
                     ...(options.relayFetchImpl !== undefined
                       ? { fetchImpl: options.relayFetchImpl }
                       : {}),
@@ -1034,10 +1391,28 @@ export function createWorkerFetch(
           body: JSON.stringify({
             repo,
             ...(installationId !== undefined ? { installationId } : {}),
+            ...(controlPlane !== undefined ? { quotaAdmitted: true } : {}),
             nowMs,
             record,
           }),
         });
+        if (resp.status === 429) {
+          const errBody: unknown = await resp.json();
+          const parsedErr = z
+            .object({
+              error: z.string(),
+              scope: z.enum(["minute", "day"]).optional(),
+              retryAfterSeconds: z.number().positive().optional(),
+            })
+            .safeParse(errBody);
+          if (parsedErr.success && parsedErr.data.error === "owner_webhook_quota_exceeded") {
+            throw new OwnerWebhookQuotaExceededError(
+              parsedErr.data.scope ?? "day",
+              parsedErr.data.retryAfterSeconds ?? 60,
+            );
+          }
+          throw new OwnerWebhookQuotaExceededError("day", 60);
+        }
         const body: unknown = await resp.json();
         const parsed = z
           .object({

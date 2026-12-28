@@ -1,4 +1,6 @@
-export const DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES = 5 * 1024 * 1024;
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
+
+export const DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES = PLATFORM_LIMITS.maxWebhookPayloadBytes;
 const MAX_HEADER_LENGTH = 256;
 const SIGNATURE_HEX_PATTERN = /^sha256=([0-9a-fA-F]{64})$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;

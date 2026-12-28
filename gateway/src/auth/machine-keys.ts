@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 
 export const MACHINE_KEY_PREFIX = "wfg_";
 export const MACHINE_KEY_ID_PREFIX = "mk_";
@@ -338,24 +339,35 @@ export async function verifyMachineKey(
   }
   if (nowIso !== undefined) {
     const validatedNow = IsoUtcTimestampSchema.parse(nowIso);
-    await store.touchLastUsed(parsed.data.id, validatedNow);
-    return {
-      ok: true,
-      record: {
-        id: parsed.data.id,
-        tokenHash: parsed.data.tokenHash,
-        prefix: parsed.data.prefix,
-        ownerUserId: parsed.data.ownerUserId,
-        ownerLogin: parsed.data.ownerLogin,
-        allowedInstallations: parsed.data.allowedInstallations,
-        allowedRepos: parsed.data.allowedRepos,
-        label: parsed.data.label,
-        createdAt: parsed.data.createdAt,
-        lastUsedAt: validatedNow,
-        revoked: parsed.data.revoked,
-        revokedAt: parsed.data.revokedAt,
-      },
-    };
+    const nowMs = Date.parse(validatedNow);
+    const lastUsedMs =
+      parsed.data.lastUsedAt !== null ? Date.parse(parsed.data.lastUsedAt) : Number.NaN;
+    const shouldTouch =
+      parsed.data.lastUsedAt === null ||
+      !Number.isFinite(lastUsedMs) ||
+      !Number.isFinite(nowMs) ||
+      nowMs - lastUsedMs >= PLATFORM_LIMITS.machineKeyTouchMinIntervalMs;
+    if (shouldTouch) {
+      await store.touchLastUsed(parsed.data.id, validatedNow);
+      return {
+        ok: true,
+        record: {
+          id: parsed.data.id,
+          tokenHash: parsed.data.tokenHash,
+          prefix: parsed.data.prefix,
+          ownerUserId: parsed.data.ownerUserId,
+          ownerLogin: parsed.data.ownerLogin,
+          allowedInstallations: parsed.data.allowedInstallations,
+          allowedRepos: parsed.data.allowedRepos,
+          label: parsed.data.label,
+          createdAt: parsed.data.createdAt,
+          lastUsedAt: validatedNow,
+          revoked: parsed.data.revoked,
+          revokedAt: parsed.data.revokedAt,
+        },
+      };
+    }
+    return { ok: true, record: parsed.data };
   }
   return { ok: true, record: parsed.data };
 }

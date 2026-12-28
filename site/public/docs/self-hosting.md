@@ -37,7 +37,12 @@ Configure these secrets and environment variables on your self-hosted Workers de
 
 - `GITHUB_WEBHOOK_SECRET` — HMAC-SHA256 webhook verification secret matching your GitHub App.
 - `RELAY_SIGNING_SECRET` — HMAC secret used to sign Official App Relay forwarded webhook deliveries.
-- `RELAY_DEFAULT_MONTHLY_LIMIT` — Optional default monthly delivery limit per Official App Relay target.
+- `RELAY_DEFAULT_MONTHLY_LIMIT` — Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets (default `2,500`, clamped to `<= 2,500`).
+- `WFG_GLOBAL_INGEST_PAUSED` — Set to `"true"` to pause webhook ingestion and `/v1/auth/exchange` (`503 service_paused` with `Retry-After: 300`).
+- `WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY` — Optional global daily webhook budget (default `250,000`, clamped to `<= 250,000`).
+- `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY` — Optional per-owner daily webhook budget (default `10,000`, clamped to `<= 10,000`).
+- `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY` — Optional global daily `/v1/auth/exchange` budget (default `1,000`, clamped to `<= 1,000`).
+- `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY` — Optional global daily Official App Relay delivery budget (default `25,000`, clamped to `<= 25,000`).
 - `GITHUB_API_BASE_URL` — Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
 - `ACCESS_AUD` — Cloudflare Access application audience tag bound to `wfg-admin`.
 - `ACCESS_TEAM_DOMAIN` — Cloudflare Zero Trust team domain bound to `wfg-admin`.

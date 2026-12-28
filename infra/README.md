@@ -11,7 +11,7 @@ Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloud
 ## Prerequisites
 
 - OpenTofu `>= 1.8.0`
-- Built Worker bundles at `gateway/dist/index.js` and `gateway/dist/admin.js`, and static assets in `site/public` (or override `gateway_bundle_path`, `admin_bundle_path`, and `site_assets_directory`)
+- Built Worker bundles at `gateway/dist/index.js` and `gateway/dist/admin.js` (generated with `pnpm --filter @wfg/gateway run build`), and static assets in `site/public` (or override `gateway_bundle_path`, `admin_bundle_path`, and `site_assets_directory`)
 - `CLOUDFLARE_API_TOKEN` exported in the environment with:
   - Account: Workers Scripts (Edit), Access: Apps and Policies (Edit)
   - Zone: Zone (Read), Workers Routes (Edit), Zone WAF (Edit)
@@ -35,7 +35,12 @@ Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Ac
 
 - `GITHUB_WEBHOOK_SECRET`: HMAC-SHA256 webhook verification secret matching your GitHub App.
 - `RELAY_SIGNING_SECRET`: HMAC secret used to sign Official App Relay forwarded webhook deliveries.
-- `RELAY_DEFAULT_MONTHLY_LIMIT`: Optional default monthly delivery limit per Official App Relay target.
+- `RELAY_DEFAULT_MONTHLY_LIMIT`: Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets (default `2,500`, clamped to `<= 2,500`).
+- `WFG_GLOBAL_INGEST_PAUSED`: Set to `"true"` to pause webhook ingestion and `/v1/auth/exchange` (`503 service_paused` with `Retry-After: 300`).
+- `WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY`: Optional global daily webhook budget (default `250,000`, clamped to `<= 250,000`).
+- `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY`: Optional per-owner daily webhook budget (default `10,000`, clamped to `<= 10,000`).
+- `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY`: Optional global daily `/v1/auth/exchange` budget (default `1,000`, clamped to `<= 1,000`).
+- `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY`: Optional global daily Official App Relay delivery budget (default `25,000`, clamped to `<= 25,000`).
 - `GITHUB_API_BASE_URL`: Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
 - `ACCESS_AUD`: Cloudflare Access application audience tag bound to `wfg-admin` by `infra/main.tf`.
 - `ACCESS_TEAM_DOMAIN`: Cloudflare Zero Trust team domain bound to `wfg-admin` by `infra/main.tf`.
@@ -66,8 +71,9 @@ On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment vari
 
 `infra/waf.tf` stays within Cloudflare Free-plan limits:
 
-- 4 custom firewall rules (limit: 5) and 1 rate-limiting rule (limit: 1, `period = 10`, `mitigation_timeout = 10`, `action = "block"`, `characteristics = ["cf.colo.id", "ip.src"]`)
-- Every expression under 4,096 characters, zero `matches` regex operators, and zero Enterprise-only `log` actions
+- 5 custom firewall rules (limit: 5, including `wfg_api_edge_precheck`) and 1 rate-limiting rule (limit: 1, `period = 10`, `mitigation_timeout = 10`, `rate_limit_requests_per_10s = 20`, `action = "block"`, `characteristics = ["cf.colo.id", "ip.src"]`)
+- Every expression under 4,096 characters, zero `matches` regex operators, zero Enterprise-only `http.request.body.size` checks, and zero Enterprise-only `log` actions
+- Worker CPU budgets set to `cpu_ms = 50` on `wfg-gateway` and `wfg-admin`
 - No shared Cloudflare IPs in allow/skip rules and no blocking or trusting of `2a06:98c0:3600::103` (or blocking `2a06:98c0::/29`)
 
 When changing `gateway/src/routes.ts`, update `infra/waf.tf` in the same pull request and run:

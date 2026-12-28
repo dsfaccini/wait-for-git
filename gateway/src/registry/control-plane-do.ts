@@ -26,31 +26,41 @@ import {
   type SsrfGuardOptions,
 } from "../relay/index.js";
 import {
+  PLATFORM_LIMITS,
+  RateBudgetWindowKindSchema,
+  type RateBudgetWindowKind,
+} from "../policies/platform-limits.js";
+import {
   CustodyViolationError,
   DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER,
+  DEFAULT_MAX_GLOBAL_REGISTERED_OWNERS,
   DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE,
+  GlobalOwnerLimitError,
   MachineKeyLimitError,
   RelayChallengeLimitError,
   RelayTargetBindingSchema,
   RelayTargetLimitError,
   SqlMachineKeyStore,
   SqlOAuthChallengeStore,
+  SqlRateBudgetStore,
   SqlRelayChallengeStore,
   SqlRelayRegistry,
   SqlRepoInstallationStore,
   UpsertRelayTargetInputSchema,
   isCustodyViolationError,
+  isGlobalOwnerLimitError,
   isMachineKeyLimitError,
   isRelayChallengeLimitError,
   isRelayTargetLimitError,
+  type RateBudgetResult,
   type RelayTargetBinding,
   type UpsertRelayTargetInput,
 } from "./sql-stores.js";
 
 export const MAX_CONTROL_PLANE_BODY_BYTES = 256 * 1024;
-export const MAX_RELAY_TARGETS_PER_EVENT = 8;
+export const MAX_RELAY_TARGETS_PER_EVENT = PLATFORM_LIMITS.maxRelayTargetsPerEvent;
 const REMOTE_INSTALL_BATCH_CHUNK_SIZE = 500;
 
 export interface ControlPlaneSqlLike {
@@ -264,6 +274,60 @@ const RelayQuotaUsageRequestSchema = z
   })
   .strict();
 
+const RelayQuotaAdmitRequestSchema = z
+  .object({
+    quotaKey: z.string().min(1).max(256),
+    monthlyLimit: z.number().int().positive(),
+    globalDailyLimit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const RelayQuotaAdmitResponseSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(true),
+      quota: z
+        .object({
+          allowed: z.literal(true),
+          used: z.number().int().nonnegative(),
+          limit: z.number().int().positive(),
+          remaining: z.number().int().nonnegative(),
+          month: z.string().min(7).max(7),
+          resetAt: z.string().datetime(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.literal("owner_quota_exceeded"),
+      quota: z
+        .object({
+          allowed: z.literal(false),
+          status: z.literal("quota_exceeded"),
+          used: z.number().int().nonnegative(),
+          limit: z.number().int().nonnegative(),
+          remaining: z.literal(0),
+          month: z.string().min(7).max(7),
+          resetAt: z.string().datetime(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.literal("global_budget_exceeded"),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+]);
+
+export type RelayQuotaAdmitResult = z.infer<typeof RelayQuotaAdmitResponseSchema>;
+
 const RelayCircuitTargetRequestSchema = z
   .object({
     targetId: z.string().min(1).max(256),
@@ -298,6 +362,110 @@ const InstallationByInstallationsRequestSchema = z
     installationIds: z.array(z.number().int().positive()).max(500),
   })
   .strict();
+
+const BudgetConsumeRequestSchema = z
+  .object({
+    bucketKey: z.string().min(1).max(256),
+    windowKind: RateBudgetWindowKindSchema,
+    limit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const RateBudgetResultSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(true),
+      used: z.number().int().nonnegative(),
+      limit: z.number().int().positive(),
+      remaining: z.number().int().nonnegative(),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      used: z.number().int().nonnegative(),
+      limit: z.number().int().nonnegative(),
+      remaining: z.literal(0),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+]);
+
+const AuthAdmitRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    ownerDailyLimit: z.number().int().positive(),
+    globalDailyLimit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const AuthAdmitResponseSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(true),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.enum(["owner_quota_exceeded", "global_budget_exceeded"]),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+]);
+
+export type AuthAdmitResult = z.infer<typeof AuthAdmitResponseSchema>;
+
+const WebhookAdmitRequestSchema = z
+  .object({
+    owner: z.string().min(1).max(100),
+    repo: z.string().min(1).max(200),
+    installationId: z.number().int().positive().optional(),
+    includeRelayTargets: z.boolean().default(false),
+    ownerMinuteLimit: z.number().int().positive(),
+    ownerDailyLimit: z.number().int().positive(),
+    globalDailyLimit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const WebhookAdmitResponseSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.literal("owner_quota_exceeded"),
+      scope: z.enum(["minute", "day"]),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.literal("global_budget_exceeded"),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(true),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+      relayTargets: z.array(RelayTargetBindingSchema),
+    })
+    .strict(),
+]);
+
+export type WebhookAdmitResult = z.infer<typeof WebhookAdmitResponseSchema>;
 
 async function parseJsonRequest(
   request: Request,
@@ -349,21 +517,25 @@ async function parseJsonRequest(
 }
 
 export class ControlPlaneDO implements DurableObject {
+  private readonly sql: SqlStorageAdapter;
   public readonly keys: SqlMachineKeyStore;
   public readonly oauthChallenges: SqlOAuthChallengeStore;
   public readonly relayChallenges: SqlRelayChallengeStore;
   public readonly relayRegistry: SqlRelayRegistry;
   public readonly installations: SqlRepoInstallationStore;
+  public readonly rateBudgets: SqlRateBudgetStore;
 
   public constructor(ctx: ControlPlaneContextLike, _env: unknown) {
     const sql = adaptControlPlaneSql(ctx.storage.sql, (fn) =>
       ctx.storage.transactionSync(fn),
     );
+    this.sql = sql;
     this.keys = new SqlMachineKeyStore(sql);
     this.oauthChallenges = new SqlOAuthChallengeStore(sql);
     this.relayChallenges = new SqlRelayChallengeStore(sql);
     this.relayRegistry = new SqlRelayRegistry(sql);
     this.installations = new SqlRepoInstallationStore(sql);
+    this.rateBudgets = new SqlRateBudgetStore(sql);
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -584,6 +756,64 @@ export class ControlPlaneDO implements DurableObject {
           );
           return Response.json(quota, { status: 200 });
         }
+        case "/internal/relay/quota/admit": {
+          const parsed = RelayQuotaAdmitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const admitFn = (): RelayQuotaAdmitResult => {
+            const ownerUsage = this.relayRegistry.getQuotaUsage(
+              parsed.data.quotaKey,
+              parsed.data.nowMs,
+            );
+            if (ownerUsage.used >= parsed.data.monthlyLimit) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                quota: {
+                  allowed: false,
+                  status: "quota_exceeded",
+                  used: ownerUsage.used,
+                  limit: parsed.data.monthlyLimit,
+                  remaining: 0,
+                  month: ownerUsage.month,
+                  resetAt: ownerUsage.resetAt,
+                },
+              };
+            }
+            const globalBudget = this.rateBudgets.consume(
+              "global:relay_deliveries",
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!globalBudget.allowed) {
+              return {
+                allowed: false,
+                reason: "global_budget_exceeded",
+                retryAfterSeconds: globalBudget.retryAfterSeconds,
+                resetAt: globalBudget.resetAt,
+              };
+            }
+            const quota = this.relayRegistry.consumeQuota(
+              parsed.data.quotaKey,
+              parsed.data.monthlyLimit,
+              parsed.data.nowMs,
+            );
+            if (!quota.allowed) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                quota,
+              };
+            }
+            return { allowed: true, quota };
+          };
+          const outcome = this.sql.transactionSync
+            ? this.sql.transactionSync(admitFn)
+            : admitFn();
+          return Response.json(outcome, { status: 200 });
+        }
         case "/internal/relay/quota/usage": {
           const parsed = RelayQuotaUsageRequestSchema.safeParse(raw);
           if (!parsed.success) {
@@ -685,11 +915,201 @@ export class ControlPlaneDO implements DurableObject {
           return Response.json({ installations }, { status: 200 });
         }
 
+        case "/internal/budgets/consume": {
+          const parsed = BudgetConsumeRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const result = this.rateBudgets.consume(
+            parsed.data.bucketKey,
+            parsed.data.windowKind,
+            parsed.data.limit,
+            parsed.data.nowMs,
+          );
+          return Response.json(result, { status: 200 });
+        }
+
+        case "/internal/auth/admit": {
+          const parsed = AuthAdmitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const admitFn = (): AuthAdmitResult => {
+            const ownerKey = `owner:${String(parsed.data.ownerUserId)}:auth_exchanges`;
+            const ownerCheck = this.rateBudgets.peek(
+              ownerKey,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!ownerCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                retryAfterSeconds: ownerCheck.retryAfterSeconds,
+                resetAt: ownerCheck.resetAt,
+              };
+            }
+            const globalCheck = this.rateBudgets.peek(
+              "global:auth_exchanges",
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!globalCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "global_budget_exceeded",
+                retryAfterSeconds: globalCheck.retryAfterSeconds,
+                resetAt: globalCheck.resetAt,
+              };
+            }
+            this.rateBudgets.consume(
+              ownerKey,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            const globalConsumed = this.rateBudgets.consume(
+              "global:auth_exchanges",
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            return {
+              allowed: true,
+              retryAfterSeconds: globalConsumed.retryAfterSeconds,
+              resetAt: globalConsumed.resetAt,
+            };
+          };
+          const outcome = this.sql.transactionSync
+            ? this.sql.transactionSync(admitFn)
+            : admitFn();
+          return Response.json(outcome, { status: 200 });
+        }
+
+        case "/internal/webhooks/admit": {
+          const parsed = WebhookAdmitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const ownerSlug = parsed.data.owner.trim().toLowerCase();
+          if (ownerSlug.length === 0) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const admitFn = (): WebhookAdmitResult => {
+            const minBucket = `owner:${ownerSlug}:webhooks_min`;
+            const dayBucket = `owner:${ownerSlug}:webhooks_day`;
+            const globalBucket = "global:webhooks";
+
+            const minCheck = this.rateBudgets.peek(
+              minBucket,
+              "utc_minute",
+              parsed.data.ownerMinuteLimit,
+              parsed.data.nowMs,
+            );
+            if (!minCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                scope: "minute",
+                retryAfterSeconds: minCheck.retryAfterSeconds,
+                resetAt: minCheck.resetAt,
+              };
+            }
+            const dayCheck = this.rateBudgets.peek(
+              dayBucket,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!dayCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                scope: "day",
+                retryAfterSeconds: dayCheck.retryAfterSeconds,
+                resetAt: dayCheck.resetAt,
+              };
+            }
+            const globalCheck = this.rateBudgets.peek(
+              globalBucket,
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!globalCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "global_budget_exceeded",
+                retryAfterSeconds: globalCheck.retryAfterSeconds,
+                resetAt: globalCheck.resetAt,
+              };
+            }
+
+            this.rateBudgets.consume(
+              minBucket,
+              "utc_minute",
+              parsed.data.ownerMinuteLimit,
+              parsed.data.nowMs,
+            );
+            this.rateBudgets.consume(
+              dayBucket,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            const globalConsumed = this.rateBudgets.consume(
+              globalBucket,
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (parsed.data.installationId !== undefined) {
+              this.installations.recordIfChanged(
+                parsed.data.repo,
+                parsed.data.installationId,
+                parsed.data.nowMs,
+              );
+            }
+            const relayTargets = parsed.data.includeRelayTargets
+              ? this.relayRegistry.findTargetsForEvent({
+                  repo: parsed.data.repo,
+                  ...(parsed.data.installationId !== undefined
+                    ? { installationId: parsed.data.installationId }
+                    : {}),
+                })
+              : [];
+            return {
+              allowed: true,
+              retryAfterSeconds: globalConsumed.retryAfterSeconds,
+              resetAt: globalConsumed.resetAt,
+              relayTargets: [...relayTargets],
+            };
+          };
+          const outcome = this.sql.transactionSync
+            ? this.sql.transactionSync(admitFn)
+            : admitFn();
+          return Response.json(outcome, { status: 200 });
+        }
+
         default: {
           return Response.json({ error: "not_found" }, { status: 404 });
         }
       }
     } catch (error: unknown) {
+      if (isGlobalOwnerLimitError(error)) {
+        return Response.json(
+          { error: "global_daily_budget_exceeded" },
+          {
+            status: 429,
+            headers: {
+              "Retry-After": "300",
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
       if (isMachineKeyLimitError(error)) {
         return Response.json({ error: "key_limit_exceeded" }, { status: 429 });
       }
@@ -744,6 +1164,19 @@ export class RemoteControlPlaneClient
     });
     if (response.status === 429) {
       if (path === "/internal/keys/put") {
+        let errorCode: string | undefined;
+        try {
+          const errBody: unknown = await response.json();
+          const parsedErr = z.object({ error: z.string().optional() }).safeParse(errBody);
+          if (parsedErr.success) {
+            errorCode = parsedErr.data.error;
+          }
+        } catch {
+          // fall through to default key limit error
+        }
+        if (errorCode === "global_daily_budget_exceeded") {
+          throw new GlobalOwnerLimitError(DEFAULT_MAX_GLOBAL_REGISTERED_OWNERS);
+        }
         throw new MachineKeyLimitError(DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER);
       }
       if (path === "/internal/relay/targets/upsert") {
@@ -1183,6 +1616,19 @@ export class RemoteControlPlaneClient
     );
   }
 
+  public async admitRelayQuota(input: {
+    readonly quotaKey: string;
+    readonly monthlyLimit: number;
+    readonly globalDailyLimit: number;
+    readonly nowMs: number;
+  }): Promise<RelayQuotaAdmitResult> {
+    return this.postJson(
+      "/internal/relay/quota/admit",
+      input,
+      RelayQuotaAdmitResponseSchema,
+    );
+  }
+
   public async checkRelayCircuit(
     targetId: string,
     nowMs?: number,
@@ -1244,6 +1690,65 @@ export class RemoteControlPlaneClient
     );
     return res.state;
   }
+
+  public async consumeBudget(
+    bucketKey: string,
+    windowKind: RateBudgetWindowKind,
+    limit: number,
+    nowMs?: number,
+  ): Promise<RateBudgetResult> {
+    return this.postJson(
+      "/internal/budgets/consume",
+      {
+        bucketKey,
+        windowKind,
+        limit,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      RateBudgetResultSchema,
+    );
+  }
+
+  public async admitAuthExchange(input: {
+    readonly ownerUserId: number;
+    readonly ownerDailyLimit: number;
+    readonly globalDailyLimit: number;
+    readonly nowMs: number;
+  }): Promise<AuthAdmitResult> {
+    return this.postJson(
+      "/internal/auth/admit",
+      input,
+      AuthAdmitResponseSchema,
+    );
+  }
+
+  public async admitWebhook(input: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly installationId?: number;
+    readonly includeRelayTargets: boolean;
+    readonly ownerMinuteLimit: number;
+    readonly ownerDailyLimit: number;
+    readonly globalDailyLimit: number;
+    readonly nowMs: number;
+  }): Promise<WebhookAdmitResult> {
+    return this.postJson(
+      "/internal/webhooks/admit",
+      {
+        owner: input.owner,
+        repo: input.repo,
+        ...(input.installationId !== undefined
+          ? { installationId: input.installationId }
+          : {}),
+        includeRelayTargets: input.includeRelayTargets,
+        ownerMinuteLimit: input.ownerMinuteLimit,
+        ownerDailyLimit: input.ownerDailyLimit,
+        globalDailyLimit: input.globalDailyLimit,
+        nowMs: input.nowMs,
+      },
+      WebhookAdmitResponseSchema,
+    );
+  }
 }
 
 export interface ForwardOfficialAppRelayInput {
@@ -1254,6 +1759,7 @@ export interface ForwardOfficialAppRelayInput {
   readonly githubEvent?: string;
   readonly githubDelivery?: string;
   readonly contentType?: string;
+  readonly maxMonthlyLimit?: number;
   readonly nowMs?: number;
 }
 
@@ -1269,9 +1775,21 @@ export interface DurableRelayOperations {
     limit: number,
     nowMs: number,
   ) => Promise<RelayQuotaResult>;
+  readonly admitRelayQuota?: (
+    quotaKey: string,
+    monthlyLimit: number,
+    nowMs: number,
+  ) => Promise<RelayQuotaAdmitResult>;
   readonly recordRelaySuccess: (targetId: string) => Promise<void>;
   readonly recordRelayProbeSettled: (targetId: string) => Promise<void>;
   readonly recordRelayFailure: (targetId: string, nowMs: number) => Promise<CircuitState>;
+  readonly consumeGlobalRelayBudget?: (
+    nowMs: number,
+  ) => Promise<{
+    readonly allowed: boolean;
+    readonly retryAfterSeconds: number;
+    readonly resetAt: string;
+  }>;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly ssrfOptions?: SsrfGuardOptions;
@@ -1287,145 +1805,264 @@ export async function forwardOfficialAppRelay(
   ops: DurableRelayOperations,
 ): Promise<readonly OfficialAppRelayTargetOutcome[]> {
   const nowMs = input.nowMs ?? Date.now();
-  const outcomes: OfficialAppRelayTargetOutcome[] = [];
   const boundedTargets = input.targets.slice(0, MAX_RELAY_TARGETS_PER_EVENT);
 
-  for (const target of boundedTargets) {
-    if (!target.enabled) {
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "domain_unverified",
-          detail: "Relay target is disabled",
-        },
-      });
-      continue;
-    }
-
-    const validated = validateRelayUrl(target.targetUrl, ops.ssrfOptions);
-    if (!validated.ok) {
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "ssrf_blocked",
-          reason: validated.reason,
-          detail: validated.detail,
-        },
-      });
-      continue;
-    }
-
-    if (normalizeHost(target.verifiedHost) !== validated.hostname) {
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "domain_unverified",
-          detail: "Relay target host does not match verified domain",
-        },
-      });
-      continue;
-    }
-
-    if (typeof input.relaySecret !== "string" || input.relaySecret.length === 0) {
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "invalid_config",
-          detail: "Relay signing secret must be non-empty",
-        },
-      });
-      continue;
-    }
-
-    const circuit = await ops.checkRelayCircuit(target.targetId, nowMs);
-    if (!circuit.allowed) {
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "circuit_open",
-          detail: "Relay target circuit breaker is open",
-          retryAfterMs: circuit.retryAfterMs,
-        },
-      });
-      continue;
-    }
-
-    const quota = await ops.consumeRelayQuota(
-      target.targetId,
-      target.monthlyLimit,
-      nowMs,
-    );
-    if (!quota.allowed) {
-      await ops.recordRelayProbeSettled(target.targetId);
-      outcomes.push({
-        targetId: target.targetId,
-        result: {
-          ok: false,
-          status: "quota_exceeded",
-          detail: `Monthly relay delivery limit of ${String(quota.limit)} reached for ${quota.month}`,
-          resetAt: quota.resetAt,
-        },
-      });
-      continue;
-    }
-
-    const result = await forwardWebhookRelay(
-      {
-        targetId: target.targetId,
-        targetUrl: validated.url.toString(),
-        domainVerified: true,
-        verifiedHost: target.verifiedHost,
-        monthlyLimit: target.monthlyLimit,
-        rawBody: input.rawBody,
-        relaySecret: input.relaySecret,
-        ...(input.githubSignature256 !== undefined && input.githubSignature256 !== null
-          ? { githubSignature256: input.githubSignature256 }
-          : {}),
-        ...(input.githubEvent !== undefined ? { githubEvent: input.githubEvent } : {}),
-        ...(input.githubDelivery !== undefined
-          ? { githubDelivery: input.githubDelivery }
-          : {}),
-        ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
-        nowMs,
-      },
-      {
-        quotaStore: {
-          consume: () => quota,
-          getUsage: () => ({
-            month: quota.month,
-            used: quota.used,
-            resetAt: quota.resetAt,
-          }),
-        },
-        circuitBreaker: new RelayCircuitBreaker(),
-        ...(ops.fetchImpl !== undefined ? { fetchImpl: ops.fetchImpl } : {}),
-        ...(ops.timeoutMs !== undefined ? { timeoutMs: ops.timeoutMs } : {}),
-        ...(ops.ssrfOptions !== undefined ? { ssrfOptions: ops.ssrfOptions } : {}),
-      },
-    );
-
-    if (result.ok) {
-      await ops.recordRelaySuccess(target.targetId);
-    } else if (
-      result.status === "redirect_blocked" ||
-      result.status === "timeout" ||
-      result.status === "network_error" ||
-      (result.status === "upstream_error" &&
-        result.httpStatus !== undefined &&
-        result.httpStatus >= 500)
-    ) {
-      await ops.recordRelayFailure(target.targetId, nowMs);
-    } else {
-      await ops.recordRelayProbeSettled(target.targetId);
-    }
-
-    outcomes.push({ targetId: target.targetId, result });
+  interface EligibleDispatch {
+    readonly index: number;
+    readonly target: RelayTargetBinding;
+    readonly validatedUrl: string;
+    readonly effectiveMonthlyLimit: number;
+    readonly quota: Extract<RelayQuotaResult, { readonly allowed: true }>;
   }
 
-  return outcomes;
+  const outcomes: (OfficialAppRelayTargetOutcome | undefined)[] = new Array(
+    boundedTargets.length,
+  ).fill(undefined);
+  const eligible: EligibleDispatch[] = [];
+
+  for (let index = 0; index < boundedTargets.length; index += 1) {
+    const target = boundedTargets[index];
+    if (target === undefined) {
+      continue;
+    }
+    let circuitAcquired = false;
+    try {
+      if (!target.enabled) {
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "domain_unverified",
+            detail: "Relay target is disabled",
+          },
+        };
+        continue;
+      }
+
+      const validated = validateRelayUrl(target.targetUrl, ops.ssrfOptions);
+      if (!validated.ok) {
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "ssrf_blocked",
+            reason: validated.reason,
+            detail: validated.detail,
+          },
+        };
+        continue;
+      }
+
+      if (normalizeHost(target.verifiedHost) !== validated.hostname) {
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "domain_unverified",
+            detail: "Relay target host does not match verified domain",
+          },
+        };
+        continue;
+      }
+
+      if (typeof input.relaySecret !== "string" || input.relaySecret.length === 0) {
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "invalid_config",
+            detail: "Relay signing secret must be non-empty",
+          },
+        };
+        continue;
+      }
+
+      const circuit = await ops.checkRelayCircuit(target.targetId, nowMs);
+      if (!circuit.allowed) {
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "circuit_open",
+            detail: "Relay target circuit breaker is open",
+            retryAfterMs: circuit.retryAfterMs,
+          },
+        };
+        continue;
+      }
+      circuitAcquired = true;
+
+      const effectiveMonthlyLimit =
+        input.maxMonthlyLimit !== undefined
+          ? Math.min(target.monthlyLimit, input.maxMonthlyLimit)
+          : target.monthlyLimit;
+      const quotaKey = `owner:${String(target.ownerUserId)}`;
+      let admittedQuota: Extract<RelayQuotaResult, { readonly allowed: true }>;
+
+      if (ops.admitRelayQuota !== undefined) {
+        const admitted = await ops.admitRelayQuota(
+          quotaKey,
+          effectiveMonthlyLimit,
+          nowMs,
+        );
+        if (!admitted.allowed) {
+          await ops.recordRelayProbeSettled(target.targetId);
+          circuitAcquired = false;
+          if (admitted.reason === "owner_quota_exceeded") {
+            outcomes[index] = {
+              targetId: target.targetId,
+              result: {
+                ok: false,
+                status: "quota_exceeded",
+                detail: `Monthly relay delivery limit of ${String(admitted.quota.limit)} reached for ${admitted.quota.month}`,
+                resetAt: admitted.quota.resetAt,
+              },
+            };
+          } else {
+            outcomes[index] = {
+              targetId: target.targetId,
+              result: {
+                ok: false,
+                status: "quota_exceeded",
+                detail: "Global daily relay delivery budget reached",
+                resetAt: admitted.resetAt,
+              },
+            };
+          }
+          continue;
+        }
+        admittedQuota = admitted.quota;
+      } else {
+        if (ops.consumeGlobalRelayBudget !== undefined) {
+          const globalBudget = await ops.consumeGlobalRelayBudget(nowMs);
+          if (!globalBudget.allowed) {
+            await ops.recordRelayProbeSettled(target.targetId);
+            circuitAcquired = false;
+            outcomes[index] = {
+              targetId: target.targetId,
+              result: {
+                ok: false,
+                status: "quota_exceeded",
+                detail: "Global daily relay delivery budget reached",
+                resetAt: globalBudget.resetAt,
+              },
+            };
+            continue;
+          }
+        }
+        const quota = await ops.consumeRelayQuota(
+          quotaKey,
+          effectiveMonthlyLimit,
+          nowMs,
+        );
+        if (!quota.allowed) {
+          await ops.recordRelayProbeSettled(target.targetId);
+          circuitAcquired = false;
+          outcomes[index] = {
+            targetId: target.targetId,
+            result: {
+              ok: false,
+              status: "quota_exceeded",
+              detail: `Monthly relay delivery limit of ${String(quota.limit)} reached for ${quota.month}`,
+              resetAt: quota.resetAt,
+            },
+          };
+          continue;
+        }
+        admittedQuota = quota;
+      }
+
+      eligible.push({
+        index,
+        target,
+        validatedUrl: validated.url.toString(),
+        effectiveMonthlyLimit,
+        quota: admittedQuota,
+      });
+    } catch (error: unknown) {
+      if (circuitAcquired) {
+        await ops.recordRelayProbeSettled(target.targetId).catch(() => undefined);
+      }
+      outcomes[index] = {
+        targetId: target.targetId,
+        result: {
+          ok: false,
+          status: "network_error",
+          detail: error instanceof Error ? error.message : "Relay pre-flight failed",
+        },
+      };
+    }
+  }
+
+  await Promise.allSettled(
+    eligible.map(async ({ index, target, validatedUrl, effectiveMonthlyLimit, quota }) => {
+      try {
+        const result = await forwardWebhookRelay(
+          {
+            targetId: target.targetId,
+            targetUrl: validatedUrl,
+            domainVerified: true,
+            verifiedHost: target.verifiedHost,
+            monthlyLimit: effectiveMonthlyLimit,
+            rawBody: input.rawBody,
+            relaySecret: input.relaySecret,
+            ...(input.githubSignature256 !== undefined && input.githubSignature256 !== null
+              ? { githubSignature256: input.githubSignature256 }
+              : {}),
+            ...(input.githubEvent !== undefined ? { githubEvent: input.githubEvent } : {}),
+            ...(input.githubDelivery !== undefined
+              ? { githubDelivery: input.githubDelivery }
+              : {}),
+            ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
+            nowMs,
+          },
+          {
+            quotaStore: {
+              consume: () => quota,
+              getUsage: () => ({
+                month: quota.month,
+                used: quota.used,
+                resetAt: quota.resetAt,
+              }),
+            },
+            circuitBreaker: new RelayCircuitBreaker(),
+            ...(ops.fetchImpl !== undefined ? { fetchImpl: ops.fetchImpl } : {}),
+            ...(ops.timeoutMs !== undefined ? { timeoutMs: ops.timeoutMs } : {}),
+            ...(ops.ssrfOptions !== undefined ? { ssrfOptions: ops.ssrfOptions } : {}),
+          },
+        );
+
+        if (result.ok) {
+          await ops.recordRelaySuccess(target.targetId);
+        } else if (
+          result.status === "redirect_blocked" ||
+          result.status === "timeout" ||
+          result.status === "network_error" ||
+          (result.status === "upstream_error" &&
+            result.httpStatus !== undefined &&
+            result.httpStatus >= 500)
+        ) {
+          await ops.recordRelayFailure(target.targetId, nowMs);
+        } else {
+          await ops.recordRelayProbeSettled(target.targetId);
+        }
+
+        outcomes[index] = { targetId: target.targetId, result };
+      } catch (error: unknown) {
+        await ops.recordRelayProbeSettled(target.targetId).catch(() => undefined);
+        outcomes[index] = {
+          targetId: target.targetId,
+          result: {
+            ok: false,
+            status: "network_error",
+            detail: error instanceof Error ? error.message : "Relay delivery failed",
+          },
+        };
+      }
+    }),
+  );
+
+  return outcomes.filter(
+    (entry): entry is OfficialAppRelayTargetOutcome => entry !== undefined,
+  );
 }

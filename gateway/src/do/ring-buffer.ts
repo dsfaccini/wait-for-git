@@ -1,8 +1,10 @@
 import { WfgEventSchema, type WfgEvent } from "@wfg/protocol";
 import { z } from "zod";
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 
 export const DEFAULT_RING_BUFFER_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_RING_BUFFER_MAX_EVENTS = 5000;
+export const DEFAULT_MAX_REPLAY_EVENTS = PLATFORM_LIMITS.maxReplayEventsPerSync;
 
 export type SqlParam = ArrayBuffer | string | number | null;
 export type SqlRow = Record<string, SqlParam>;
@@ -418,6 +420,7 @@ export class EventRingBuffer {
   public replaySince(
     cursorOrSeq: string | number,
     nowMs: number = this.nowMs(),
+    maxReplayEvents: number = DEFAULT_MAX_REPLAY_EVENTS,
   ): ReplayResult {
     const sinceSeq =
       typeof cursorOrSeq === "number"
@@ -426,26 +429,38 @@ export class EventRingBuffer {
     if (sinceSeq === null || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
       throw new Error(`Invalid Sequence Cursor: ${String(cursorOrSeq)}`);
     }
+    if (!Number.isSafeInteger(maxReplayEvents) || maxReplayEvents <= 0) {
+      throw new Error(`Invalid maxReplayEvents: ${String(maxReplayEvents)}`);
+    }
 
     this.prune(nowMs);
 
     const latestSeq = this.getLatestSeq();
     const oldestSeq = this.getOldestSeq();
-    const gapDetected =
-      sinceSeq > latestSeq ||
-      (oldestSeq === null ? latestSeq > sinceSeq : sinceSeq < oldestSeq - 1);
 
     const rows = this.sql.exec(
-      "SELECT payload_json FROM repo_hub_events WHERE seq > ? ORDER BY seq ASC",
+      "SELECT payload_json FROM repo_hub_events WHERE seq > ? ORDER BY seq DESC LIMIT ?",
       sinceSeq,
+      maxReplayEvents,
     );
     const events: WfgEvent[] = [];
-    for (const row of rows) {
-      const payloadJson = readStringParam(row, "payload_json");
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const payloadJson = readStringParam(rows[index], "payload_json");
       if (payloadJson !== null) {
         events.push(StoredEventSchema.parse(JSON.parse(payloadJson)));
       }
     }
+
+    const firstReturnedSeq = events[0]?.seq;
+    const truncatedByLimit =
+      rows.length === maxReplayEvents &&
+      firstReturnedSeq !== undefined &&
+      firstReturnedSeq > Math.max(sinceSeq + 1, oldestSeq ?? 0);
+
+    const gapDetected =
+      sinceSeq > latestSeq ||
+      (oldestSeq === null ? latestSeq > sinceSeq : sinceSeq < oldestSeq - 1) ||
+      truncatedByLimit;
 
     return {
       events,
@@ -524,6 +539,14 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
   private readonly wakeHistory = new Map<string, WakeHistoryRow>();
   private readonly suppressedCounts = new Map<string, number>();
   private readonly suppressedWatermarks = new Map<string, number>();
+  private readonly digestOverflows = new Map<
+    string,
+    { readonly droppedCount: number; readonly lastEvictedSeq: number }
+  >();
+  private readonly principalRates = new Map<
+    string,
+    { readonly windowStartMs: number; readonly framesCount: number; readonly syncsCount: number }
+  >();
   private readonly relayQuota = new Map<string, QuotaRow>();
   private readonly waitChecks = new Map<
     string,
@@ -717,6 +740,19 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
 
     if (
       normalized ===
+      "SELECT PAYLOAD_JSON FROM REPO_HUB_EVENTS WHERE SEQ > ? ORDER BY SEQ DESC LIMIT ?"
+    ) {
+      const sinceSeq = expectNumberParam(bindings[0], "sinceSeq");
+      const limit = expectNumberParam(bindings[1], "limit");
+      return Array.from(this.events.values())
+        .filter((row) => row.seq > sinceSeq)
+        .sort((a, b) => b.seq - a.seq)
+        .slice(0, Math.max(0, limit))
+        .map((row) => ({ payload_json: row.payloadJson }));
+    }
+
+    if (
+      normalized ===
       "INSERT INTO REPO_HUB_SOCKET_INTERESTS (SOCKET_ID, PRINCIPAL_ID, INTEREST_ID, INTEREST_JSON) VALUES (?, ?, ?, ?) ON CONFLICT(SOCKET_ID, INTEREST_ID) DO UPDATE SET PRINCIPAL_ID = EXCLUDED.PRINCIPAL_ID, INTEREST_JSON = EXCLUDED.INTEREST_JSON"
     ) {
       const socketId = expectStringParam(bindings[0], "socket_id");
@@ -808,6 +844,47 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
       const interestId = expectStringParam(bindings[0], "interest_id");
       for (const [key, row] of this.pendingDigests.entries()) {
         if (row.interestId === interestId) {
+          this.pendingDigests.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT COUNT(*) AS TOTAL FROM REPO_HUB_PENDING_DIGESTS WHERE INTEREST_ID = ?"
+    ) {
+      const interestId = expectStringParam(bindings[0], "interest_id");
+      let total = 0;
+      for (const row of this.pendingDigests.values()) {
+        if (row.interestId === interestId) {
+          total += 1;
+        }
+      }
+      return [{ TOTAL: total }];
+    }
+
+    if (
+      normalized ===
+      "SELECT SEQ FROM REPO_HUB_PENDING_DIGESTS WHERE INTEREST_ID = ? ORDER BY SEQ ASC LIMIT ?"
+    ) {
+      const interestId = expectStringParam(bindings[0], "interest_id");
+      const limit = expectNumberParam(bindings[1], "limit");
+      return Array.from(this.pendingDigests.values())
+        .filter((row) => row.interestId === interestId)
+        .sort((a, b) => a.seq - b.seq)
+        .slice(0, Math.max(0, limit))
+        .map((row) => ({ seq: row.seq }));
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_PENDING_DIGESTS WHERE INTEREST_ID = ? AND SEQ <= ?"
+    ) {
+      const interestId = expectStringParam(bindings[0], "interest_id");
+      const maxSeq = expectNumberParam(bindings[1], "max_seq");
+      for (const [key, row] of this.pendingDigests.entries()) {
+        if (row.interestId === interestId && row.seq <= maxSeq) {
           this.pendingDigests.delete(key);
         }
       }
@@ -953,6 +1030,87 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
     ) {
       const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
       this.suppressedWatermarks.delete(subscriptionKey);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT DROPPED_COUNT, LAST_EVICTED_SEQ FROM REPO_HUB_DIGEST_OVERFLOWS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const row = this.digestOverflows.get(subscriptionKey);
+      return row === undefined
+        ? []
+        : [{ dropped_count: row.droppedCount, last_evicted_seq: row.lastEvictedSeq }];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_DIGEST_OVERFLOWS (SUBSCRIPTION_KEY, DROPPED_COUNT, LAST_EVICTED_SEQ) VALUES (?, ?, ?) ON CONFLICT(SUBSCRIPTION_KEY) DO UPDATE SET DROPPED_COUNT = DROPPED_COUNT + EXCLUDED.DROPPED_COUNT, LAST_EVICTED_SEQ = MAX(LAST_EVICTED_SEQ, EXCLUDED.LAST_EVICTED_SEQ)"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const droppedDelta = expectNumberParam(bindings[1], "dropped_count");
+      const evictedSeq = expectNumberParam(bindings[2], "last_evicted_seq");
+      const prev = this.digestOverflows.get(subscriptionKey);
+      this.digestOverflows.set(subscriptionKey, {
+        droppedCount: (prev?.droppedCount ?? 0) + droppedDelta,
+        lastEvictedSeq: Math.max(prev?.lastEvictedSeq ?? 0, evictedSeq),
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_DIGEST_OVERFLOWS WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      this.digestOverflows.delete(subscriptionKey);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_PRINCIPAL_RATES WHERE WINDOW_START_MS <= ?"
+    ) {
+      const cutoffMs = expectNumberParam(bindings[0], "window_start_ms");
+      for (const [principalId, row] of this.principalRates.entries()) {
+        if (row.windowStartMs <= cutoffMs) {
+          this.principalRates.delete(principalId);
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT WINDOW_START_MS, FRAMES_COUNT, SYNCS_COUNT FROM REPO_HUB_PRINCIPAL_RATES WHERE PRINCIPAL_ID = ?"
+    ) {
+      const principalId = expectStringParam(bindings[0], "principal_id");
+      const row = this.principalRates.get(principalId);
+      return row === undefined
+        ? []
+        : [
+            {
+              window_start_ms: row.windowStartMs,
+              frames_count: row.framesCount,
+              syncs_count: row.syncsCount,
+            },
+          ];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_PRINCIPAL_RATES (PRINCIPAL_ID, WINDOW_START_MS, FRAMES_COUNT, SYNCS_COUNT) VALUES (?, ?, ?, ?) ON CONFLICT(PRINCIPAL_ID) DO UPDATE SET WINDOW_START_MS = EXCLUDED.WINDOW_START_MS, FRAMES_COUNT = EXCLUDED.FRAMES_COUNT, SYNCS_COUNT = EXCLUDED.SYNCS_COUNT"
+    ) {
+      const principalId = expectStringParam(bindings[0], "principal_id");
+      const windowStartMs = expectNumberParam(bindings[1], "window_start_ms");
+      const framesCount = expectNumberParam(bindings[2], "frames_count");
+      const syncsCount = expectNumberParam(bindings[3], "syncs_count");
+      this.principalRates.set(principalId, {
+        windowStartMs,
+        framesCount,
+        syncsCount,
+      });
       return [];
     }
 

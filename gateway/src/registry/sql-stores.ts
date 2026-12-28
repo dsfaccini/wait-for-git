@@ -27,11 +27,19 @@ import {
   type RelayQuotaUsage,
   type SsrfGuardOptions,
 } from "../relay/index.js";
+import {
+  PLATFORM_LIMITS,
+  computeUtcWindow,
+  type RateBudgetWindowKind,
+} from "../policies/platform-limits.js";
 
-export const DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER = 64;
-export const DEFAULT_MAX_RELAY_TARGETS_PER_OWNER = 16;
-export const DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE = 4;
-export const DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER = 32;
+export const DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER = PLATFORM_LIMITS.maxActiveKeysPerOwner;
+export const DEFAULT_MAX_GLOBAL_REGISTERED_OWNERS = PLATFORM_LIMITS.maxGlobalRegisteredOwners;
+export const REVOKED_MACHINE_KEY_RETENTION_MS = PLATFORM_LIMITS.revokedMachineKeyRetentionMs;
+export const DEFAULT_MAX_RELAY_TARGETS_PER_OWNER = PLATFORM_LIMITS.maxRelayTargetsPerOwner;
+export const DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE = PLATFORM_LIMITS.maxRelayTargetsPerScope;
+export const DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER =
+  PLATFORM_LIMITS.maxPendingRelayChallengesPerOwner;
 
 const SQL_IN_CHUNK_SIZE = 99;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -244,8 +252,33 @@ export function isMachineKeyLimitError(error: unknown): error is MachineKeyLimit
   );
 }
 
+export class GlobalOwnerLimitError extends Error {
+  public readonly code: "global_owner_limit_exceeded" = "global_owner_limit_exceeded";
+  public readonly limit: number;
+
+  public constructor(limit: number) {
+    super(`Global registered owner limit of ${String(limit)} reached`);
+    this.name = "GlobalOwnerLimitError";
+    this.limit = limit;
+  }
+}
+
+export function isGlobalOwnerLimitError(error: unknown): error is GlobalOwnerLimitError {
+  if (error instanceof GlobalOwnerLimitError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "global_owner_limit_exceeded"
+  );
+}
+
 export interface SqlMachineKeyStoreOptions {
   readonly maxActiveKeysPerOwner?: number;
+  readonly maxGlobalRegisteredOwners?: number;
+  readonly revokedKeyRetentionMs?: number;
 }
 
 function parseMachineKeyRow(row: SqlRow | undefined): MachineKeyRecord | null {
@@ -292,19 +325,34 @@ function parseMachineKeyRow(row: SqlRow | undefined): MachineKeyRecord | null {
 export class SqlMachineKeyStore implements MachineKeyStore {
   private readonly sql: SqlStorageAdapter;
   private readonly maxActiveKeysPerOwner: number;
+  private readonly maxGlobalRegisteredOwners: number;
+  private readonly revokedKeyRetentionMs: number;
 
   public constructor(sql: SqlStorageAdapter, options: SqlMachineKeyStoreOptions = {}) {
     const maxKeys = options.maxActiveKeysPerOwner ?? DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER;
     if (!Number.isSafeInteger(maxKeys) || maxKeys <= 0) {
       throw new Error("maxActiveKeysPerOwner must be a positive safe integer");
     }
+    const maxOwners = options.maxGlobalRegisteredOwners ?? DEFAULT_MAX_GLOBAL_REGISTERED_OWNERS;
+    if (!Number.isSafeInteger(maxOwners) || maxOwners <= 0) {
+      throw new Error("maxGlobalRegisteredOwners must be a positive safe integer");
+    }
+    const retentionMs = options.revokedKeyRetentionMs ?? REVOKED_MACHINE_KEY_RETENTION_MS;
+    if (!Number.isSafeInteger(retentionMs) || retentionMs <= 0) {
+      throw new Error("revokedKeyRetentionMs must be a positive safe integer");
+    }
     this.sql = sql;
     this.maxActiveKeysPerOwner = maxKeys;
+    this.maxGlobalRegisteredOwners = maxOwners;
+    this.revokedKeyRetentionMs = retentionMs;
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS cp_machine_keys (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL, owner_user_id INTEGER NOT NULL, owner_login TEXT NOT NULL, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT)",
     );
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_cp_machine_keys_owner ON cp_machine_keys (owner_user_id)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_machine_keys_revoked ON cp_machine_keys (revoked, revoked_at)",
     );
   }
 
@@ -317,6 +365,17 @@ export class SqlMachineKeyStore implements MachineKeyStore {
     }
 
     runInTx(this.sql, () => {
+      const createdAtMs = Date.parse(validated.createdAt);
+      if (Number.isFinite(createdAtMs)) {
+        const pruneCutoffIso = new Date(
+          Math.max(0, createdAtMs - this.revokedKeyRetentionMs),
+        ).toISOString();
+        this.sql.exec(
+          "DELETE FROM cp_machine_keys WHERE revoked = 1 AND revoked_at IS NOT NULL AND revoked_at < ?",
+          pruneCutoffIso,
+        );
+      }
+
       const existingRows = this.sql.exec(
         "SELECT owner_user_id, revoked, revoked_at FROM cp_machine_keys WHERE id = ?",
         validated.id,
@@ -346,6 +405,15 @@ export class SqlMachineKeyStore implements MachineKeyStore {
           validated.ownerUserId,
         );
         const activeCount = readNumber(countRows[0], "ACTIVE_COUNT") ?? 0;
+        if (activeCount === 0) {
+          const ownerCountRows = this.sql.exec(
+            "SELECT COUNT(DISTINCT owner_user_id) AS OWNER_COUNT FROM cp_machine_keys WHERE revoked = 0 AND revoked_at IS NULL",
+          );
+          const ownerCount = readNumber(ownerCountRows[0], "OWNER_COUNT") ?? 0;
+          if (ownerCount >= this.maxGlobalRegisteredOwners) {
+            throw new GlobalOwnerLimitError(this.maxGlobalRegisteredOwners);
+          }
+        }
         if (activeCount >= this.maxActiveKeysPerOwner) {
           throw new MachineKeyLimitError(this.maxActiveKeysPerOwner);
         }
@@ -995,6 +1063,9 @@ export class SqlRelayRegistry {
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_cp_relay_targets_owner ON cp_relay_targets (owner_user_id)",
     );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS cp_repo_installations (repo TEXT PRIMARY KEY, installation_id INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    );
     this.quotaStore = new SqlRelayQuotaStore(sql);
     this.circuitBreaker = new SqlRelayCircuitBreaker(sql, options);
   }
@@ -1041,7 +1112,8 @@ export class SqlRelayRegistry {
       throw new Error("Relay target requires at least one of installationId or repo");
     }
 
-    const binding: RelayTargetBinding = {
+    let effectiveVerifiedAt = parsed.verifiedAt;
+    let binding: RelayTargetBinding = {
       targetId: parsed.targetId,
       ownerUserId: parsed.ownerUserId,
       installationId,
@@ -1049,14 +1121,14 @@ export class SqlRelayRegistry {
       targetUrl: validatedUrl.url.toString(),
       verifiedHost: normalizedVerifiedHost,
       monthlyLimit: parsed.monthlyLimit,
-      verifiedAt: parsed.verifiedAt,
+      verifiedAt: effectiveVerifiedAt,
       updatedAt: parsed.updatedAt,
       enabled: parsed.enabled ?? true,
     };
 
     runInTx(this.sql, () => {
       const existingRows = this.sql.exec(
-        "SELECT owner_user_id, enabled, repo, installation_id FROM cp_relay_targets WHERE target_id = ?",
+        "SELECT owner_user_id, enabled, repo, installation_id, verified_at FROM cp_relay_targets WHERE target_id = ?",
         binding.targetId,
       );
       const existingRow = existingRows[0];
@@ -1073,6 +1145,14 @@ export class SqlRelayRegistry {
         (readNullableString(existingRow, "repo") !== binding.repo ||
           readNullableNumber(existingRow, "installation_id") !== binding.installationId);
 
+      if (existingRow !== undefined && wasEnabled && binding.enabled && !scopeChanged) {
+        const preservedVerifiedAt = readString(existingRow, "verified_at");
+        if (preservedVerifiedAt !== null) {
+          effectiveVerifiedAt = preservedVerifiedAt;
+          binding = { ...binding, verifiedAt: effectiveVerifiedAt };
+        }
+      }
+
       if (binding.enabled && !wasEnabled) {
         const ownerCountRows = this.sql.exec(
           "SELECT COUNT(*) AS OWNER_COUNT FROM cp_relay_targets WHERE owner_user_id = ? AND enabled = 1",
@@ -1088,20 +1168,24 @@ export class SqlRelayRegistry {
         const scopeRows =
           binding.repo !== null && binding.installationId !== null
             ? this.sql.exec(
-                "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND repo = ? AND installation_id = ?",
+                "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND ((repo = ? AND installation_id = ?) OR (repo = ? AND installation_id IS NULL) OR (repo IS NULL AND installation_id = ?))",
                 binding.targetId,
+                binding.repo,
+                binding.installationId,
                 binding.repo,
                 binding.installationId,
               )
             : binding.repo !== null
               ? this.sql.exec(
-                  "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND repo = ? AND installation_id IS NULL",
+                  "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND (repo = ? OR (repo IS NULL AND installation_id IS NOT NULL AND EXISTS (SELECT 1 FROM cp_repo_installations WHERE cp_repo_installations.repo = ? AND cp_repo_installations.installation_id = cp_relay_targets.installation_id)))",
                   binding.targetId,
+                  binding.repo,
                   binding.repo,
                 )
               : this.sql.exec(
-                  "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND repo IS NULL AND installation_id = ?",
+                  "SELECT COUNT(*) AS SCOPE_COUNT FROM cp_relay_targets WHERE enabled = 1 AND target_id != ? AND (installation_id = ? OR (installation_id IS NULL AND repo IS NOT NULL AND EXISTS (SELECT 1 FROM cp_repo_installations WHERE cp_repo_installations.repo = cp_relay_targets.repo AND cp_repo_installations.installation_id = ?)))",
                   binding.targetId,
+                  binding.installationId,
                   binding.installationId,
                 );
         const scopeCount = readNumber(scopeRows[0], "SCOPE_COUNT") ?? 0;
@@ -1152,7 +1236,7 @@ export class SqlRelayRegistry {
     const rows =
       normalizedRepo !== null && validInstallationId !== null
         ? this.sql.exec(
-            "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND ((repo = ? AND installation_id = ?) OR (repo = ? AND installation_id IS NULL) OR (repo IS NULL AND installation_id = ?)) ORDER BY target_id ASC",
+            "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND ((repo = ? AND installation_id = ?) OR (repo = ? AND installation_id IS NULL) OR (repo IS NULL AND installation_id = ?)) ORDER BY verified_at ASC, target_id ASC",
             normalizedRepo,
             validInstallationId,
             normalizedRepo,
@@ -1160,11 +1244,11 @@ export class SqlRelayRegistry {
           )
         : normalizedRepo !== null
           ? this.sql.exec(
-              "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND repo = ? AND installation_id IS NULL ORDER BY target_id ASC",
+              "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND repo = ? AND installation_id IS NULL ORDER BY verified_at ASC, target_id ASC",
               normalizedRepo,
             )
           : this.sql.exec(
-              "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND installation_id = ? AND repo IS NULL ORDER BY target_id ASC",
+              "SELECT target_id, owner_user_id, installation_id, repo, target_url, verified_host, monthly_limit, verified_at, updated_at, enabled FROM cp_relay_targets WHERE enabled = 1 AND installation_id = ? AND repo IS NULL ORDER BY verified_at ASC, target_id ASC",
               validInstallationId,
             );
 
@@ -1315,6 +1399,29 @@ export class SqlRepoInstallationStore {
     );
   }
 
+  public recordIfChanged(
+    repo: string,
+    installationId: number,
+    nowMs: number = Date.now(),
+  ): boolean {
+    const normalized = normalizeRepoSlug(repo);
+    if (
+      normalized === null ||
+      !Number.isSafeInteger(installationId) ||
+      installationId <= 0
+    ) {
+      return false;
+    }
+    return runInTx(this.sql, () => {
+      const current = this.get(normalized);
+      if (current === installationId) {
+        return false;
+      }
+      this.record(normalized, installationId, nowMs);
+      return true;
+    });
+  }
+
   public get(repo: string): number | undefined {
     const normalized = normalizeRepoSlug(repo);
     if (normalized === null) {
@@ -1400,5 +1507,133 @@ export class SqlRepoInstallationStore {
       }
     }
     return out;
+  }
+}
+
+export type RateBudgetResult =
+  | {
+      readonly allowed: true;
+      readonly used: number;
+      readonly limit: number;
+      readonly remaining: number;
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    }
+  | {
+      readonly allowed: false;
+      readonly used: number;
+      readonly limit: number;
+      readonly remaining: 0;
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    };
+
+export class SqlRateBudgetStore {
+  private readonly sql: SqlStorageAdapter;
+
+  public constructor(sql: SqlStorageAdapter) {
+    this.sql = sql;
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS cp_rate_counters (bucket_key TEXT NOT NULL, window_id TEXT NOT NULL, count INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, PRIMARY KEY (bucket_key, window_id))",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_rate_counters_expires ON cp_rate_counters (expires_at_ms)",
+    );
+  }
+
+  public peek(
+    bucketKey: string,
+    windowKind: RateBudgetWindowKind,
+    limit: number,
+    nowMs: number = Date.now(),
+  ): RateBudgetResult {
+    const trimmedKey = bucketKey.trim();
+    if (trimmedKey.length === 0 || trimmedKey.length > 256) {
+      throw new Error("Rate budget bucketKey must be between 1 and 256 characters");
+    }
+    const effectiveNowMs = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : Date.now();
+    const { windowId, resetAt, retryAfterSeconds } = computeUtcWindow(
+      windowKind,
+      effectiveNowMs,
+    );
+    const rows = this.sql.exec(
+      "SELECT count FROM cp_rate_counters WHERE bucket_key = ? AND window_id = ?",
+      trimmedKey,
+      windowId,
+    );
+    const used = readNumber(rows[0], "count") ?? 0;
+    if (!Number.isSafeInteger(limit) || limit <= 0 || used >= limit) {
+      return {
+        allowed: false,
+        used,
+        limit,
+        remaining: 0,
+        retryAfterSeconds,
+        resetAt,
+      };
+    }
+    return {
+      allowed: true,
+      used,
+      limit,
+      remaining: Math.max(0, limit - used),
+      retryAfterSeconds,
+      resetAt,
+    };
+  }
+
+  public consume(
+    bucketKey: string,
+    windowKind: RateBudgetWindowKind,
+    limit: number,
+    nowMs: number = Date.now(),
+  ): RateBudgetResult {
+    const trimmedKey = bucketKey.trim();
+    if (trimmedKey.length === 0 || trimmedKey.length > 256) {
+      throw new Error("Rate budget bucketKey must be between 1 and 256 characters");
+    }
+    const effectiveNowMs = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : Date.now();
+    const { windowId, resetAtMs, resetAt, retryAfterSeconds } = computeUtcWindow(
+      windowKind,
+      effectiveNowMs,
+    );
+
+    return runInTx(this.sql, () => {
+      this.sql.exec(
+        "DELETE FROM cp_rate_counters WHERE expires_at_ms <= ?",
+        effectiveNowMs,
+      );
+      const rows = this.sql.exec(
+        "SELECT count FROM cp_rate_counters WHERE bucket_key = ? AND window_id = ?",
+        trimmedKey,
+        windowId,
+      );
+      const used = readNumber(rows[0], "count") ?? 0;
+      if (!Number.isSafeInteger(limit) || limit <= 0 || used >= limit) {
+        return {
+          allowed: false,
+          used,
+          limit,
+          remaining: 0,
+          retryAfterSeconds,
+          resetAt,
+        };
+      }
+      this.sql.exec(
+        "INSERT INTO cp_rate_counters (bucket_key, window_id, count, expires_at_ms) VALUES (?, ?, 1, ?) ON CONFLICT(bucket_key, window_id) DO UPDATE SET count = count + 1, expires_at_ms = excluded.expires_at_ms",
+        trimmedKey,
+        windowId,
+        resetAtMs,
+      );
+      const nextUsed = used + 1;
+      return {
+        allowed: true,
+        used: nextUsed,
+        limit,
+        remaining: Math.max(0, limit - nextUsed),
+        retryAfterSeconds,
+        resetAt,
+      };
+    });
   }
 }

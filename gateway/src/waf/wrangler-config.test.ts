@@ -101,6 +101,9 @@ const GatewayWranglerSchema = z.object({
   main: z.string().min(1),
   workers_dev: z.boolean(),
   preview_urls: z.boolean(),
+  limits: z.object({
+    cpu_ms: z.number().int().positive(),
+  }),
   durable_objects: z.object({
     bindings: z.array(
       z.object({
@@ -183,6 +186,7 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     );
     expect(parsed.workers_dev).toBe(false);
     expect(parsed.preview_urls).toBe(false);
+    expect(parsed.limits.cpu_ms).toBe(50);
     expect(parsed.durable_objects.bindings).toContainEqual({
       name: "REPO_HUB",
       class_name: "RepoHubDO",
@@ -259,6 +263,7 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(gatewayBody).toBeDefined();
     expect(gatewayBody).toMatch(/\bcontent_file\s*=/);
     expect(gatewayBody).toMatch(/\bcontent_sha256\s*=/);
+    expect(gatewayBody).toMatch(/\blimits\s*=\s*\{\s*cpu_ms\s*=\s*50\s*\}/);
     expect(gatewayBody).toMatch(/\bname\s*=\s*"REPO_HUB"/);
     expect(gatewayBody).toMatch(/\bclass_name\s*=\s*"RepoHubDO"/);
     expect(gatewayBody).toMatch(/\bname\s*=\s*"CONTROL_PLANE"/);
@@ -271,6 +276,7 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(adminBody).toBeDefined();
     expect(adminBody).toMatch(/\bcontent_file\s*=/);
     expect(adminBody).toMatch(/\bcontent_sha256\s*=/);
+    expect(adminBody).toMatch(/\blimits\s*=\s*\{\s*cpu_ms\s*=\s*50\s*\}/);
     expect(adminBody).toContain('name = "ACCESS_AUD"');
     expect(adminBody).toContain('name = "ACCESS_TEAM_DOMAIN"');
   });

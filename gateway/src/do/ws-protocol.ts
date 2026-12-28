@@ -1,11 +1,12 @@
 import { VerdictOutputSchema, WaitTargetSchema, WfgEventSchema } from "@wfg/protocol";
 import { z } from "zod";
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 import { DigestBatchSchema, DigestWindowSchema } from "./digest-coalescer.js";
 
 export const WS_CLOSE_ROTATE = 4001;
 export const WS_MAX_AGE_MS = 60 * 60 * 1000;
 export const WS_ROTATE_HINT_MS = 50 * 60 * 1000;
-export const DEFAULT_MAX_INTERESTS_PER_SOCKET = 64;
+export const DEFAULT_MAX_INTERESTS_PER_SOCKET = PLATFORM_LIMITS.maxInterestsPerSocket;
 export const MAX_CLIENT_FRAME_BYTES = 32 * 1024;
 
 export const InterestModeSchema = z.enum(["digest", "realtime"]);
@@ -113,6 +114,9 @@ export const SocketAttachmentSchema = z.object({
   ownerLogin: z.string().trim().min(1).max(100).optional(),
   allowedRepos: z.array(z.string().min(1).max(200)).optional(),
   allowedInstallations: z.array(z.number().int().positive()).optional(),
+  rateWindowStartMs: z.number().int().nonnegative().optional(),
+  framesInWindow: z.number().int().nonnegative().optional(),
+  syncsInWindow: z.number().int().nonnegative().optional(),
 });
 export type SocketAttachment = z.infer<typeof SocketAttachmentSchema>;
 
