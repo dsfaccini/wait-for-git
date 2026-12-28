@@ -122,8 +122,31 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
           webhook deliveries.
         </li>
         <li>
-          <code>RELAY_DEFAULT_MONTHLY_LIMIT</code> — Optional default monthly delivery limit per
-          Official App Relay target.
+          <code>RELAY_DEFAULT_MONTHLY_LIMIT</code> — Optional owner-scoped monthly delivery limit
+          across an owner's Official App Relay targets (default <code>2,500</code>, clamped to
+          <code>&lt;= 2,500</code>).
+        </li>
+        <li>
+          <code>WFG_GLOBAL_INGEST_PAUSED</code> — Set to <code>"true"</code> to pause webhook
+          ingestion and <code>/v1/auth/exchange</code> (<code>503 service_paused</code> with
+          <code>Retry-After: 300</code>).
+        </li>
+        <li>
+          <code>WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY</code> — Optional global daily webhook budget
+          (default <code>250,000</code>, clamped to <code>&lt;= 250,000</code>).
+        </li>
+        <li>
+          <code>WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY</code> — Optional per-owner daily webhook budget
+          (default <code>10,000</code>, clamped to <code>&lt;= 10,000</code>).
+        </li>
+        <li>
+          <code>WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY</code> — Optional global daily
+          <code>/v1/auth/exchange</code> budget (default <code>1,000</code>, clamped to
+          <code>&lt;= 1,000</code>).
+        </li>
+        <li>
+          <code>WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY</code> — Optional global daily Official App
+          Relay delivery budget (default <code>25,000</code>, clamped to <code>&lt;= 25,000</code>).
         </li>
         <li>
           <code>GITHUB_API_BASE_URL</code> — Optional GitHub REST API base URL override (defaults to

@@ -201,7 +201,7 @@ describe("createGitHubRestAuthClient", () => {
     expect(await exchangeRes.json()).toEqual({ error: "scope_list_truncated" });
   });
 
-  it("cancels error bodies, tracks growing total_count, and fails closed on page-10 truncation", async () => {
+  it("cancels error bodies, tracks growing total_count, and fails closed on default 3-page truncation", async () => {
     let canceled = false;
     const errorStream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -253,7 +253,8 @@ describe("createGitHubRestAuthClient", () => {
     const grown = await growingClient.listInstallationRepositories("ghu_valid_token_123", 1);
     expect(grown).toHaveProperty("total_count", 105);
 
-    // Missing total_count across 10 full pages triggers scope_list_truncated.
+    // Missing total_count across 3 full pages triggers scope_list_truncated.
+    let noTotalPages = 0;
     const noTotalClient = createGitHubRestAuthClient({
       fetchImpl: async (input) => {
         const url = new URL(String(input));
@@ -264,6 +265,7 @@ describe("createGitHubRestAuthClient", () => {
         if (url.pathname === "/user/installations") {
           return Response.json({ installations: [{ id: 101 }] });
         }
+        noTotalPages += 1;
         return Response.json({
           repositories: Array.from({ length: 100 }, (_, i) => ({
             id: (page - 1) * 100 + i + 1,
@@ -282,8 +284,9 @@ describe("createGitHubRestAuthClient", () => {
     );
     expect(noTotalRes.status).toBe(502);
     expect(await noTotalRes.json()).toEqual({ error: "scope_list_truncated" });
+    expect(noTotalPages).toBe(3);
 
-    // Link: rel="next" on page 10 triggers scope_list_truncated even with short page.
+    // Link: rel="next" on page 3 triggers scope_list_truncated even with short page.
     const linkNextClient = createGitHubRestAuthClient({
       fetchImpl: async (input) => {
         const url = new URL(String(input));
@@ -296,7 +299,7 @@ describe("createGitHubRestAuthClient", () => {
         }
         return new Response(
           JSON.stringify({
-            repositories: Array.from({ length: page === 10 ? 1 : 100 }, (_, i) => ({
+            repositories: Array.from({ length: page === 3 ? 1 : 100 }, (_, i) => ({
               id: (page - 1) * 100 + i + 1,
               full_name: `acme/ln-${String((page - 1) * 100 + i + 1)}`,
             })),
@@ -305,7 +308,7 @@ describe("createGitHubRestAuthClient", () => {
             status: 200,
             headers: {
               "Content-Type": "application/json",
-              Link: '<https://api.github.com/user/installations/101/repositories?page=11>; rel="next"',
+              Link: '<https://api.github.com/user/installations/101/repositories?page=4>; rel="next"',
             },
           },
         );

@@ -42,6 +42,7 @@ import {
   verifyDomainOwnership,
   type SsrfGuardOptions,
 } from "./relay/index.js";
+import { PLATFORM_LIMITS } from "./policies/platform-limits.js";
 import { GATEWAY_ROUTES } from "./routes.js";
 import {
   DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES,
@@ -56,7 +57,7 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
 };
 
 const MAX_API_BODY_BYTES = 64 * 1024;
-export const MAX_KEYS_PER_OWNER = 64;
+export const MAX_KEYS_PER_OWNER = PLATFORM_LIMITS.maxActiveKeysPerOwner;
 export const OAUTH_SESSION_COOKIE_NAME = "__Host-wfg_oauth";
 export const DEFAULT_RELAY_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 
@@ -585,6 +586,76 @@ export interface RelayVerifiedContext {
   readonly nowIso: string;
 }
 
+export type AuthExchangeAdmitOutcome =
+  | {
+      readonly allowed: true;
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    }
+  | {
+      readonly allowed: false;
+      readonly reason: "owner_quota_exceeded" | "global_budget_exceeded";
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    };
+
+export type WebhookAdmitOutcome =
+  | {
+      readonly allowed: true;
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    }
+  | {
+      readonly allowed: false;
+      readonly reason: "owner_quota_exceeded";
+      readonly scope: "minute" | "day";
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    }
+  | {
+      readonly allowed: false;
+      readonly reason: "global_budget_exceeded";
+      readonly retryAfterSeconds: number;
+      readonly resetAt: string;
+    };
+
+export interface BudgetCheckOutcome {
+  readonly allowed: boolean;
+  readonly retryAfterSeconds: number;
+  readonly resetAt: string;
+}
+
+export class OwnerWebhookQuotaExceededError extends Error {
+  public readonly code: "owner_webhook_quota_exceeded" = "owner_webhook_quota_exceeded";
+  public readonly scope: "minute" | "day";
+  public readonly retryAfterSeconds: number;
+
+  public constructor(scope: "minute" | "day", retryAfterSeconds: number) {
+    super(`Owner webhook ${scope} quota exceeded`);
+    this.name = "OwnerWebhookQuotaExceededError";
+    this.scope = scope;
+    this.retryAfterSeconds = Math.max(1, Math.ceil(retryAfterSeconds));
+  }
+}
+
+export function isOwnerWebhookQuotaExceededError(
+  error: unknown,
+): error is OwnerWebhookQuotaExceededError {
+  if (error instanceof OwnerWebhookQuotaExceededError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "owner_webhook_quota_exceeded" &&
+    "scope" in error &&
+    (error.scope === "minute" || error.scope === "day") &&
+    "retryAfterSeconds" in error &&
+    typeof error.retryAfterSeconds === "number"
+  );
+}
+
 export interface GatewayRuntimeDeps {
   readonly webhookSecret?: string;
   readonly keyStore: MachineKeyStore;
@@ -596,6 +667,32 @@ export interface GatewayRuntimeDeps {
   readonly relayChallengeTtlMs?: number;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
+  readonly ingestPaused?: boolean;
+  readonly isGlobalWebhookTripped?: (nowMs: number) => BudgetCheckOutcome | null;
+  readonly isGlobalAuthExchangeTripped?: (nowMs: number) => BudgetCheckOutcome | null;
+  readonly admitWebhook?: (input: {
+    readonly repo: string;
+    readonly installationId?: number;
+    readonly nowMs: number;
+  }) => Promise<WebhookAdmitOutcome>;
+  readonly admitAuthExchange?: (
+    ownerUserId: number,
+    nowMs: number,
+  ) => Promise<AuthExchangeAdmitOutcome>;
+  readonly checkGlobalAuthExchangeBudget?: (nowMs: number) => Promise<BudgetCheckOutcome>;
+  readonly checkOwnerAuthExchangeBudget?: (
+    ownerUserId: number,
+    nowMs: number,
+  ) => Promise<BudgetCheckOutcome>;
+  readonly checkKeyMutationBudget?: (
+    ownerUserId: number,
+    nowMs: number,
+  ) => Promise<BudgetCheckOutcome>;
+  readonly checkRelayVerifyBudget?: (
+    ownerUserId: number,
+    nowMs: number,
+  ) => Promise<BudgetCheckOutcome>;
+  readonly scheduleBackground?: (promise: Promise<unknown>) => void;
   readonly onKeyRevoked?: (keyId: string, record: MachineKeyRecord) => void | Promise<void>;
   readonly onRelayVerified?: (ctx: RelayVerifiedContext) => Promise<void> | void;
   readonly onWebhookRelay?: (ctx: WebhookRelayContext) => Promise<void>;
@@ -672,6 +769,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
       }
 
       case "/webhooks/github": {
+        if (deps.ingestPaused === true) {
+          return jsonNoStore({ error: "service_paused" }, 503, { "Retry-After": "300" });
+        }
         if (deps.webhookSecret === undefined || deps.webhookSecret.length === 0) {
           return jsonNoStore({ error: "webhook_secret_missing" }, 503);
         }
@@ -739,19 +839,72 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           return jsonNoStore({ error: "invalid_repo" }, 400);
         }
 
-        if (installationId !== undefined) {
+        if (deps.isGlobalWebhookTripped !== undefined) {
+          const tripped = deps.isGlobalWebhookTripped(nowMs);
+          if (tripped !== null) {
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(tripped.retryAfterSeconds))) },
+            );
+          }
+        }
+
+        if (deps.admitWebhook !== undefined) {
+          const admitted = await deps.admitWebhook({
+            repo,
+            ...(installationId !== undefined ? { installationId } : {}),
+            nowMs,
+          });
+          if (!admitted.allowed) {
+            if (admitted.reason === "owner_quota_exceeded") {
+              return jsonNoStore(
+                {
+                  error: "owner_webhook_quota_exceeded",
+                  scope: admitted.scope,
+                  retryAfterSeconds: admitted.retryAfterSeconds,
+                },
+                429,
+                { "Retry-After": String(Math.max(1, Math.ceil(admitted.retryAfterSeconds))) },
+              );
+            }
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(admitted.retryAfterSeconds))) },
+            );
+          }
+        }
+
+        let dispatched: WebhookDispatchResult;
+        try {
+          dispatched = await deps.dispatchWebhook(
+            repo,
+            normalized.record,
+            nowMs,
+            installationId,
+          );
+        } catch (error: unknown) {
+          if (isOwnerWebhookQuotaExceededError(error)) {
+            return jsonNoStore(
+              {
+                error: "owner_webhook_quota_exceeded",
+                scope: error.scope,
+                retryAfterSeconds: error.retryAfterSeconds,
+              },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(error.retryAfterSeconds))) },
+            );
+          }
+          throw error;
+        }
+
+        if (deps.admitWebhook === undefined && installationId !== undefined) {
           await installationStore.record(repo, installationId);
         }
 
-        const dispatched = await deps.dispatchWebhook(
-          repo,
-          normalized.record,
-          nowMs,
-          installationId,
-        );
-
         if (deps.onWebhookRelay !== undefined) {
-          await deps.onWebhookRelay({
+          const relayPromise = deps.onWebhookRelay({
             repo,
             ...(installationId !== undefined ? { installationId } : {}),
             rawBody: verified.payloadBytes,
@@ -759,6 +912,11 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             event: verified.event,
             signature256: request.headers.get("X-Hub-Signature-256"),
           });
+          if (deps.scheduleBackground !== undefined) {
+            deps.scheduleBackground(relayPromise);
+          } else {
+            await relayPromise;
+          }
         }
 
         return Response.json(
@@ -815,6 +973,19 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
       }
 
       case "/v1/auth/exchange": {
+        if (deps.ingestPaused === true) {
+          return jsonNoStore({ error: "service_paused" }, 503, { "Retry-After": "300" });
+        }
+        if (deps.isGlobalAuthExchangeTripped !== undefined) {
+          const tripped = deps.isGlobalAuthExchangeTripped(nowMs);
+          if (tripped !== null) {
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(tripped.retryAfterSeconds))) },
+            );
+          }
+        }
         if (deps.github === undefined) {
           return jsonNoStore({ error: "github_auth_not_configured" }, 503);
         }
@@ -838,14 +1009,57 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           },
         };
 
+        const admitAuthExchangeFn = deps.admitAuthExchange;
         let response: Response;
         try {
           response = await handleAuthExchange(request, {
             github: trackingGithub,
             store: deps.keyStore,
             nowIso,
+            ...(admitAuthExchangeFn !== undefined
+              ? {
+                  admitAuthExchange: (ownerUserId: number) =>
+                    admitAuthExchangeFn(ownerUserId, nowMs),
+                }
+              : {}),
+            ...(deps.checkGlobalAuthExchangeBudget !== undefined
+              ? {
+                  checkGlobalBudget: () =>
+                    deps.checkGlobalAuthExchangeBudget !== undefined
+                      ? deps.checkGlobalAuthExchangeBudget(nowMs)
+                      : Promise.resolve({
+                          allowed: true,
+                          retryAfterSeconds: 1,
+                          resetAt: nowIso,
+                        }),
+                }
+              : {}),
+            ...(deps.checkOwnerAuthExchangeBudget !== undefined
+              ? {
+                  checkOwnerBudget: (ownerUserId: number) =>
+                    deps.checkOwnerAuthExchangeBudget !== undefined
+                      ? deps.checkOwnerAuthExchangeBudget(ownerUserId, nowMs)
+                      : Promise.resolve({
+                          allowed: true,
+                          retryAfterSeconds: 1,
+                          resetAt: nowIso,
+                        }),
+                }
+              : {}),
           });
         } catch (error: unknown) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "global_owner_limit_exceeded"
+          ) {
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { "Retry-After": "300" },
+            );
+          }
           if (
             typeof error === "object" &&
             error !== null &&
@@ -889,6 +1103,16 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         }
 
         if (request.method === "POST") {
+          if (deps.checkKeyMutationBudget !== undefined) {
+            const mutBudget = await deps.checkKeyMutationBudget(auth.record.ownerUserId, nowMs);
+            if (!mutBudget.allowed) {
+              return jsonNoStore(
+                { error: "key_mutation_rate_exceeded" },
+                429,
+                { "Retry-After": String(Math.max(1, Math.ceil(mutBudget.retryAfterSeconds))) },
+              );
+            }
+          }
           const ownerKeys = await deps.keyStore.listByOwner(auth.record.ownerUserId);
           const activeCount = ownerKeys.filter((entry) => !entry.revoked && entry.revokedAt === null).length;
           if (activeCount >= MAX_KEYS_PER_OWNER) {
@@ -994,6 +1218,17 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           );
         }
 
+        if (deps.checkKeyMutationBudget !== undefined) {
+          const mutBudget = await deps.checkKeyMutationBudget(auth.record.ownerUserId, nowMs);
+          if (!mutBudget.allowed) {
+            return jsonNoStore(
+              { error: "key_mutation_rate_exceeded" },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(mutBudget.retryAfterSeconds))) },
+            );
+          }
+        }
+
         let targetId = url.searchParams.get("id");
         if (targetId === null || targetId.trim().length === 0) {
           const bodyRead = await readBoundedBytes(request, MAX_API_BODY_BYTES);
@@ -1072,6 +1307,17 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             { verified: false, reason: built.reason, detail: built.detail },
             422,
           );
+        }
+
+        if (deps.checkRelayVerifyBudget !== undefined) {
+          const verifyBudget = await deps.checkRelayVerifyBudget(auth.record.ownerUserId, nowMs);
+          if (!verifyBudget.allowed) {
+            return jsonNoStore(
+              { error: "relay_verify_rate_exceeded" },
+              429,
+              { "Retry-After": String(Math.max(1, Math.ceil(verifyBudget.retryAfterSeconds))) },
+            );
+          }
         }
 
         if (parsed.data.action === "challenge") {
@@ -1332,6 +1578,8 @@ export interface LocalRepoHubOptions {
   readonly sockets?: SocketRegistry;
   readonly alarms?: AlarmScheduler;
   readonly nowMs?: () => number;
+  readonly maxConcurrentSockets?: number;
+  readonly maxConcurrentSocketsPerKey?: number;
   readonly onInterestArmed?: (
     socketId: string,
     interestIds: readonly string[],
@@ -1380,6 +1628,12 @@ export class LocalGatewayHub {
 
     this.core = new RepoHubCore(sql, sockets, this.alarms, {
       nowMs: this.nowMs,
+      ...(options.maxConcurrentSockets !== undefined
+        ? { maxConcurrentSocketsPerOwner: options.maxConcurrentSockets }
+        : {}),
+      ...(options.maxConcurrentSocketsPerKey !== undefined
+        ? { maxConcurrentSocketsPerKey: options.maxConcurrentSocketsPerKey }
+        : {}),
       authorizeRepo: (repo, context) => {
         const record = this.socketAuthRecords.get(context.socketId);
         if (record === undefined || record.revoked || this.revokedKeyIds.has(record.id)) {
@@ -1429,6 +1683,13 @@ export class LocalGatewayHub {
     options: AttachSocketOptions,
     authRecord: MachineKeyRecord,
   ): Promise<void> {
+    const capacity = this.core.checkSocketCapacity(authRecord.id, options.nowMs ?? this.nowMs());
+    if (!capacity.allowed) {
+      const err = new Error(`Socket limit exceeded for ${capacity.scope}`);
+      Object.defineProperty(err, "code", { value: "socket_limit_exceeded" });
+      Object.defineProperty(err, "scope", { value: capacity.scope });
+      throw err;
+    }
     this.socketAuthRecords.set(options.socketId, authRecord);
     this.socketIds.set(socket, options.socketId);
     this.activeSockets.add(socket);

@@ -348,11 +348,18 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
 
   it("matches generated custom WAF rules exactly with enabled = true", () => {
     const expected = buildGatewayWafRules(GATEWAY_ROUTES);
+    expect(parsed.customRules).toHaveLength(5);
     expect(parsed.customRules).toEqual(expected);
     for (const rule of parsed.customRules) {
       expect(rule.enabled).toBe(true);
       expect(rule.expression).toContain("lower(http.host)");
     }
+    const edgePrecheck = parsed.customRules.find((entry) => entry.ref === "wfg_api_edge_precheck");
+    expect(edgePrecheck?.action).toBe("block");
+    expect(edgePrecheck?.expression).toContain("len(http.request.uri.query) gt 4096");
+    expect(edgePrecheck?.expression).toContain("bearer wfg_");
+    expect(edgePrecheck?.expression).toContain("websocket");
+    expect(edgePrecheck?.expression).not.toContain("http.request.body.size");
     const foreignWorkerRefs = [
       "wfg_block_foreign_workers",
       "wfg_challenge_foreign_workers_webhooks",
@@ -361,6 +368,11 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
       const rule = parsed.customRules.find((entry) => entry.ref === ref);
       expect(rule?.expression).toContain("lower(cf.worker.upstream_zone)");
     }
+  });
+
+  it("defaults burst rate limit to 20 requests per 10 seconds", () => {
+    const rateLimitVar = extractHclBlockBody(variablesTf, "variable", "rate_limit_requests_per_10s");
+    expect(readHclNumberAttribute(rateLimitVar, "default")).toBe(20);
   });
 
   it("matches generated rate-limit rule exactly with enabled = true", () => {
@@ -418,6 +430,12 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
     expect(
       internalOnlyRules.some((rule) => rule.ref === "wfg_challenge_foreign_workers_webhooks"),
     ).toBe(false);
+    const internalPrecheck = internalOnlyRules.find(
+      (rule) => rule.ref === "wfg_api_edge_precheck",
+    );
+    expect(internalPrecheck?.expression).toContain("len(http.request.uri.query) gt 4096");
+    expect(internalPrecheck?.expression).not.toContain("bearer wfg_");
+    expect(internalPrecheck?.expression).not.toContain("x-hub-signature-256");
     expect(validateWafRuleset(internalOnlyRules, [])).toEqual({ valid: true, errors: [] });
   });
 
@@ -446,6 +464,14 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
       expression: 'http.request.uri.path matches "^/v1/"',
     };
     expect(validateWafRuleset([regexRule], [baseRate]).valid).toBe(false);
+
+    const enterpriseBodySizeRule: WafCustomRule = {
+      ref: "bad_body_size",
+      action: "block",
+      enabled: true,
+      expression: "http.request.body.size gt 1024",
+    };
+    expect(validateWafRuleset([enterpriseBodySizeRule], [baseRate]).valid).toBe(false);
 
     const enterpriseLogRule: WafCustomRule = {
       ref: "bad_log",

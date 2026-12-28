@@ -6,6 +6,10 @@ resource "cloudflare_workers_script" "gateway" {
   content_file       = var.gateway_bundle_path
   content_sha256     = filesha256(var.gateway_bundle_path)
 
+  limits = {
+    cpu_ms = 50
+  }
+
   bindings = [
     {
       name       = "REPO_HUB"
@@ -78,6 +82,10 @@ resource "cloudflare_workers_script" "admin" {
   main_module        = "admin.js"
   content_file       = var.admin_bundle_path
   content_sha256     = filesha256(var.admin_bundle_path)
+
+  limits = {
+    cpu_ms = 50
+  }
 
   bindings = [
     {

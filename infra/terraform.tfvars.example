@@ -33,4 +33,4 @@ admin_session_duration      = "12h"
 # admin_allowed_idps = ["00000000-0000-0000-0000-000000000000"]
 
 # Burst rate limit per Cloudflare colo and client IP over a 10-second window.
-rate_limit_requests_per_10s = 60
+rate_limit_requests_per_10s = 20

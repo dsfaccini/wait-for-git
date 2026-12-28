@@ -1,6 +1,7 @@
 import type { WfgEvent } from "@wfg/protocol";
 import { describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_MAX_INTERESTS_PER_SOCKET,
   DEFAULT_RING_BUFFER_TTL_MS,
   EventRingBuffer,
   InMemoryRepoHubSqlAdapter,
@@ -2397,5 +2398,408 @@ describe("RepoHubCore hibernatable WebSocket protocol, isolation & alarms", () =
     await hub.handleClientMessage(waitSock, waitSync, baseMs + 6000);
     expect(waitSock.parsedFrames().some((f) => f.type === "verdict")).toBe(true);
     assertAllWatchTablesPreserved();
+  });
+
+  it("enforces 32 interests cap, socket limits, frame-flood 1008 close, bounded 500 replay, and 500 pending digest cap", async () => {
+    expect(DEFAULT_MAX_INTERESTS_PER_SOCKET).toBe(32);
+
+    const baseMs = Date.UTC(2026, 11, 28, 3, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const ring = new EventRingBuffer(sql, { maxEvents: 1_000, nowMs: () => baseMs });
+    for (let i = 1; i <= 502; i += 1) {
+      ring.append(
+        makeIncomingEvent({
+          deliveryId: `replay-${String(i)}`,
+          receivedAt: new Date(baseMs + i * 10).toISOString(),
+        }),
+        baseMs + i * 10,
+      );
+    }
+
+    const truncatedReplay = ring.replaySince("seq_0", baseMs + 10_000);
+    expect(truncatedReplay.events.length).toBe(500);
+    expect(truncatedReplay.events[0]?.seq).toBe(3);
+    expect(truncatedReplay.events[499]?.seq).toBe(502);
+    expect(truncatedReplay.gapDetected).toBe(true);
+
+    const exactFitReplay = ring.replaySince("seq_2", baseMs + 10_000);
+    expect(exactFitReplay.events.length).toBe(500);
+    expect(exactFitReplay.events[0]?.seq).toBe(3);
+    expect(exactFitReplay.gapDetected).toBe(false);
+
+    // Frame-flood and interest-sync rate limits close socket with 1008 and preserve counters across cursor updates.
+    const liveSockets: FakeSocket[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, new FakeAlarmScheduler(), {
+      maxClientFramesPerMinute: 5,
+      maxInterestSyncsPerMinute: 3,
+      maxPendingDigestEventsPerSubscription: 500,
+      maxConcurrentSocketsPerOwner: 32,
+      maxConcurrentSocketsPerKey: 8,
+      nowMs: () => baseMs,
+    });
+
+    const floodSock = new FakeSocket();
+    liveSockets.push(floodSock);
+    await hub.attachSocket(floodSock, { socketId: "sock-flood", principalId: "user-f", keyId: "mk-1", nowMs: baseMs });
+
+    for (let i = 0; i < 3; i += 1) {
+      await hub.handleClientMessage(
+        floodSock,
+        JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + i }),
+        baseMs + i * 100,
+      );
+    }
+    await hub.handleClientMessage(
+      floodSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "sync-1", repo: "acme/widget", since: "seq_500", mode: "realtime" }],
+      }),
+      baseMs + 500,
+    );
+    const afterSyncAttachment = parseSocketAttachment(floodSock.deserializeAttachment());
+    expect(afterSyncAttachment?.framesInWindow).toBe(4);
+    expect(afterSyncAttachment?.syncsInWindow).toBe(1);
+    expect(afterSyncAttachment?.lastCursor).toBe("seq_502");
+
+    await hub.handleClientMessage(
+      floodSock,
+      JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + 600 }),
+      baseMs + 600,
+    );
+    // 6th frame within the same minute exceeds limit of 5 -> error + detach + close(1008).
+    await hub.handleClientMessage(
+      floodSock,
+      JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + 700 }),
+      baseMs + 700,
+    );
+    expect(floodSock.closed.some((c) => c.code === 1008 && c.reason === "rate_limited")).toBe(true);
+    expect(floodSock.parsedFrames().some((f) => f.type === "error" && f.code === "rate_limited")).toBe(true);
+
+    // Sync rate limit (3/min) triggers close(1008).
+    const syncFloodSock = new FakeSocket();
+    liveSockets.length = 0;
+    liveSockets.push(syncFloodSock);
+    await hub.attachSocket(syncFloodSock, { socketId: "sock-sync-flood", principalId: "user-sf", keyId: "mk-2", nowMs: baseMs });
+    const syncPayload = JSON.stringify({
+      type: "interest.sync",
+      interests: [{ id: "sf-1", repo: "acme/widget", mode: "digest", window: "5m" }],
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await hub.handleClientMessage(syncFloodSock, syncPayload, baseMs + i * 100);
+    }
+    expect(syncFloodSock.closed.some((c) => c.code === 1008 && c.reason === "rate_limited")).toBe(true);
+
+    // Concurrent socket capacity checks (32 owner, 8 key) after expired socket cleanup.
+    liveSockets.length = 0;
+    for (let i = 0; i < 8; i += 1) {
+      const s = new FakeSocket();
+      liveSockets.push(s);
+      await hub.attachSocket(s, { socketId: `k-${String(i)}`, principalId: "p", keyId: "mk-cap", nowMs: baseMs });
+    }
+    expect(hub.checkSocketCapacity("mk-cap", baseMs)).toEqual({ allowed: false, scope: "key" });
+    expect(hub.checkSocketCapacity("mk-other", baseMs)).toEqual({ allowed: true });
+    for (let i = 8; i < 32; i += 1) {
+      const s = new FakeSocket();
+      liveSockets.push(s);
+      await hub.attachSocket(s, {
+        socketId: `k-${String(i)}`,
+        principalId: "p",
+        keyId: `mk-group-${String(Math.floor(i / 4))}`,
+        nowMs: baseMs,
+      });
+    }
+    expect(hub.checkSocketCapacity("mk-fresh", baseMs)).toEqual({ allowed: false, scope: "owner" });
+
+    // Quiet Hours pending digest cap (500): overflow drops oldest rows and reports droppedCount.
+    const qhBaseMs = Date.UTC(2026, 11, 28, 22, 50, 0);
+    const qhSql = new InMemoryRepoHubSqlAdapter();
+    const qhSockets: FakeSocket[] = [];
+    const qhHub = new RepoHubCore(qhSql, { getWebSockets: () => qhSockets }, new FakeAlarmScheduler(), {
+      maxPendingDigestEventsPerSubscription: 500,
+      nowMs: () => qhBaseMs,
+    });
+    const qhSock = new FakeSocket();
+    qhSockets.push(qhSock);
+    await qhHub.attachSocket(qhSock, { socketId: "sock-qh-cap", principalId: "user-qh-cap", nowMs: qhBaseMs });
+    await qhHub.handleClientMessage(
+      qhSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "qh-cap-1",
+            repo: "acme/widget",
+            mode: "digest",
+            window: "5m",
+            quietHours: "00:00-23:00 UTC",
+          },
+        ],
+      }),
+      qhBaseMs,
+    );
+    for (let i = 1; i <= 505; i += 1) {
+      await qhHub.ingestEvent(
+        makeIncomingEvent({
+          deliveryId: `qh-ev-${String(i)}`,
+          context: `ci/test-${String(i)}`,
+          receivedAt: new Date(qhBaseMs + i * 100).toISOString(),
+        }),
+        qhBaseMs + i * 100,
+      );
+    }
+    const alarmTime = Date.UTC(2026, 11, 28, 23, 5, 0);
+    const alarmRes = await qhHub.onAlarm(alarmTime);
+    expect(alarmRes.flushedDigests.length).toBe(1);
+    expect(alarmRes.flushedDigests[0]?.batch.morningDigest).toBe(true);
+    expect(alarmRes.flushedDigests[0]?.batch.droppedCount).toBe(5);
+    expect(alarmRes.flushedDigests[0]?.batch.windowStartCursor).toBe("seq_6");
+    expect(alarmRes.flushedDigests[0]?.batch.windowEndCursor).toBe("seq_505");
+  });
+
+  it("persists per-principal WebSocket frame and sync rate limits across reconnects", async () => {
+    const baseMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, new FakeAlarmScheduler(), {
+      maxClientFramesPerMinute: 4,
+      maxInterestSyncsPerMinute: 2,
+      nowMs: () => baseMs,
+    });
+
+    const sock1 = new FakeSocket();
+    liveSockets.push(sock1);
+    await hub.attachSocket(sock1, { socketId: "s-1", principalId: "key:mk-reconn", nowMs: baseMs });
+    const syncFrame = JSON.stringify({
+      type: "interest.sync",
+      interests: [{ id: "i-1", repo: "acme/widget", mode: "digest", window: "5m" }],
+    });
+    await hub.handleClientMessage(sock1, syncFrame, baseMs);
+    await hub.handleClientMessage(sock1, syncFrame, baseMs + 100);
+    hub.detachSocket("s-1", baseMs + 200);
+    liveSockets.length = 0;
+
+    // Reconnect with same principalId within the same 60s window: 3rd sync hits rate_limited.
+    const sock2 = new FakeSocket();
+    liveSockets.push(sock2);
+    await hub.attachSocket(sock2, { socketId: "s-2", principalId: "key:mk-reconn", nowMs: baseMs + 300 });
+    await hub.handleClientMessage(sock2, syncFrame, baseMs + 300);
+    expect(sock2.closed.some((c) => c.code === 1008 && c.reason === "rate_limited")).toBe(true);
+
+    // Frame limit also persists across reconnects.
+    const sock3 = new FakeSocket();
+    liveSockets.length = 0;
+    liveSockets.push(sock3);
+    await hub.attachSocket(sock3, { socketId: "s-3", principalId: "key:mk-frame", nowMs: baseMs });
+    for (let i = 0; i < 3; i += 1) {
+      await hub.handleClientMessage(
+        sock3,
+        JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + i }),
+        baseMs + i * 10,
+      );
+    }
+    hub.detachSocket("s-3", baseMs + 50);
+
+    const sock4 = new FakeSocket();
+    liveSockets.length = 0;
+    liveSockets.push(sock4);
+    await hub.attachSocket(sock4, { socketId: "s-4", principalId: "key:mk-frame", nowMs: baseMs + 60 });
+    await hub.handleClientMessage(
+      sock4,
+      JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + 60 }),
+      baseMs + 60,
+    );
+    expect(sock4.closed).toEqual([]);
+    await hub.handleClientMessage(
+      sock4,
+      JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + 70 }),
+      baseMs + 70,
+    );
+    expect(sock4.closed.some((c) => c.code === 1008 && c.reason === "rate_limited")).toBe(true);
+
+    // After 60s elapses, the expired row is pruned and frames succeed again.
+    const sock5 = new FakeSocket();
+    liveSockets.length = 0;
+    liveSockets.push(sock5);
+    await hub.attachSocket(sock5, { socketId: "s-5", principalId: "key:mk-frame", nowMs: baseMs + 60_000 });
+    await hub.handleClientMessage(
+      sock5,
+      JSON.stringify({ type: "heartbeat", clientTimeMs: baseMs + 60_000 }),
+      baseMs + 60_000,
+    );
+    expect(sock5.closed).toEqual([]);
+  });
+
+  it("caps total outbound realtime replay frames across multiple interests in one sync", async () => {
+    const baseMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, new FakeAlarmScheduler(), {
+      maxReplayEventsPerSync: 3,
+      nowMs: () => baseMs,
+    });
+
+    for (let i = 1; i <= 2; i += 1) {
+      await hub.ingestEvent(
+        makeIncomingEvent({
+          deliveryId: `multi-replay-${String(i)}`,
+          context: `ci/m-${String(i)}`,
+          receivedAt: new Date(baseMs + i * 100).toISOString(),
+        }),
+        baseMs + i * 100,
+      );
+    }
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, { socketId: "s-multi", principalId: "p-multi", nowMs: baseMs + 1000 });
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          { id: "m-1", repo: "acme/widget", since: "seq_0", mode: "realtime" },
+          { id: "m-2", repo: "acme/widget", since: "seq_0", mode: "realtime" },
+        ],
+      }),
+      baseMs + 1000,
+    );
+    const frames = sock.parsedFrames();
+    const eventFrames = frames.filter((f) => f.type === "event");
+    const armedFrame = frames.find((f) => f.type === "armed");
+    expect(eventFrames.length).toBe(3);
+    expect(armedFrame?.type === "armed" ? armedFrame.gapDetected : undefined).toBe(true);
+  });
+
+  it("detaches expired sockets before closing so a throwing close never skips cleanup", async () => {
+    const baseMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const detached: string[] = [];
+    const liveSockets: FakeSocket[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, new FakeAlarmScheduler(), {
+      onSocketDetached: (socketId) => {
+        detached.push(socketId);
+      },
+      nowMs: () => baseMs,
+    });
+
+    const throwingSock = new FakeSocket();
+    const origClose = throwingSock.close.bind(throwingSock);
+    throwingSock.close = () => {
+      throw new Error("socket already destroyed");
+    };
+    const healthySock = new FakeSocket();
+    liveSockets.push(throwingSock, healthySock);
+
+    await hub.attachSocket(throwingSock, { socketId: "s-throw", principalId: "p-1", nowMs: baseMs });
+    await hub.attachSocket(healthySock, { socketId: "s-ok", principalId: "p-2", nowMs: baseMs });
+    await hub.handleClientMessage(
+      throwingSock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "i-t", repo: "acme/widget", mode: "realtime" }],
+      }),
+      baseMs,
+    );
+    await hub.handleClientMessage(
+      healthySock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [{ id: "i-o", repo: "acme/widget", mode: "realtime" }],
+      }),
+      baseMs,
+    );
+
+    const expireMs = baseMs + 2 * 60 * 60 * 1000;
+    const outcome = await hub.onAlarm(expireMs);
+    expect(outcome.closedRotatedSockets).toBe(2);
+    expect(detached).toEqual(["s-throw", "s-ok"]);
+    expect(healthySock.closed.length).toBe(1);
+    expect(sql.exec("SELECT interest_json FROM repo_hub_socket_interests WHERE socket_id = ?", "s-throw")).toEqual([]);
+    expect(sql.exec("SELECT interest_json FROM repo_hub_socket_interests WHERE socket_id = ?", "s-ok")).toEqual([]);
+    expect(origClose).toBeDefined();
+  });
+
+  it("tracks pending digest overflow in its own table with watermark protection", async () => {
+    const qhBaseMs = Date.UTC(2026, 11, 28, 22, 50, 0);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, new FakeAlarmScheduler(), {
+      maxPendingDigestEventsPerSubscription: 3,
+      nowMs: () => qhBaseMs,
+    });
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, { socketId: "s-ov", principalId: "user-ov", nowMs: qhBaseMs });
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "ov-1",
+            repo: "acme/widget",
+            mode: "realtime",
+            quietHours: "00:00-23:00 UTC",
+          },
+        ],
+      }),
+      qhBaseMs,
+    );
+
+    for (let i = 1; i <= 5; i += 1) {
+      await hub.ingestEvent(
+        makeIncomingEvent({
+          deliveryId: `ov-ev-${String(i)}`,
+          context: `ci/ov-${String(i)}`,
+          receivedAt: new Date(qhBaseMs + i * 100).toISOString(),
+        }),
+        qhBaseMs + i * 100,
+      );
+    }
+
+    // Reconnect and replay since seq_0 during Quiet Hours: evicted seq_1 and seq_2 must not double-count.
+    await hub.handleClientMessage(
+      sock,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: [
+          {
+            id: "ov-1",
+            repo: "acme/widget",
+            since: "seq_0",
+            mode: "realtime",
+            quietHours: "00:00-23:00 UTC",
+          },
+        ],
+      }),
+      qhBaseMs + 1000,
+    );
+
+    // Post-Quiet-Hours realtime event arrives before onAlarm: must not steal or erase pending overflow count.
+    const postQhMs = Date.UTC(2026, 11, 28, 23, 1, 0);
+    await hub.ingestEvent(
+      makeIncomingEvent({
+        deliveryId: "ov-ev-post",
+        context: "ci/ov-post",
+        receivedAt: new Date(postQhMs).toISOString(),
+      }),
+      postQhMs,
+    );
+    const rtFrame = sock.parsedFrames().find((f) => f.type === "event");
+    expect(rtFrame?.type === "event" ? rtFrame.suppressedCount : undefined).toBeUndefined();
+
+    // Scheduled Morning Digest flush reports exact droppedCount (2) and clears overflow row.
+    const alarmRes = await hub.onAlarm(Date.UTC(2026, 11, 28, 23, 5, 0));
+    expect(alarmRes.flushedDigests.length).toBe(1);
+    expect(alarmRes.flushedDigests[0]?.batch.morningDigest).toBe(true);
+    expect(alarmRes.flushedDigests[0]?.batch.droppedCount).toBe(2);
+    expect(
+      sql.exec(
+        "SELECT dropped_count, last_evicted_seq FROM repo_hub_digest_overflows WHERE subscription_key = ?",
+        "user-ov::acme%2Fwidget::ov-1",
+      ),
+    ).toEqual([]);
   });
 });

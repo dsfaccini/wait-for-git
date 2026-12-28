@@ -1,4 +1,6 @@
-export const DEFAULT_RELAY_TIMEOUT_MS = 3000;
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
+
+export const DEFAULT_RELAY_TIMEOUT_MS = PLATFORM_LIMITS.relayFetchTimeoutMs;
 
 export const DEFAULT_BLOCKED_ZONES: readonly string[] = ["waitforgit.dev"];
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NormalizedWebhookEventSchema, SUPPORTED_WEBHOOK_EVENTS } from "@wfg/protocol";
 import {
+  DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES,
   extractHtmlMarkers,
   isBotActor,
   normalizeGitHubWebhook,
@@ -277,6 +278,35 @@ describe("verifyGitHubWebhook", () => {
       rawBody: bodyBytes,
     });
     expect(controlSig.ok ? "" : controlSig.code).toBe("INVALID_SIGNATURE_FORMAT");
+  });
+
+  it("enforces the 1 MiB default webhook payload boundary", async () => {
+    expect(DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES).toBe(1_048_576);
+    const exactBody = new Uint8Array(DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES);
+    exactBody.fill(0x78);
+    const exactHex = await signHmacHex(secret, exactBody);
+    const exactRes = await verifyGitHubWebhook({
+      secret,
+      headers: {
+        "X-GitHub-Delivery": "del-exact-1m",
+        "X-GitHub-Event": "status",
+        "X-Hub-Signature-256": `sha256=${exactHex}`,
+      },
+      rawBody: exactBody,
+    });
+    expect(exactRes.ok).toBe(true);
+
+    const overBody = new Uint8Array(DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES + 1);
+    const overRes = await verifyGitHubWebhook({
+      secret,
+      headers: {
+        "X-GitHub-Delivery": "del-over-1m",
+        "X-GitHub-Event": "status",
+        "X-Hub-Signature-256": `sha256=${exactHex}`,
+      },
+      rawBody: overBody,
+    });
+    expect(overRes.ok ? "" : overRes.code).toBe("PAYLOAD_TOO_LARGE");
   });
 });
 

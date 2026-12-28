@@ -220,6 +220,62 @@ describe("Machine Keys and Base64URL helpers", () => {
     expect(revoked?.revoked).toBe(true);
   });
 
+  it("coalesces touchLastUsed writes within a 15-minute interval", async () => {
+    const baseStore = new InMemoryMachineKeyStore();
+    const touches: string[] = [];
+    const spyingStore = {
+      put: (r: Parameters<typeof baseStore.put>[0]) => baseStore.put(r),
+      findByHash: (h: string) => baseStore.findByHash(h),
+      listByOwner: (o: number) => baseStore.listByOwner(o),
+      revoke: (id: string, o: number, at: string) => baseStore.revoke(id, o, at),
+      touchLastUsed: async (id: string, lastUsedAt: string) => {
+        touches.push(lastUsedAt);
+        await baseStore.touchLastUsed(id, lastUsedAt);
+      },
+    };
+    const minted = await mintMachineKey({
+      ownerUserId: 12,
+      ownerLogin: "coalesce",
+      allowedRepos: ["acme/service"],
+      label: "coalesce-key",
+      nowIso: NOW_ISO,
+    });
+    await spyingStore.put(minted.record);
+
+    const t0 = "2026-12-26T12:00:00.000Z";
+    const t5m = "2026-12-26T12:05:00.000Z";
+    const t14m59s = "2026-12-26T12:14:59.000Z";
+    const t15m = "2026-12-26T12:15:00.000Z";
+    const tBackwards = "2026-12-26T12:10:00.000Z";
+
+    expect((await verifyMachineKey(`Bearer ${minted.token}`, spyingStore, t0)).ok).toBe(true);
+    expect(touches).toEqual([t0]);
+
+    const skipped5m = await verifyMachineKey(`Bearer ${minted.token}`, spyingStore, t5m);
+    expect(skipped5m.ok).toBe(true);
+    if (skipped5m.ok) {
+      expect(skipped5m.record.lastUsedAt).toBe(t0);
+    }
+    expect(touches).toEqual([t0]);
+
+    expect((await verifyMachineKey(`Bearer ${minted.token}`, spyingStore, t14m59s)).ok).toBe(true);
+    expect(touches).toEqual([t0]);
+
+    const touched15m = await verifyMachineKey(`Bearer ${minted.token}`, spyingStore, t15m);
+    expect(touched15m.ok).toBe(true);
+    if (touched15m.ok) {
+      expect(touched15m.record.lastUsedAt).toBe(t15m);
+    }
+    expect(touches).toEqual([t0, t15m]);
+
+    const backwardsRes = await verifyMachineKey(`Bearer ${minted.token}`, spyingStore, tBackwards);
+    expect(backwardsRes.ok).toBe(true);
+    if (backwardsRes.ok) {
+      expect(backwardsRes.record.lastUsedAt).toBe(t15m);
+    }
+    expect(touches).toEqual([t0, t15m]);
+  });
+
   it("enforces fail-closed repo, wildcard, and installationId checks in canSubscribeRepo", async () => {
     const repoOnly = (
       await mintMachineKey({
@@ -565,6 +621,191 @@ describe("GitHub OAuth Device Flow and /v1/auth/exchange", () => {
     );
     expect(errorResponse.status).toBe(401);
     expect(await errorResponse.text()).not.toContain(rawGitHubToken);
+
+    let globalChecks = 0;
+    let ownerChecks = 0;
+    let listInstallsCalls = 0;
+    let listReposCalls = 0;
+    const unauthBudgetClient: GitHubAuthClient = {
+      getAuthenticatedUser: async () => {
+        throw new Error("unauthorized");
+      },
+      listUserInstallations: async () => {
+        listInstallsCalls += 1;
+        return { total_count: 1, installations: [{ id: 500 }] };
+      },
+      listInstallationRepositories: async () => {
+        listReposCalls += 1;
+        return { total_count: 1, repositories: [{ full_name: "acme/alpha" }] };
+      },
+    };
+    const badJsonBudgetRes = await handleAuthExchange(
+      new Request("https://waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{bad-json",
+      }),
+      {
+        github: unauthBudgetClient,
+        store,
+        nowIso: NOW_ISO,
+        checkGlobalBudget: async () => {
+          globalChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+        checkOwnerBudget: async () => {
+          ownerChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+      },
+    );
+    expect(badJsonBudgetRes.status).toBe(400);
+    const failedAuthBudgetRes = await handleAuthExchange(
+      jsonExchangeRequest({ githubAccessToken: rawGitHubToken }),
+      {
+        github: unauthBudgetClient,
+        store,
+        nowIso: NOW_ISO,
+        checkGlobalBudget: async () => {
+          globalChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+        checkOwnerBudget: async () => {
+          ownerChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+      },
+    );
+    expect(failedAuthBudgetRes.status).toBe(401);
+    expect(globalChecks).toBe(0);
+    expect(ownerChecks).toBe(0);
+    expect(listInstallsCalls).toBe(0);
+    expect(listReposCalls).toBe(0);
+
+    const deniedBudgetRes = await handleAuthExchange(
+      jsonExchangeRequest({
+        githubAccessToken: rawGitHubToken,
+        repos: ["acme/forbidden"],
+      }),
+      {
+        github: {
+          getAuthenticatedUser: async () => ({ id: 77, login: "budget-user" }),
+          listUserInstallations: async () => {
+            listInstallsCalls += 1;
+            return { total_count: 1, installations: [{ id: 500 }] };
+          },
+          listInstallationRepositories: async () => {
+            listReposCalls += 1;
+            return { total_count: 1, repositories: [{ full_name: "acme/alpha" }] };
+          },
+        },
+        store,
+        nowIso: NOW_ISO,
+        checkGlobalBudget: async () => {
+          globalChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+        checkOwnerBudget: async (ownerId) => {
+          expect(ownerId).toBe(77);
+          ownerChecks += 1;
+          return { allowed: true, retryAfterSeconds: 60 };
+        },
+      },
+    );
+    expect(deniedBudgetRes.status).toBe(403);
+    expect(globalChecks).toBe(1);
+    expect(ownerChecks).toBe(1);
+    expect(listInstallsCalls).toBe(1);
+    expect(listReposCalls).toBe(1);
+
+    let fanoutInstalls = 0;
+    let fanoutRepos = 0;
+    const ownerLimitedRes = await handleAuthExchange(
+      jsonExchangeRequest({ githubAccessToken: rawGitHubToken }),
+      {
+        github: {
+          getAuthenticatedUser: async () => ({ id: 77, login: "budget-user" }),
+          listUserInstallations: async () => {
+            fanoutInstalls += 1;
+            return { total_count: 1, installations: [{ id: 500 }] };
+          },
+          listInstallationRepositories: async () => {
+            fanoutRepos += 1;
+            return { total_count: 1, repositories: [{ full_name: "acme/alpha" }] };
+          },
+        },
+        store,
+        nowIso: NOW_ISO,
+        checkOwnerBudget: async () => ({ allowed: false, retryAfterSeconds: 120 }),
+      },
+    );
+    expect(ownerLimitedRes.status).toBe(429);
+    expect(ownerLimitedRes.headers.get("Retry-After")).toBe("120");
+    expect(fanoutInstalls).toBe(0);
+    expect(fanoutRepos).toBe(0);
+
+    expect(MAX_UNNARROWED_INSTALLATIONS).toBe(15);
+    const sixteenInstalls = await handleAuthExchange(
+      jsonExchangeRequest({
+        githubAccessToken: rawGitHubToken,
+        installationIds: Array.from({ length: 16 }, (_v, idx) => idx + 1),
+      }),
+      { github: multiOrgClient, store, nowIso: NOW_ISO },
+    );
+    expect(sixteenInstalls.status).toBe(400);
+
+    const ownerBudgetDenied = await handleAuthExchange(
+      jsonExchangeRequest({ githubAccessToken: rawGitHubToken, repos: ["Acme/Alpha"] }),
+      {
+        github: multiOrgClient,
+        store,
+        nowIso: NOW_ISO,
+        checkOwnerBudget: async () => ({
+          allowed: false,
+          retryAfterSeconds: 120,
+        }),
+      },
+    );
+    expect(ownerBudgetDenied.status).toBe(429);
+    expect(ownerBudgetDenied.headers.get("Retry-After")).toBe("120");
+    expect(await ownerBudgetDenied.json()).toEqual({ error: "auth_exchange_rate_exceeded" });
+
+    let fallbackGlobalCalls = 0;
+    const ownerBeforeGlobal = await handleAuthExchange(
+      jsonExchangeRequest({ githubAccessToken: rawGitHubToken, repos: ["Acme/Alpha"] }),
+      {
+        github: multiOrgClient,
+        store,
+        nowIso: NOW_ISO,
+        checkOwnerBudget: async () => ({
+          allowed: false,
+          retryAfterSeconds: 90,
+        }),
+        checkGlobalBudget: async () => {
+          fallbackGlobalCalls += 1;
+          return { allowed: true, retryAfterSeconds: 90 };
+        },
+      },
+    );
+    expect(ownerBeforeGlobal.status).toBe(429);
+    expect(fallbackGlobalCalls).toBe(0);
+
+    const atomicGlobalDenied = await handleAuthExchange(
+      jsonExchangeRequest({ githubAccessToken: rawGitHubToken, repos: ["Acme/Alpha"] }),
+      {
+        github: multiOrgClient,
+        store,
+        nowIso: NOW_ISO,
+        admitAuthExchange: async () => ({
+          allowed: false,
+          reason: "global_budget_exceeded",
+          retryAfterSeconds: 45,
+        }),
+      },
+    );
+    expect(atomicGlobalDenied.status).toBe(429);
+    expect(atomicGlobalDenied.headers.get("Retry-After")).toBe("45");
+    expect(await atomicGlobalDenied.json()).toEqual({ error: "global_daily_budget_exceeded" });
   });
 });
 

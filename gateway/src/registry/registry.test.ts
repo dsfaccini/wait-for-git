@@ -10,6 +10,7 @@ import {
   DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE,
+  GlobalOwnerLimitError,
   MAX_CONTROL_PLANE_BODY_BYTES,
   MAX_RELAY_TARGETS_PER_EVENT,
   MachineKeyLimitError,
@@ -18,6 +19,7 @@ import {
   RemoteControlPlaneClient,
   SqlMachineKeyStore,
   SqlOAuthChallengeStore,
+  SqlRateBudgetStore,
   SqlRelayChallengeStore,
   SqlRelayCircuitBreaker,
   SqlRelayRegistry,
@@ -471,7 +473,7 @@ describe("Control-plane SQLite stores", () => {
 
   it("enforces conjunction scoping and fail-closed filters on findTargetsForEvent", () => {
     const { db, sql } = createSqliteHarness();
-    const relays = new SqlRelayRegistry(sql);
+    const relays = new SqlRelayRegistry(sql, { maxTargetsPerScope: 4 });
 
     // Target 1: repo + installation 101 (stale after migration to 202).
     relays.upsertTarget({
@@ -519,10 +521,10 @@ describe("Control-plane SQLite stores", () => {
       verifiedAt: "2026-12-01T00:00:00.000Z",
       updatedAt: "2026-12-01T00:00:00.000Z",
     });
-    // Target 5: different repo sharing installation 202.
+    // Target 5: different repo sharing installation 202 (distinct owner respects 4/owner cap).
     relays.upsertTarget({
       targetId: "t-other-repo-202",
-      ownerUserId: 1,
+      ownerUserId: 2,
       repo: "acme/other",
       installationId: 202,
       targetUrl: "https://e.example.org/hook",
@@ -650,7 +652,7 @@ describe("Control-plane SQLite stores", () => {
     );
     expect(huge.status).toBe(413);
 
-    // Per-scope cap (4 targets on the same repo).
+    // Per-scope cap (2 targets on the same repo).
     for (let i = 0; i < DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE; i += 1) {
       await client.upsertRelayTarget({
         targetId: `scope-${String(i)}`,
@@ -676,7 +678,7 @@ describe("Control-plane SQLite stores", () => {
       }),
     ).rejects.toBeInstanceOf(RelayTargetLimitError);
 
-    // Per-owner cap (16 total across distinct repos).
+    // Per-owner cap (4 total across distinct repos).
     for (let i = DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE; i < DEFAULT_MAX_RELAY_TARGETS_PER_OWNER; i += 1) {
       await client.upsertRelayTarget({
         targetId: `owner-${String(i)}`,
@@ -702,7 +704,7 @@ describe("Control-plane SQLite stores", () => {
       }),
     ).rejects.toBeInstanceOf(RelayTargetLimitError);
 
-    // Pending relay challenge cap prunes expired rows first, then rejects at 32 with 429.
+    // Pending relay challenge cap prunes expired rows first, then rejects at 16 with 429.
     const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
     await client.set(
       2,
@@ -731,7 +733,7 @@ describe("Control-plane SQLite stores", () => {
       ),
     ).rejects.toBeInstanceOf(RelayChallengeLimitError);
 
-    // forwardOfficialAppRelay caps fan-out at MAX_RELAY_TARGETS_PER_EVENT (8).
+    // forwardOfficialAppRelay caps fan-out at MAX_RELAY_TARGETS_PER_EVENT (2).
     const allTargets = await client.listRelayTargetsByOwner(1);
     expect(allTargets.length).toBeGreaterThan(MAX_RELAY_TARGETS_PER_EVENT);
     let dispatched = 0;
@@ -835,6 +837,543 @@ describe("Control-plane SQLite stores", () => {
     expect(remoteResult["org-1/repo-a"]).toEqual([1]);
     expect(remoteResult["org-1/repo-b"]).toEqual([1]);
     expect(remoteResult["org-520/repo-a"]).toEqual([520]);
+
+    db.close();
+  });
+
+  it("enforces windowed rate budgets, owner-cap pruning, admitWebhook single-RPC, and owner-scoped parallel relay quotas", async () => {
+    const { db, sql, ctx } = createSqliteHarness();
+    const budgetStore = new SqlRateBudgetStore(sql);
+    const dayStart = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const nextMin = dayStart + 60_000;
+    const nextDay = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+    expect(budgetStore.consume("b:min", "utc_minute", 2, dayStart).allowed).toBe(true);
+    expect(budgetStore.consume("b:min", "utc_minute", 2, dayStart).allowed).toBe(true);
+    const minBlocked = budgetStore.consume("b:min", "utc_minute", 2, dayStart);
+    expect(minBlocked.allowed).toBe(false);
+    expect(minBlocked.retryAfterSeconds).toBe(60);
+
+    // Next minute prunes expired minute row and resets counter.
+    expect(budgetStore.consume("b:min", "utc_minute", 2, nextMin).allowed).toBe(true);
+    expect(budgetStore.consume("b:day", "utc_day", 1, dayStart).allowed).toBe(true);
+    expect(budgetStore.consume("b:day", "utc_day", 1, dayStart + 1000).allowed).toBe(false);
+    expect(budgetStore.consume("b:day", "utc_day", 1, nextDay).allowed).toBe(true);
+
+    // 30d revoked key pruning + maxGlobalRegisteredOwners cap.
+    const keyStore = new SqlMachineKeyStore(sql, {
+      maxGlobalRegisteredOwners: 2,
+      revokedKeyRetentionMs: 30 * 24 * 3600 * 1000,
+    });
+    const k1 = await mintMachineKey({
+      ownerUserId: 101,
+      ownerLogin: "owner-1",
+      allowedInstallations: [1],
+      allowedRepos: ["o1/r1"],
+      label: "k1",
+      nowIso: "2026-10-01T00:00:00.000Z",
+    });
+    const k2 = await mintMachineKey({
+      ownerUserId: 102,
+      ownerLogin: "owner-2",
+      allowedInstallations: [2],
+      allowedRepos: ["o2/r1"],
+      label: "k2",
+      nowIso: "2026-10-01T00:00:00.000Z",
+    });
+    const k3 = await mintMachineKey({
+      ownerUserId: 103,
+      ownerLogin: "owner-3",
+      allowedInstallations: [3],
+      allowedRepos: ["o3/r1"],
+      label: "k3",
+      nowIso: "2026-11-15T00:00:00.000Z",
+    });
+    await keyStore.put(k1.record);
+    await keyStore.put(k2.record);
+    await expect(keyStore.put(k3.record)).rejects.toBeInstanceOf(GlobalOwnerLimitError);
+
+    // Revoking owner 101 and waiting >30d prunes the row and frees a global owner slot.
+    await keyStore.revoke(k1.record.id, 101, "2026-10-02T00:00:00.000Z");
+    await keyStore.put(k3.record);
+    expect(await keyStore.findByHash(k1.record.tokenHash)).toBeNull();
+
+    // recordIfChanged skips writes when installationId is unchanged.
+    const installStore = new SqlRepoInstallationStore(sql);
+    expect(installStore.recordIfChanged("acme/unchanged", 42, dayStart)).toBe(true);
+    expect(installStore.recordIfChanged("acme/unchanged", 42, dayStart + 5000)).toBe(false);
+    expect(installStore.recordIfChanged("acme/unchanged", 99, dayStart + 6000)).toBe(true);
+
+    // /internal/webhooks/admit enforces global daily limit without writing installation.
+    const doInstance = new ControlPlaneDO(ctx, {});
+    const client = new RemoteControlPlaneClient({
+      fetch: (input, init) => doInstance.fetch(new Request(input, init)),
+    });
+    const targetA = await client.upsertRelayTarget({
+      targetId: "t-host-a",
+      ownerUserId: 77,
+      repo: "acme/shared",
+      targetUrl: "https://a.example.org/hook",
+      verifiedHost: "a.example.org",
+      monthlyLimit: 2,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    const targetB = await client.upsertRelayTarget({
+      targetId: "t-host-b",
+      ownerUserId: 77,
+      repo: "acme/shared",
+      targetUrl: "https://b.example.org/hook",
+      verifiedHost: "b.example.org",
+      monthlyLimit: 2,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    const admit1 = await client.admitWebhook({
+      owner: "acme",
+      repo: "acme/shared",
+      installationId: 500,
+      includeRelayTargets: true,
+      ownerMinuteLimit: 300,
+      ownerDailyLimit: 10_000,
+      globalDailyLimit: 1,
+      nowMs: dayStart,
+    });
+    expect(admit1.allowed).toBe(true);
+    if (admit1.allowed) {
+      expect(admit1.relayTargets.map((t) => t.targetId)).toEqual(["t-host-a", "t-host-b"]);
+    }
+    const admit2 = await client.admitWebhook({
+      owner: "acme",
+      repo: "acme/new-repo",
+      installationId: 600,
+      includeRelayTargets: true,
+      ownerMinuteLimit: 300,
+      ownerDailyLimit: 10_000,
+      globalDailyLimit: 1,
+      nowMs: dayStart + 1000,
+    });
+    expect(admit2.allowed).toBe(false);
+    if (!admit2.allowed) {
+      expect(admit2.reason).toBe("global_budget_exceeded");
+    }
+    expect(await client.getInstallation("acme/new-repo")).toBeUndefined();
+
+    // Owner-scoped monthly quota blocks target-rotation bypass across two distinct hostnames.
+    const inFlightUrls: string[] = [];
+    const seenQuotaKeys: string[] = [];
+    const fanoutRes = await forwardOfficialAppRelay(
+      {
+        targets: [targetA, targetB],
+        rawBody: new TextEncoder().encode("{}"),
+        relaySecret: "secret-abc",
+        nowMs: dayStart,
+      },
+      {
+        checkRelayCircuit: async () => ({ allowed: true }),
+        consumeRelayQuota: async (quotaKey, limit, ts) => {
+          seenQuotaKeys.push(quotaKey);
+          return client.consumeRelayQuota(quotaKey, limit, ts);
+        },
+        recordRelaySuccess: async () => undefined,
+        recordRelayProbeSettled: async () => undefined,
+        recordRelayFailure: async () => "closed",
+        fetchImpl: async (input) => {
+          inFlightUrls.push(String(input));
+          return new Response("ok", { status: 200 });
+        },
+      },
+    );
+    expect(seenQuotaKeys).toEqual(["owner:77", "owner:77"]);
+    expect(fanoutRes.every((entry) => entry.result.ok)).toBe(true);
+    expect(inFlightUrls.length).toBe(2);
+
+    // Disable targetA and add targetC on a third hostname; owner:77 quota of 2 is already exhausted.
+    await client.disableRelayTarget("t-host-a", 77, "2026-12-28T12:00:00.000Z");
+    const targetC = await client.upsertRelayTarget({
+      targetId: "t-host-c",
+      ownerUserId: 77,
+      repo: "acme/shared",
+      targetUrl: "https://c.example.org/hook",
+      verifiedHost: "c.example.org",
+      monthlyLimit: 2,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    const blockedRotate = await forwardOfficialAppRelay(
+      {
+        targets: [targetC],
+        rawBody: new TextEncoder().encode("{}"),
+        relaySecret: "secret-abc",
+        nowMs: dayStart + 2000,
+      },
+      {
+        checkRelayCircuit: async () => ({ allowed: true }),
+        consumeRelayQuota: (quotaKey, limit, ts) => client.consumeRelayQuota(quotaKey, limit, ts),
+        recordRelaySuccess: async () => undefined,
+        recordRelayProbeSettled: async () => undefined,
+        recordRelayFailure: async () => "closed",
+        fetchImpl: async () => new Response("unexpected", { status: 200 }),
+      },
+    );
+    expect(blockedRotate[0]?.result).toMatchObject({ ok: false, status: "quota_exceeded" });
+
+    db.close();
+  });
+
+  it("orders relay targets by verified_at seniority, preserves verifiedAt on re-verify, and enforces overlapping scope caps", () => {
+    const { db, sql } = createSqliteHarness();
+    const relays = new SqlRelayRegistry(sql);
+
+    // Older target has lexicographically larger targetId ("z-older") than newer target ("a-newer").
+    relays.upsertTarget({
+      targetId: "z-older",
+      ownerUserId: 1,
+      repo: "acme/prio",
+      targetUrl: "https://older.example.org/hook",
+      verifiedHost: "older.example.org",
+      monthlyLimit: 100,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    relays.upsertTarget({
+      targetId: "a-newer",
+      ownerUserId: 2,
+      repo: "acme/prio",
+      installationId: 777,
+      targetUrl: "https://newer.example.org/hook",
+      verifiedHost: "newer.example.org",
+      monthlyLimit: 100,
+      verifiedAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    });
+
+    // Re-verifying the same scope preserves existing verifiedAt seniority.
+    const reverified = relays.upsertTarget({
+      targetId: "z-older",
+      ownerUserId: 1,
+      repo: "acme/prio",
+      targetUrl: "https://older.example.org/hook",
+      verifiedHost: "older.example.org",
+      monthlyLimit: 100,
+      verifiedAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+    expect(reverified.verifiedAt).toBe("2026-12-01T00:00:00.000Z");
+
+    expect(
+      relays.findTargetsForEvent({ repo: "acme/prio", installationId: 777 }).map((t) => t.targetId),
+    ).toEqual(["z-older", "a-newer"]);
+
+    // Third target on overlapping scope (repo + instId OR repo-only) fails maxTargetsPerScope (2).
+    expect(() =>
+      relays.upsertTarget({
+        targetId: "0-third",
+        ownerUserId: 3,
+        repo: "acme/prio",
+        installationId: 777,
+        targetUrl: "https://third.example.org/hook",
+        verifiedHost: "third.example.org",
+        monthlyLimit: 100,
+        verifiedAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      }),
+    ).toThrow(RelayTargetLimitError);
+
+    db.close();
+  });
+
+  it("atomically checks global relay budget before charging owner quota, clamps maxMonthlyLimit, and isolates failing targets", async () => {
+    const { db, ctx } = createSqliteHarness();
+    const doInstance = new ControlPlaneDO(ctx, {});
+    const client = new RemoteControlPlaneClient({
+      fetch: (input, init) => doInstance.fetch(new Request(input, init)),
+    });
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+
+    // Exhaust global daily relay budget first.
+    expect(
+      (await client.consumeBudget("global:relay_deliveries", "utc_day", 1, nowMs)).allowed,
+    ).toBe(true);
+
+    const rejected = await client.admitRelayQuota({
+      quotaKey: "owner:501",
+      monthlyLimit: 5,
+      globalDailyLimit: 1,
+      nowMs,
+    });
+    expect(rejected.allowed).toBe(false);
+    if (!rejected.allowed) {
+      expect(rejected.reason).toBe("global_budget_exceeded");
+    }
+    expect((await client.getRelayQuotaUsage("owner:501", nowMs)).used).toBe(0);
+
+    // Live maxMonthlyLimit clamps persisted higher target.monthlyLimit.
+    const highLimitTarget = await client.upsertRelayTarget({
+      targetId: "t-high",
+      ownerUserId: 502,
+      repo: "acme/clamp",
+      targetUrl: "https://clamp.example.org/hook",
+      verifiedHost: "clamp.example.org",
+      monthlyLimit: 500,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await client.consumeRelayQuota("owner:502", 500, nowMs);
+    const clampedOutcome = await forwardOfficialAppRelay(
+      {
+        targets: [highLimitTarget],
+        rawBody: new TextEncoder().encode("{}"),
+        relaySecret: "secret-clamp",
+        maxMonthlyLimit: 1,
+        nowMs,
+      },
+      {
+        checkRelayCircuit: async () => ({ allowed: true }),
+        consumeRelayQuota: (qKey, lim, ts) => client.consumeRelayQuota(qKey, lim, ts),
+        admitRelayQuota: (qKey, lim, ts) =>
+          client.admitRelayQuota({
+            quotaKey: qKey,
+            monthlyLimit: lim,
+            globalDailyLimit: 100,
+            nowMs: ts,
+          }),
+        recordRelaySuccess: async () => undefined,
+        recordRelayProbeSettled: async () => undefined,
+        recordRelayFailure: async () => "closed",
+        fetchImpl: async () => new Response("unexpected", { status: 200 }),
+      },
+    );
+    expect(clampedOutcome[0]?.result).toMatchObject({ ok: false, status: "quota_exceeded" });
+
+    // One throwing target in forwardOfficialAppRelay does not abort sibling delivery.
+    const sibA = await client.upsertRelayTarget({
+      targetId: "t-sib-throw",
+      ownerUserId: 503,
+      repo: "acme/sib",
+      targetUrl: "https://throw.example.org/hook",
+      verifiedHost: "throw.example.org",
+      monthlyLimit: 10,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    const sibB = await client.upsertRelayTarget({
+      targetId: "t-sib-ok",
+      ownerUserId: 504,
+      repo: "acme/sib",
+      targetUrl: "https://ok.example.org/hook",
+      verifiedHost: "ok.example.org",
+      monthlyLimit: 10,
+      verifiedAt: "2026-12-02T00:00:00.000Z",
+      updatedAt: "2026-12-02T00:00:00.000Z",
+    });
+    const settled: string[] = [];
+    const succeeded: string[] = [];
+    const isoOutcomes = await forwardOfficialAppRelay(
+      {
+        targets: [sibA, sibB],
+        rawBody: new TextEncoder().encode("{}"),
+        relaySecret: "secret-iso",
+        nowMs,
+      },
+      {
+        checkRelayCircuit: async () => ({ allowed: true }),
+        consumeRelayQuota: async (qKey, lim, ts) => {
+          if (qKey === "owner:503") {
+            throw new Error("simulated DO failure");
+          }
+          return client.consumeRelayQuota(qKey, lim, ts);
+        },
+        recordRelaySuccess: async (id) => {
+          succeeded.push(id);
+        },
+        recordRelayProbeSettled: async (id) => {
+          settled.push(id);
+        },
+        recordRelayFailure: async () => "closed",
+        fetchImpl: async () => new Response("ok", { status: 200 }),
+      },
+    );
+    expect(isoOutcomes.find((o) => o.targetId === "t-sib-throw")?.result.ok).toBe(false);
+    expect(isoOutcomes.find((o) => o.targetId === "t-sib-ok")?.result.ok).toBe(true);
+    expect(settled).toEqual(["t-sib-throw"]);
+    expect(succeeded).toEqual(["t-sib-ok"]);
+
+    db.close();
+  });
+
+  it("peeks rate budgets read-only and atomically admits auth and webhook budgets without leaking counter mutations", async () => {
+    const { db, sql, ctx } = createSqliteHarness();
+    const budgets = new SqlRateBudgetStore(sql);
+    const doInstance = new ControlPlaneDO(ctx, {});
+    const client = new RemoteControlPlaneClient({
+      fetch: (input, init) => doInstance.fetch(new Request(input, init)),
+    });
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+
+    const readCounter = (bucketKey: string): number => {
+      const row = db
+        .prepare("SELECT count FROM cp_rate_counters WHERE bucket_key = ?")
+        .get(bucketKey);
+      if (row === undefined || typeof row !== "object" || row === null || !("count" in row)) {
+        return 0;
+      }
+      return typeof row.count === "number" ? row.count : 0;
+    };
+
+    // peek is strictly non-mutating.
+    const peek1 = budgets.peek("peek:test", "utc_day", 2, nowMs);
+    expect(peek1.allowed).toBe(true);
+    expect(peek1.used).toBe(0);
+    expect(readCounter("peek:test")).toBe(0);
+
+    // /internal/auth/admit checks owner before global without cross-mutating on rejection.
+    const authA1 = await client.admitAuthExchange({
+      ownerUserId: 1001,
+      ownerDailyLimit: 1,
+      globalDailyLimit: 2,
+      nowMs,
+    });
+    expect(authA1.allowed).toBe(true);
+    expect(readCounter("owner:1001:auth_exchanges")).toBe(1);
+    expect(readCounter("global:auth_exchanges")).toBe(1);
+
+    const authA2 = await client.admitAuthExchange({
+      ownerUserId: 1001,
+      ownerDailyLimit: 1,
+      globalDailyLimit: 2,
+      nowMs,
+    });
+    expect(authA2).toMatchObject({ allowed: false, reason: "owner_quota_exceeded" });
+    expect(readCounter("owner:1001:auth_exchanges")).toBe(1);
+    expect(readCounter("global:auth_exchanges")).toBe(1);
+
+    const authB1 = await client.admitAuthExchange({
+      ownerUserId: 1002,
+      ownerDailyLimit: 1,
+      globalDailyLimit: 2,
+      nowMs,
+    });
+    expect(authB1.allowed).toBe(true);
+    expect(readCounter("owner:1002:auth_exchanges")).toBe(1);
+    expect(readCounter("global:auth_exchanges")).toBe(2);
+
+    const authC1 = await client.admitAuthExchange({
+      ownerUserId: 1003,
+      ownerDailyLimit: 1,
+      globalDailyLimit: 2,
+      nowMs,
+    });
+    expect(authC1).toMatchObject({ allowed: false, reason: "global_budget_exceeded" });
+    expect(readCounter("owner:1003:auth_exchanges")).toBe(0);
+    expect(readCounter("global:auth_exchanges")).toBe(2);
+
+    // /internal/webhooks/admit checks owner_min, owner_day, global_day read-only before mutating.
+    const whMinOk = await client.admitWebhook({
+      owner: "BurstOrg",
+      repo: "burstorg/r1",
+      installationId: 700,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 1,
+      ownerDailyLimit: 2,
+      globalDailyLimit: 3,
+      nowMs,
+    });
+    expect(whMinOk.allowed).toBe(true);
+    expect(readCounter("owner:burstorg:webhooks_min")).toBe(1);
+    expect(readCounter("owner:burstorg:webhooks_day")).toBe(1);
+    expect(readCounter("global:webhooks")).toBe(1);
+
+    const whMinBlocked = await client.admitWebhook({
+      owner: "BurstOrg",
+      repo: "burstorg/r2",
+      installationId: 701,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 1,
+      ownerDailyLimit: 2,
+      globalDailyLimit: 3,
+      nowMs,
+    });
+    expect(whMinBlocked).toMatchObject({
+      allowed: false,
+      reason: "owner_quota_exceeded",
+      scope: "minute",
+    });
+    expect(readCounter("owner:burstorg:webhooks_min")).toBe(1);
+    expect(readCounter("owner:burstorg:webhooks_day")).toBe(1);
+    expect(readCounter("global:webhooks")).toBe(1);
+    expect(await client.getInstallation("burstorg/r2")).toBeUndefined();
+
+    // Advance one minute: owner_min resets, owner_day reaches cap 2/2.
+    const nextMinute = nowMs + 60_000;
+    const whDayOk = await client.admitWebhook({
+      owner: "burstorg",
+      repo: "burstorg/r2",
+      installationId: 701,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 1,
+      ownerDailyLimit: 2,
+      globalDailyLimit: 3,
+      nowMs: nextMinute,
+    });
+    expect(whDayOk.allowed).toBe(true);
+    expect(readCounter("owner:burstorg:webhooks_day")).toBe(2);
+    expect(readCounter("global:webhooks")).toBe(2);
+
+    // Advance another minute: owner_day blocks without incrementing owner_min or global.
+    const thirdMinute = nowMs + 120_000;
+    const whDayBlocked = await client.admitWebhook({
+      owner: "burstorg",
+      repo: "burstorg/r3",
+      installationId: 702,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 1,
+      ownerDailyLimit: 2,
+      globalDailyLimit: 3,
+      nowMs: thirdMinute,
+    });
+    expect(whDayBlocked).toMatchObject({
+      allowed: false,
+      reason: "owner_quota_exceeded",
+      scope: "day",
+    });
+    expect(readCounter("owner:burstorg:webhooks_day")).toBe(2);
+    expect(readCounter("global:webhooks")).toBe(2);
+    expect(await client.getInstallation("burstorg/r3")).toBeUndefined();
+
+    // Healthy owner uses final global slot 3/3, then fourth webhook hits global without charging owner.
+    const whHealthyOk = await client.admitWebhook({
+      owner: "healthy",
+      repo: "healthy/r1",
+      installationId: 800,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 10,
+      ownerDailyLimit: 10,
+      globalDailyLimit: 3,
+      nowMs: thirdMinute,
+    });
+    expect(whHealthyOk.allowed).toBe(true);
+    expect(readCounter("global:webhooks")).toBe(3);
+
+    const whGlobalBlocked = await client.admitWebhook({
+      owner: "other",
+      repo: "other/r1",
+      installationId: 900,
+      includeRelayTargets: false,
+      ownerMinuteLimit: 10,
+      ownerDailyLimit: 10,
+      globalDailyLimit: 3,
+      nowMs: thirdMinute,
+    });
+    expect(whGlobalBlocked).toMatchObject({
+      allowed: false,
+      reason: "global_budget_exceeded",
+    });
+    expect(readCounter("owner:other:webhooks_min")).toBe(0);
+    expect(readCounter("owner:other:webhooks_day")).toBe(0);
+    expect(readCounter("global:webhooks")).toBe(3);
+    expect(await client.getInstallation("other/r1")).toBeUndefined();
 
     db.close();
   });

@@ -2809,4 +2809,891 @@ describe("@wfg/gateway trunk routing", () => {
 
     db.close();
   });
+
+  it("enforces emergency pause, 10s global trip cache, per-owner webhook quota before writes, waitUntil relay, and socket caps", async () => {
+    const db = new DatabaseSync(":memory:");
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (raw !== null && typeof raw === "object") {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value:
+                  typeof v === "string" || typeof v === "number" || v === null
+                    ? v
+                    : typeof v === "bigint"
+                      ? Number(v)
+                      : null,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = execRows(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+        },
+      },
+      {},
+    );
+
+    const cpCalls: string[] = [];
+    let currentNowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    let resolveRelay!: () => void;
+    let relayStarted = false;
+    const waitUntilPromises: Promise<unknown>[] = [];
+
+    const workerFn = createWorkerFetch({
+      nowMs: () => currentNowMs,
+      relayFetchImpl: async () => {
+        relayStarted = true;
+        await new Promise<void>((resolve) => {
+          resolveRelay = resolve;
+        });
+        return new Response("ok", { status: 200 });
+      },
+      github: {
+        getAuthenticatedUser: async () => ({ id: 88, login: "pause-user" }),
+        listUserInstallations: async () => ({ total_count: 1, installations: [{ id: 101 }] }),
+        listInstallationRepositories: async () => ({
+          total_count: 1,
+          repositories: [{ id: 1, full_name: "acme/limits" }],
+        }),
+      },
+    });
+
+    const cpClient = new RemoteControlPlaneClient({
+      fetch: (input, init) => cp.fetch(new Request(input, init)),
+    });
+    const minted = await mintMachineKey({
+      ownerUserId: 88,
+      ownerLogin: "pause-user",
+      allowedInstallations: [101],
+      allowedRepos: ["acme/limits"],
+      label: "limits",
+    });
+    await cpClient.put(minted.record);
+    await cpClient.upsertRelayTarget({
+      targetId: "relay-wu",
+      ownerUserId: 88,
+      repo: "acme/limits",
+      targetUrl: "https://wu.example.org/hook",
+      verifiedHost: "wu.example.org",
+      monthlyLimit: 10,
+      verifiedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    const envBase = {
+      GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      RELAY_SIGNING_SECRET: "relay-wu-secret",
+      WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY: "1",
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+            cpCalls.push(new URL(new Request(input, init).url).pathname);
+            return cp.fetch(new Request(input, init));
+          },
+        }),
+      },
+      REPO_HUB: {
+        getByName: () => ({
+          fetch: async () => Response.json({ seq: 1, cursor: "seq_1", deduplicated: false }),
+        }),
+      },
+    };
+
+    const makeStatusReq = async (deliveryId: string) => {
+      const payload = JSON.stringify({
+        installation: { id: 101 },
+        repository: { full_name: "acme/limits" },
+        sha: SHA_A,
+        context: "ci/limits",
+        state: "success",
+      });
+      const sig = await signGitHubBody(WEBHOOK_SECRET, payload);
+      return new Request("https://api.waitforgit.dev/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "status",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": sig,
+        },
+        body: payload,
+      });
+    };
+
+    // 1. Emergency pause returns 503 service_paused on webhooks and auth exchange.
+    const pausedWebhook = await workerFn(await makeStatusReq("del-paused"), {
+      ...envBase,
+      WFG_GLOBAL_INGEST_PAUSED: "true",
+    });
+    expect(pausedWebhook.status).toBe(503);
+    expect(pausedWebhook.headers.get("Retry-After")).toBe("300");
+    expect(await pausedWebhook.json()).toEqual({ error: "service_paused" });
+
+    const pausedExchange = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_valid_test_token_123456" }),
+      }),
+      { ...envBase, WFG_GLOBAL_INGEST_PAUSED: "true" },
+    );
+    expect(pausedExchange.status).toBe(503);
+    expect(pausedExchange.headers.get("Retry-After")).toBe("300");
+
+    // 2. ctx.waitUntil returns 202 immediately without blocking on slow relay HTTP fetch.
+    const okRes = await workerFn(await makeStatusReq("del-wu-1"), envBase, {
+      waitUntil: (promise) => {
+        waitUntilPromises.push(promise);
+      },
+    });
+    expect(okRes.status).toBe(202);
+    expect(waitUntilPromises.length).toBe(1);
+    expect(cpCalls.filter((p) => p === "/internal/webhooks/admit").length).toBe(1);
+    expect(cpCalls.filter((p) => p === "/internal/relay/targets/lookup").length).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(relayStarted).toBe(true);
+    resolveRelay();
+    await Promise.all(waitUntilPromises);
+
+    // 3. Global daily webhook budget trips and 10s isolate trip cache short-circuits DO calls.
+    cpCalls.length = 0;
+    const tripped1 = await workerFn(await makeStatusReq("del-trip-1"), envBase);
+    expect(tripped1.status).toBe(429);
+    expect(tripped1.headers.get("Retry-After")).toBeTruthy();
+    expect(await tripped1.json()).toEqual({ error: "global_daily_budget_exceeded" });
+    expect(cpCalls.length).toBe(1);
+
+    cpCalls.length = 0;
+    currentNowMs += 5_000;
+    const trippedCached = await workerFn(await makeStatusReq("del-trip-2"), envBase);
+    expect(trippedCached.status).toBe(429);
+    expect(cpCalls.length).toBe(0);
+
+    // 4. Per-owner webhook quota in RepoHubDO rejects before writing installations or events.
+    const hubDb = new DatabaseSync(":memory:");
+    const hubSqlExec = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = hubDb.prepare(query);
+      const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (raw !== null && typeof raw === "object") {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value:
+                  typeof v === "string" || typeof v === "number" || v === null
+                    ? v
+                    : typeof v === "bigint"
+                      ? Number(v)
+                      : null,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const quotaHub = new RepoHubDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = hubSqlExec(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+          getAlarm: async () => null,
+          setAlarm: async () => undefined,
+          deleteAlarm: async () => undefined,
+        },
+        getWebSockets: () => [],
+        acceptWebSocket: () => undefined,
+      },
+      {
+        REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) },
+        WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY: "1",
+      },
+    );
+
+    const makeNorm = (id: string, repo: string) => {
+      const res = normalizeGitHubWebhook({
+        deliveryId: id,
+        event: "status",
+        payload: { repository: { full_name: repo }, sha: SHA_A, context: "ci/q", state: "success" },
+        receivedAt: "2026-12-28T12:00:00.000Z",
+      });
+      if (!res.ok) {
+        throw new Error("fixture failed");
+      }
+      return res.record;
+    };
+
+    const wh1 = await quotaHub.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/q1",
+          installationId: 101,
+          nowMs: currentNowMs,
+          record: makeNorm("q-1", "acme/q1"),
+        }),
+      }),
+    );
+    expect(wh1.status).toBe(200);
+
+    const wh2 = await quotaHub.fetch(
+      new Request("https://repo-hub.internal/internal/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/q2",
+          installationId: 202,
+          nowMs: currentNowMs,
+          record: makeNorm("q-2", "acme/q2"),
+        }),
+      }),
+    );
+    expect(wh2.status).toBe(429);
+    expect(wh2.headers.get("Retry-After")).toBeTruthy();
+    expect(await wh2.json()).toMatchObject({
+      error: "owner_webhook_quota_exceeded",
+      scope: "day",
+    });
+    expect(
+      hubDb.prepare("SELECT installation_id FROM repo_hub_installations WHERE repo = ?").get("acme/q2"),
+    ).toBeUndefined();
+
+    // 5. RepoHubDO /internal/connect enforces 8-per-key concurrent socket limit with 429.
+    const fullKeySockets: WebSocket[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      let attachment: unknown = {
+        socketId: `ws-cap-${String(i)}`,
+        principalId: "key:mk_cap",
+        keyId: "mk_cap",
+        connectedAtMs: Date.now(),
+        rotateAtMs: Date.now() + 3_000_000,
+        maxAgeAtMs: Date.now() + 3_600_000,
+        lastCursor: "seq_0",
+      };
+      const ws: WebSocket = {
+        CONNECTING: 0,
+        OPEN: 1,
+        CLOSING: 2,
+        CLOSED: 3,
+        readyState: 1,
+        bufferedAmount: 0,
+        url: "wss://api.waitforgit.dev/v1/connect",
+        protocol: "",
+        extensions: "",
+        binaryType: "arraybuffer",
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        accept: () => undefined,
+        send: () => undefined,
+        close: () => undefined,
+        serializeAttachment: (next: unknown) => {
+          attachment = next;
+        },
+        deserializeAttachment: () => attachment,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => true,
+      };
+      fullKeySockets.push(ws);
+    }
+
+    const cappedHub = new RepoHubDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = hubSqlExec(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+          getAlarm: async () => null,
+          setAlarm: async () => undefined,
+          deleteAlarm: async () => undefined,
+        },
+        getWebSockets: () => fullKeySockets,
+        acceptWebSocket: () => undefined,
+      },
+      { REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) } },
+    );
+
+    const cappedWsRes = await cappedHub.fetch(
+      new Request("https://repo-hub.internal/internal/connect", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          "X-Wfg-Socket-Scope": JSON.stringify({
+            socketId: "ws-overflow",
+            principalId: "key:mk_cap",
+            keyId: "mk_cap",
+            allowedRepos: ["acme/q1"],
+            allowedInstallations: [101],
+          }),
+        },
+      }),
+    );
+    expect(cappedWsRes.status).toBe(429);
+    expect(await cappedWsRes.json()).toEqual({ error: "socket_limit_exceeded", scope: "key" });
+
+    hubDb.close();
+    db.close();
+  });
+
+  it("prevents throttled owner webhooks from starving healthy owners via global:webhooks and blocks unauth exchange budget burn", async () => {
+    const db = new DatabaseSync(":memory:");
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (raw !== null && typeof raw === "object") {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value:
+                  typeof v === "string" || typeof v === "number" || v === null
+                    ? v
+                    : typeof v === "bigint"
+                      ? Number(v)
+                      : null,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = execRows(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+        },
+      },
+      {},
+    );
+
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    let authFail = true;
+    const workerFn = createWorkerFetch({
+      nowMs: () => nowMs,
+      github: {
+        getAuthenticatedUser: async () => {
+          if (authFail) {
+            throw new Error("bad token");
+          }
+          return { id: 91, login: "valid-user" };
+        },
+        listUserInstallations: async () => ({ total_count: 1, installations: [{ id: 101 }] }),
+        listInstallationRepositories: async () => ({
+          total_count: 1,
+          repositories: [{ id: 1, full_name: "acme/allowed" }],
+        }),
+      },
+    });
+
+    const hubCalls: string[] = [];
+    const env = {
+      GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY: "1",
+      WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY: "1",
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            cp.fetch(new Request(input, init)),
+        }),
+      },
+      REPO_HUB: {
+        getByName: (name: string) => ({
+          fetch: async () => {
+            hubCalls.push(name);
+            return Response.json({ seq: 1, cursor: "seq_1", deduplicated: false });
+          },
+        }),
+      },
+    };
+
+    const makeHook = async (repo: string, deliveryId: string) => {
+      const payload = JSON.stringify({
+        installation: { id: 101 },
+        repository: { full_name: repo },
+        sha: SHA_A,
+        context: "ci/test",
+        state: "success",
+      });
+      const sig = await signGitHubBody(WEBHOOK_SECRET, payload);
+      return new Request("https://api.waitforgit.dev/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "status",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": sig,
+        },
+        body: payload,
+      });
+    };
+
+    // Exhaust owner:noisy daily webhook counter in ControlPlaneDO so admission rejects before RepoHubDO.
+    db.prepare(
+      "INSERT INTO cp_rate_counters (bucket_key, window_id, count, expires_at_ms) VALUES (?, ?, ?, ?)",
+    ).run("owner:noisy:webhooks_day", "2026-12-28", 10_000, Date.UTC(2026, 11, 29, 0, 0, 0));
+
+    // Noisy owner hits 429 BEFORE global:webhooks is incremented or RepoHubDO is invoked.
+    const noisyRes = await workerFn(await makeHook("noisy/app", "d-noisy"), env);
+    expect(noisyRes.status).toBe(429);
+    expect(await noisyRes.json()).toMatchObject({
+      error: "owner_webhook_quota_exceeded",
+      scope: "day",
+    });
+    expect(hubCalls).toEqual([]);
+
+    // Healthy owner still succeeds with global daily webhook budget of 1.
+    const healthyRes = await workerFn(await makeHook("healthy/app", "d-healthy"), env);
+    expect(healthyRes.status).toBe(202);
+    expect(hubCalls).toEqual(["owner:healthy"]);
+
+    // Unauth / bad-JSON auth exchanges consume 0 global:auth_exchanges quota.
+    const badJsonRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{bad",
+      }),
+      env,
+    );
+    expect(badJsonRes.status).toBe(400);
+
+    const badTokenRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_invalid_token_123456" }),
+      }),
+      env,
+    );
+    expect(badTokenRes.status).toBe(401);
+
+    // Valid user failing repo_scope_denied still consumes global:auth_exchanges (1/1) & owner budget.
+    authFail = false;
+    const deniedRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          githubAccessToken: "ghu_valid_token_12345678",
+          repos: ["acme/not-allowed"],
+        }),
+      }),
+      env,
+    );
+    expect(deniedRes.status).toBe(403);
+
+    // Next valid user exchange hits global daily auth exchange budget 429.
+    const trippedRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_valid_token_12345678" }),
+      }),
+      env,
+    );
+    expect(trippedRes.status).toBe(429);
+    expect(await trippedRes.json()).toEqual({ error: "global_daily_budget_exceeded" });
+
+    db.close();
+  });
+
+  it("stops owner auth-exchange overflow from burning global:auth_exchanges and isolates a second user", async () => {
+    const db = new DatabaseSync(":memory:");
+    const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+      const stmt = db.prepare(query);
+      const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+        return stmt.all(...args).map((raw) => {
+          const row: SqlRow = {};
+          if (raw !== null && typeof raw === "object") {
+            for (const [k, v] of Object.entries(raw)) {
+              Object.defineProperty(row, k, {
+                value:
+                  typeof v === "string" || typeof v === "number" || v === null
+                    ? v
+                    : typeof v === "bigint"
+                      ? Number(v)
+                      : null,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+          return row;
+        });
+      }
+      stmt.run(...args);
+      return [];
+    };
+
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = execRows(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: <T>(fn: () => T): T => fn(),
+        },
+      },
+      {},
+    );
+
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const workerFn = createWorkerFetch({
+      nowMs: () => nowMs,
+      github: {
+        getAuthenticatedUser: async (token) => {
+          if (token.startsWith("ghu_user_a_")) {
+            return { id: 1001, login: "user-a" };
+          }
+          return { id: 1002, login: "user-b" };
+        },
+        listUserInstallations: async (token) => ({
+          total_count: 1,
+          installations: [{ id: token.startsWith("ghu_user_a_") ? 101 : 202 }],
+        }),
+        listInstallationRepositories: async (_token, instId) => ({
+          total_count: 1,
+          repositories: [
+            { id: instId, full_name: instId === 101 ? "user-a/repo" : "user-b/repo" },
+          ],
+        }),
+      },
+    });
+
+    const env = {
+      WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY: "21",
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            cp.fetch(new Request(input, init)),
+        }),
+      },
+      REPO_HUB: {
+        getByName: () => ({
+          fetch: async () => Response.json({ ok: true }),
+        }),
+      },
+    };
+
+    const readGlobalAuthCount = (): number => {
+      const row = db
+        .prepare("SELECT count FROM cp_rate_counters WHERE bucket_key = ?")
+        .get("global:auth_exchanges");
+      if (row === undefined || typeof row !== "object" || row === null || !("count" in row)) {
+        return 0;
+      }
+      return typeof row.count === "number" ? row.count : 0;
+    };
+
+    for (let i = 0; i < 20; i += 1) {
+      const res = await workerFn(
+        new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ githubAccessToken: `ghu_user_a_token_${String(i)}` }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(201);
+    }
+    expect(readGlobalAuthCount()).toBe(20);
+
+    // User A attempts 21 and 22 hit owner cap without incrementing global:auth_exchanges.
+    for (let extra = 0; extra < 2; extra += 1) {
+      const blocked = await workerFn(
+        new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ githubAccessToken: `ghu_user_a_extra_${String(extra)}` }),
+        }),
+        env,
+      );
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get("Retry-After")).toBeTruthy();
+      expect(await blocked.json()).toEqual({ error: "auth_exchange_rate_exceeded" });
+      expect(readGlobalAuthCount()).toBe(20);
+    }
+
+    // User B still succeeds using the untouched 21st global slot.
+    const userBRes = await workerFn(
+      new Request("https://api.waitforgit.dev/v1/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubAccessToken: "ghu_user_b_token_123456" }),
+      }),
+      env,
+    );
+    expect(userBRes.status).toBe(201);
+    expect(readGlobalAuthCount()).toBe(21);
+
+    db.close();
+  });
+
+  it("rejects webhooks at ControlPlaneDO before RepoHubDO mutation so global cap preserves seq and noisy owners spare global budget", async () => {
+    const makeSqlite = () => {
+      const db = new DatabaseSync(":memory:");
+      let depth = 0;
+      const execRows = (query: string, ...bindings: readonly SqlParam[]): SqlRow[] => {
+        const stmt = db.prepare(query);
+        const args = bindings.map((b) => (b instanceof ArrayBuffer ? new Uint8Array(b) : b));
+        if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(query) || /\bRETURNING\b/i.test(query)) {
+          return stmt.all(...args).map((raw) => {
+            const row: SqlRow = {};
+            if (raw !== null && typeof raw === "object") {
+              for (const [k, v] of Object.entries(raw)) {
+                Object.defineProperty(row, k, {
+                  value:
+                    typeof v === "string" || typeof v === "number" || v === null
+                      ? v
+                      : typeof v === "bigint"
+                        ? Number(v)
+                        : null,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
+              }
+            }
+            return row;
+          });
+        }
+        stmt.run(...args);
+        return [];
+      };
+      const transactionSync = <T>(fn: () => T): T => {
+        const isOuter = depth === 0;
+        const sp = `sp_${String(depth)}`;
+        db.exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+        depth += 1;
+        try {
+          const out = fn();
+          depth -= 1;
+          db.exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+          return out;
+        } catch (err: unknown) {
+          depth -= 1;
+          db.exec(isOuter ? "ROLLBACK" : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+          throw err;
+        }
+      };
+      return { db, execRows, transactionSync };
+    };
+
+    const cpStore = makeSqlite();
+    const cp = new ControlPlaneDO(
+      {
+        storage: {
+          sql: {
+            exec: (query: string, ...bindings: readonly SqlParam[]) => {
+              const rows = cpStore.execRows(query, ...bindings);
+              return { toArray: () => rows };
+            },
+          },
+          transactionSync: cpStore.transactionSync,
+        },
+      },
+      {},
+    );
+    const hubs = new Map<string, RepoHubDO>();
+    const hubDbs: DatabaseSync[] = [];
+    const hubWebhookPayloads: Record<string, unknown>[] = [];
+    const getHub = (name: string): RepoHubDO => {
+      const existing = hubs.get(name);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const shardStore = makeSqlite();
+      hubDbs.push(shardStore.db);
+      const created = new RepoHubDO(
+        {
+          storage: {
+            sql: {
+              exec: (query: string, ...bindings: readonly SqlParam[]) => {
+                const rows = shardStore.execRows(query, ...bindings);
+                return { toArray: () => rows };
+              },
+            },
+            transactionSync: shardStore.transactionSync,
+            getAlarm: async () => null,
+            setAlarm: async () => undefined,
+            deleteAlarm: async () => undefined,
+          },
+          getWebSockets: () => [],
+          acceptWebSocket: () => undefined,
+        },
+        { REPO_HUB: { getByName: () => ({ fetch: async () => Response.json({ ok: true }) }) } },
+      );
+      hubs.set(name, created);
+      return created;
+    };
+
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const workerFn = createWorkerFetch({ nowMs: () => nowMs });
+    const env = {
+      GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY: "2",
+      WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY: "1",
+      CONTROL_PLANE: {
+        getByName: () => ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            cp.fetch(new Request(input, init)),
+        }),
+      },
+      REPO_HUB: {
+        getByName: (name: string) => ({
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            const req = new Request(input, init);
+            if (new URL(req.url).pathname === "/internal/webhook") {
+              const cloneBody: unknown = await req.clone().json();
+              if (typeof cloneBody === "object" && cloneBody !== null) {
+                hubWebhookPayloads.push(Object.fromEntries(Object.entries(cloneBody)));
+              }
+            }
+            return getHub(name).fetch(req);
+          },
+        }),
+      },
+    };
+
+    const makeHook = async (repo: string, deliveryId: string) => {
+      const payload = JSON.stringify({
+        installation: { id: 101 },
+        repository: { full_name: repo },
+        sha: SHA_A,
+        context: "ci/gate",
+        state: "success",
+      });
+      const sig = await signGitHubBody(WEBHOOK_SECRET, payload);
+      return new Request("https://api.waitforgit.dev/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "status",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": sig,
+        },
+        body: payload,
+      });
+    };
+
+    const readGlobalWebhookCount = (): number => {
+      const row = cpStore.db
+        .prepare("SELECT count FROM cp_rate_counters WHERE bucket_key = ?")
+        .get("global:webhooks");
+      if (row === undefined || typeof row !== "object" || row === null || !("count" in row)) {
+        return 0;
+      }
+      return typeof row.count === "number" ? row.count : 0;
+    };
+
+    // Noisy owner webhook 1 succeeds (owner_day 1/1, global 1/2) and sends quotaAdmitted: true.
+    const noisy1 = await workerFn(await makeHook("noisy/app", "w-noisy-1"), env);
+    expect(noisy1.status).toBe(202);
+    expect(readGlobalWebhookCount()).toBe(1);
+    expect(hubWebhookPayloads).toHaveLength(1);
+    expect(hubWebhookPayloads[0]?.["quotaAdmitted"]).toBe(true);
+
+    // Noisy owner webhook 2 is rejected at ControlPlaneDO without invoking RepoHubDO or burning global budget.
+    const noisy2 = await workerFn(await makeHook("noisy/app", "w-noisy-2"), env);
+    expect(noisy2.status).toBe(429);
+    expect(await noisy2.json()).toMatchObject({
+      error: "owner_webhook_quota_exceeded",
+      scope: "day",
+    });
+    expect(readGlobalWebhookCount()).toBe(1);
+    expect(hubWebhookPayloads).toHaveLength(1);
+
+    // Healthy owner webhook succeeds (global 2/2).
+    const healthy1 = await workerFn(await makeHook("healthy/app", "w-healthy-1"), env);
+    expect(healthy1.status).toBe(202);
+    expect(readGlobalWebhookCount()).toBe(2);
+    expect(hubWebhookPayloads).toHaveLength(2);
+
+    const healthyStateBefore = await getHub("owner:healthy").fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=healthy/app"),
+    );
+    const seqBefore = z.object({ seq: z.number() }).parse(await healthyStateBefore.json()).seq;
+
+    // Boundary webhook from a third owner hits global:webhooks cap BEFORE RepoHubDO; seq remains unchanged.
+    const globalRejected = await workerFn(await makeHook("third/app", "w-third-1"), env);
+    expect(globalRejected.status).toBe(429);
+    expect(await globalRejected.json()).toEqual({ error: "global_daily_budget_exceeded" });
+    expect(hubWebhookPayloads).toHaveLength(2);
+
+    const thirdStateAfter = await getHub("owner:third").fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=third/app"),
+    );
+    expect(z.object({ seq: z.number() }).parse(await thirdStateAfter.json()).seq).toBe(0);
+
+    const healthyStateAfter = await getHub("owner:healthy").fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=healthy/app"),
+    );
+    const seqAfter = z.object({ seq: z.number() }).parse(await healthyStateAfter.json()).seq;
+    expect(seqAfter).toBe(seqBefore);
+
+    cpStore.db.close();
+    for (const shardDb of hubDbs) {
+      shardDb.close();
+    }
+  });
 });

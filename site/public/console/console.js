@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const DEFAULT_HOSTED_ORIGIN = "https://waitforgit.dev";
+  const DEFAULT_HOSTED_ORIGIN = "https://api.waitforgit.dev";
   const DEFAULT_APP_NAME = "wait-for-git Sovereign";
   const MANIFEST_DESCRIPTION = "Read-only webhook delivery for wait-for-git (wfg)";
 
@@ -331,7 +331,7 @@
         gatewayInput.placeholder = DEFAULT_HOSTED_ORIGIN;
         if (rawUrl.trim().length === 0) {
           validOrigin = DEFAULT_HOSTED_ORIGIN;
-          setStatusMessage(statusEl, "Using hosted Gateway https://waitforgit.dev.", "ok");
+          setStatusMessage(statusEl, "Using hosted Gateway https://api.waitforgit.dev.", "ok");
         } else {
           const check = validateSetupGatewayOrigin(rawUrl);
           if (!check.ok) {

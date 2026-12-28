@@ -5,6 +5,7 @@ import {
   type WfgEvent,
 } from "@wfg/protocol";
 import { z } from "zod";
+import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 import {
   WakeBudgetTracker,
   coalesceDigestEvents,
@@ -140,6 +141,12 @@ export interface RepoHubCoreOptions {
   readonly ttlMs?: number;
   readonly maxEvents?: number;
   readonly maxInterestsPerSocket?: number;
+  readonly maxConcurrentSocketsPerOwner?: number;
+  readonly maxConcurrentSocketsPerKey?: number;
+  readonly maxClientFramesPerMinute?: number;
+  readonly maxInterestSyncsPerMinute?: number;
+  readonly maxReplayEventsPerSync?: number;
+  readonly maxPendingDigestEventsPerSubscription?: number;
   readonly seeder?: SnapshotSeeder;
   readonly snapshotCacheTtlMs?: number;
   readonly nowMs?: () => number;
@@ -366,6 +373,12 @@ export class RepoHubCore {
   private readonly alarms: AlarmScheduler;
   private readonly ttlMs: number;
   private readonly maxInterestsPerSocket: number;
+  private readonly maxConcurrentSocketsPerOwner: number;
+  private readonly maxConcurrentSocketsPerKey: number;
+  private readonly maxClientFramesPerMinute: number;
+  private readonly maxInterestSyncsPerMinute: number;
+  private readonly maxReplayEventsPerSync: number;
+  private readonly maxPendingDigestEventsPerSubscription: number;
   private readonly nowMs: () => number;
   private readonly seedCoalescer: SnapshotSeedCoalescer | null;
   private readonly authorizeRepo:
@@ -400,11 +413,63 @@ export class RepoHubCore {
         "RepoHubCore maxInterestsPerSocket must be a positive integer",
       );
     }
+    const maxConcurrentSocketsPerOwner =
+      options.maxConcurrentSocketsPerOwner ?? PLATFORM_LIMITS.maxConcurrentSocketsPerOwner;
+    if (!Number.isSafeInteger(maxConcurrentSocketsPerOwner) || maxConcurrentSocketsPerOwner <= 0) {
+      throw new Error(
+        "RepoHubCore maxConcurrentSocketsPerOwner must be a positive integer",
+      );
+    }
+    const maxConcurrentSocketsPerKey =
+      options.maxConcurrentSocketsPerKey ?? PLATFORM_LIMITS.maxConcurrentSocketsPerKey;
+    if (!Number.isSafeInteger(maxConcurrentSocketsPerKey) || maxConcurrentSocketsPerKey <= 0) {
+      throw new Error(
+        "RepoHubCore maxConcurrentSocketsPerKey must be a positive integer",
+      );
+    }
+    const maxClientFramesPerMinute =
+      options.maxClientFramesPerMinute ?? PLATFORM_LIMITS.maxClientFramesPerMinute;
+    if (!Number.isSafeInteger(maxClientFramesPerMinute) || maxClientFramesPerMinute <= 0) {
+      throw new Error(
+        "RepoHubCore maxClientFramesPerMinute must be a positive integer",
+      );
+    }
+    const maxInterestSyncsPerMinute =
+      options.maxInterestSyncsPerMinute ?? PLATFORM_LIMITS.maxInterestSyncsPerMinute;
+    if (!Number.isSafeInteger(maxInterestSyncsPerMinute) || maxInterestSyncsPerMinute <= 0) {
+      throw new Error(
+        "RepoHubCore maxInterestSyncsPerMinute must be a positive integer",
+      );
+    }
+    const maxReplayEventsPerSync =
+      options.maxReplayEventsPerSync ?? PLATFORM_LIMITS.maxReplayEventsPerSync;
+    if (!Number.isSafeInteger(maxReplayEventsPerSync) || maxReplayEventsPerSync <= 0) {
+      throw new Error(
+        "RepoHubCore maxReplayEventsPerSync must be a positive integer",
+      );
+    }
+    const maxPendingDigestEventsPerSubscription =
+      options.maxPendingDigestEventsPerSubscription ??
+      PLATFORM_LIMITS.maxPendingDigestEventsPerSubscription;
+    if (
+      !Number.isSafeInteger(maxPendingDigestEventsPerSubscription) ||
+      maxPendingDigestEventsPerSubscription <= 0
+    ) {
+      throw new Error(
+        "RepoHubCore maxPendingDigestEventsPerSubscription must be a positive integer",
+      );
+    }
     this.sql = sql;
     this.sockets = sockets;
     this.alarms = alarms;
     this.ttlMs = options.ttlMs ?? DEFAULT_RING_BUFFER_TTL_MS;
     this.maxInterestsPerSocket = maxInterestsPerSocket;
+    this.maxConcurrentSocketsPerOwner = maxConcurrentSocketsPerOwner;
+    this.maxConcurrentSocketsPerKey = maxConcurrentSocketsPerKey;
+    this.maxClientFramesPerMinute = maxClientFramesPerMinute;
+    this.maxInterestSyncsPerMinute = maxInterestSyncsPerMinute;
+    this.maxReplayEventsPerSync = maxReplayEventsPerSync;
+    this.maxPendingDigestEventsPerSubscription = maxPendingDigestEventsPerSubscription;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.authorizeRepo = options.authorizeRepo;
     this.evaluateWaitTarget = options.evaluateWaitTarget;
@@ -420,6 +485,12 @@ export class RepoHubCore {
     );
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_suppressed_watermarks (subscription_key TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_digest_overflows (subscription_key TEXT PRIMARY KEY, dropped_count INTEGER NOT NULL, last_evicted_seq INTEGER NOT NULL)",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_principal_rates (principal_id TEXT PRIMARY KEY, window_start_ms INTEGER NOT NULL, frames_count INTEGER NOT NULL, syncs_count INTEGER NOT NULL)",
     );
     const savedWaitChecks = this.sql.exec(
       "SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks",
@@ -459,6 +530,32 @@ export class RepoHubCore {
 
   public invalidateSnapshot(repo: string): void {
     this.seedCoalescer?.invalidate(repo);
+  }
+
+  public checkSocketCapacity(
+    keyId: string | undefined,
+    nowMs: number = this.nowMs(),
+  ): { readonly allowed: true } | { readonly allowed: false; readonly scope: "owner" | "key" } {
+    this.closeExpiredSockets(nowMs);
+    let ownerCount = 0;
+    let keyCount = 0;
+    for (const socket of this.sockets.getWebSockets()) {
+      const attachment = parseSocketAttachment(socket.deserializeAttachment());
+      if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+        continue;
+      }
+      ownerCount += 1;
+      if (keyId !== undefined && attachment.keyId === keyId) {
+        keyCount += 1;
+      }
+    }
+    if (ownerCount >= this.maxConcurrentSocketsPerOwner) {
+      return { allowed: false, scope: "owner" };
+    }
+    if (keyId !== undefined && keyCount >= this.maxConcurrentSocketsPerKey) {
+      return { allowed: false, scope: "key" };
+    }
+    return { allowed: true };
   }
 
   public async attachSocket(
@@ -520,6 +617,31 @@ export class RepoHubCore {
         return;
       }
 
+      const RATE_WINDOW_MS = 60_000;
+      const rateState = this.recordPrincipalFrame(attachment.principalId, nowMs, RATE_WINDOW_MS);
+      const rateWindowStartMs = rateState.windowStartMs;
+      const nextFramesInWindow = rateState.framesCount;
+      let nextSyncsInWindow = rateState.syncsCount;
+
+      if (nextFramesInWindow > this.maxClientFramesPerMinute) {
+        trySendFrame(socket, {
+          type: "error",
+          code: "rate_limited",
+          message: "Client frame rate limit exceeded",
+        });
+        this.detachSocket(attachment.socketId, nowMs);
+        socket.close(1008, "rate_limited");
+        return;
+      }
+
+      let currentAttachment = serializeSocketAttachment({
+        ...attachment,
+        rateWindowStartMs,
+        framesInWindow: nextFramesInWindow,
+        syncsInWindow: nextSyncsInWindow,
+      });
+      socket.serializeAttachment(currentAttachment);
+
       if (utf8Encoder.encode(rawMessage).byteLength > MAX_CLIENT_FRAME_BYTES) {
         trySendFrame(socket, {
           type: "error",
@@ -552,6 +674,30 @@ export class RepoHubCore {
       }
 
       const frame = parsedFrame.data;
+      if (frame.type === "interest.sync" || frame.type === "interest.add") {
+        nextSyncsInWindow = this.recordPrincipalSync(
+          attachment.principalId,
+          rateWindowStartMs,
+          nextFramesInWindow,
+          nextSyncsInWindow,
+        );
+        if (nextSyncsInWindow > this.maxInterestSyncsPerMinute) {
+          trySendFrame(socket, {
+            type: "error",
+            code: "rate_limited",
+            message: "Client frame rate limit exceeded",
+          });
+          this.detachSocket(attachment.socketId, nowMs);
+          socket.close(1008, "rate_limited");
+          return;
+        }
+        currentAttachment = serializeSocketAttachment({
+          ...currentAttachment,
+          syncsInWindow: nextSyncsInWindow,
+        });
+        socket.serializeAttachment(currentAttachment);
+      }
+
       if (frame.type === "heartbeat") {
         trySendFrame(socket, {
           type: "heartbeatAck",
@@ -692,10 +838,15 @@ export class RepoHubCore {
       }
 
       if (minSinceSeq !== null) {
-        const replay = this.ringBuffer.replaySince(minSinceSeq, nowMs);
+        const replay = this.ringBuffer.replaySince(
+          minSinceSeq,
+          nowMs,
+          this.maxReplayEventsPerSync,
+        );
         if (replay.gapDetected) {
           gapDetected = true;
         }
+        let totalRealtimeReplayFrames = 0;
 
         for (const interest of addedInterests) {
           if (interest.waitTarget !== undefined) {
@@ -739,6 +890,10 @@ export class RepoHubCore {
                 this.bufferPendingEvent(subKey, interest, event, nowMs);
                 continue;
               }
+              if (totalRealtimeReplayFrames >= this.maxReplayEventsPerSync) {
+                gapDetected = true;
+                break;
+              }
               const cursor = formatSequenceCursor(event.seq);
               lastCursor = maxCursor(lastCursor, cursor);
               const watermark = this.loadSuppressedWatermark(subKey);
@@ -751,6 +906,7 @@ export class RepoHubCore {
                 event,
                 ...(suppressedCount > 0 ? { suppressedCount } : {}),
               });
+              totalRealtimeReplayFrames += 1;
               if (sent && suppressedCount > 0) {
                 this.resetSuppressedCount(subKey);
               }
@@ -791,7 +947,8 @@ export class RepoHubCore {
 
             if (hasUrgent) {
               const pending = this.loadPendingEvents(subKey, nowMs);
-              const extraDroppedCount = this.loadSuppressedCount(subKey);
+              const extraDroppedCount =
+                this.loadSuppressedCount(subKey) + this.loadDigestOverflowCount(subKey);
               const batch = coalesceDigestEvents(pending, {
                 ...filterConfig,
                 urgentOn: interest.urgentOn,
@@ -830,7 +987,8 @@ export class RepoHubCore {
                 firstEventMs + effectiveWindowMs <= nowMs
               ) {
                 const pending = this.loadPendingEvents(subKey, nowMs);
-                const extraDroppedCount = this.loadSuppressedCount(subKey);
+                const extraDroppedCount =
+                  this.loadSuppressedCount(subKey) + this.loadDigestOverflowCount(subKey);
                 const batch = coalesceDigestEvents(pending, {
                   ...filterConfig,
                   urgentOn: interest.urgentOn,
@@ -886,15 +1044,14 @@ export class RepoHubCore {
         }
       }
 
-      if (maxCursor(attachment.lastCursor, lastCursor) !== attachment.lastCursor) {
-        const nextCursor = maxCursor(attachment.lastCursor, lastCursor);
+      if (maxCursor(currentAttachment.lastCursor, lastCursor) !== currentAttachment.lastCursor) {
+        const nextCursor = maxCursor(currentAttachment.lastCursor, lastCursor);
         lastCursor = nextCursor;
-        socket.serializeAttachment(
-          serializeSocketAttachment({
-            ...attachment,
-            lastCursor: nextCursor,
-          }),
-        );
+        currentAttachment = serializeSocketAttachment({
+          ...currentAttachment,
+          lastCursor: nextCursor,
+        });
+        socket.serializeAttachment(currentAttachment);
       }
 
       const armedIds = nextInterests.map((item) => item.id);
@@ -938,12 +1095,11 @@ export class RepoHubCore {
         }
         const finalEvalCursor = maxCursor(lastCursor, evalCursorUpdated);
         if (finalEvalCursor !== lastCursor) {
-          socket.serializeAttachment(
-            serializeSocketAttachment({
-              ...attachment,
-              lastCursor: finalEvalCursor,
-            }),
-          );
+          currentAttachment = serializeSocketAttachment({
+            ...currentAttachment,
+            lastCursor: finalEvalCursor,
+          });
+          socket.serializeAttachment(currentAttachment);
         }
       }
 
@@ -1157,7 +1313,8 @@ export class RepoHubCore {
       for (const [subKey, target] of urgentSubscriptions.entries()) {
         const pending = this.loadPendingEvents(subKey, nowMs);
         const combined = deduplicateEventsBySeq([...pending, event]);
-        const extraDroppedCount = this.loadSuppressedCount(subKey);
+        const extraDroppedCount =
+          this.loadSuppressedCount(subKey) + this.loadDigestOverflowCount(subKey);
         const batch = coalesceDigestEvents(combined, {
           ...filterConfigFromInterest(target.interest, target.ownerLogin),
           urgentOn: target.interest.urgentOn,
@@ -1276,7 +1433,9 @@ export class RepoHubCore {
           decodedKey.repo,
           nowMs,
         );
-        const extraDroppedCount = this.loadSuppressedCount(schedule.subscriptionKey);
+        const extraDroppedCount =
+          this.loadSuppressedCount(schedule.subscriptionKey) +
+          this.loadDigestOverflowCount(schedule.subscriptionKey);
         const batch = coalesceDigestEvents(pendingEvents, {
           ...filterConfigFromInterest(schedule.interest, ownerLogin),
           urgentOn: schedule.interest.urgentOn,
@@ -1468,8 +1627,12 @@ export class RepoHubCore {
     for (const socket of this.sockets.getWebSockets()) {
       const attachment = parseSocketAttachment(socket.deserializeAttachment());
       if (attachment && nowMs >= attachment.maxAgeAtMs) {
-        socket.close(WS_CLOSE_ROTATE, "max_age_reached");
         this.detachSocket(attachment.socketId, nowMs);
+        try {
+          socket.close(WS_CLOSE_ROTATE, "max_age_reached");
+        } catch {
+          // Socket may already be closed or throw during teardown.
+        }
         closed += 1;
       }
     }
@@ -1678,12 +1841,39 @@ export class RepoHubCore {
     event: WfgEvent,
     nowMs: number,
   ): void {
+    if (event.seq <= this.loadDigestOverflowWatermark(subscriptionKey)) {
+      return;
+    }
     this.sql.exec(
       "INSERT INTO repo_hub_pending_digests (interest_id, seq, payload_json) VALUES (?, ?, ?) ON CONFLICT(interest_id, seq) DO UPDATE SET payload_json = excluded.payload_json",
       subscriptionKey,
       event.seq,
       JSON.stringify(event),
     );
+
+    const countRows = this.sql.exec(
+      "SELECT COUNT(*) AS TOTAL FROM repo_hub_pending_digests WHERE interest_id = ?",
+      subscriptionKey,
+    );
+    const rawTotal = countRows[0]?.["TOTAL"] ?? countRows[0]?.["total"];
+    const totalPending = typeof rawTotal === "number" && Number.isFinite(rawTotal) ? rawTotal : 0;
+    if (totalPending > this.maxPendingDigestEventsPerSubscription) {
+      const overflowCount = totalPending - this.maxPendingDigestEventsPerSubscription;
+      const oldestRows = this.sql.exec(
+        "SELECT seq FROM repo_hub_pending_digests WHERE interest_id = ? ORDER BY seq ASC LIMIT ?",
+        subscriptionKey,
+        overflowCount,
+      );
+      const maxDroppedSeq = oldestRows[oldestRows.length - 1]?.["seq"];
+      if (typeof maxDroppedSeq === "number" && Number.isFinite(maxDroppedSeq)) {
+        this.sql.exec(
+          "DELETE FROM repo_hub_pending_digests WHERE interest_id = ? AND seq <= ?",
+          subscriptionKey,
+          maxDroppedSeq,
+        );
+        this.recordDigestOverflow(subscriptionKey, overflowCount, maxDroppedSeq);
+      }
+    }
 
     const parsedQh =
       interest.quietHours !== undefined ? parseQuietHours(interest.quietHours) : null;
@@ -1770,6 +1960,7 @@ export class RepoHubCore {
       "DELETE FROM repo_hub_pending_digests WHERE interest_id = ?",
       subscriptionKey,
     );
+    this.clearDigestOverflow(subscriptionKey);
   }
 
   private loadSchedule(subscriptionKey: string): StoredSchedule | null {
@@ -1938,6 +2129,130 @@ export class RepoHubCore {
         subscriptionKey,
       );
     }
+  }
+
+  private loadDigestOverflow(subscriptionKey: string): {
+    readonly droppedCount: number;
+    readonly lastEvictedSeq: number;
+  } {
+    const rows = this.sql.exec(
+      "SELECT dropped_count, last_evicted_seq FROM repo_hub_digest_overflows WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+    const row = rows[0];
+    const droppedRaw = row?.["dropped_count"];
+    const seqRaw = row?.["last_evicted_seq"];
+    return {
+      droppedCount:
+        typeof droppedRaw === "number" && Number.isFinite(droppedRaw) && droppedRaw > 0
+          ? Math.trunc(droppedRaw)
+          : 0,
+      lastEvictedSeq:
+        typeof seqRaw === "number" && Number.isFinite(seqRaw) && seqRaw > 0
+          ? Math.trunc(seqRaw)
+          : 0,
+    };
+  }
+
+  private loadDigestOverflowCount(subscriptionKey: string): number {
+    return this.loadDigestOverflow(subscriptionKey).droppedCount;
+  }
+
+  private loadDigestOverflowWatermark(subscriptionKey: string): number {
+    return this.loadDigestOverflow(subscriptionKey).lastEvictedSeq;
+  }
+
+  private recordDigestOverflow(
+    subscriptionKey: string,
+    evictedCount: number,
+    maxEvictedSeq: number,
+  ): void {
+    if (
+      !Number.isSafeInteger(evictedCount) ||
+      evictedCount <= 0 ||
+      !Number.isSafeInteger(maxEvictedSeq) ||
+      maxEvictedSeq <= 0
+    ) {
+      return;
+    }
+    this.sql.exec(
+      "INSERT INTO repo_hub_digest_overflows (subscription_key, dropped_count, last_evicted_seq) VALUES (?, ?, ?) ON CONFLICT(subscription_key) DO UPDATE SET dropped_count = dropped_count + excluded.dropped_count, last_evicted_seq = MAX(last_evicted_seq, excluded.last_evicted_seq)",
+      subscriptionKey,
+      evictedCount,
+      maxEvictedSeq,
+    );
+  }
+
+  private clearDigestOverflow(subscriptionKey: string): void {
+    this.sql.exec(
+      "DELETE FROM repo_hub_digest_overflows WHERE subscription_key = ?",
+      subscriptionKey,
+    );
+  }
+
+  private recordPrincipalFrame(
+    principalId: string,
+    nowMs: number,
+    windowMs: number,
+  ): {
+    readonly windowStartMs: number;
+    readonly framesCount: number;
+    readonly syncsCount: number;
+  } {
+    const run = () => {
+      this.sql.exec(
+        "DELETE FROM repo_hub_principal_rates WHERE window_start_ms <= ?",
+        nowMs - windowMs,
+      );
+      const rows = this.sql.exec(
+        "SELECT window_start_ms, frames_count, syncs_count FROM repo_hub_principal_rates WHERE principal_id = ?",
+        principalId,
+      );
+      const row = rows[0];
+      const existingStart = row?.["window_start_ms"];
+      const existingFrames = row?.["frames_count"];
+      const existingSyncs = row?.["syncs_count"];
+      const expired =
+        typeof existingStart !== "number" ||
+        !Number.isFinite(existingStart) ||
+        nowMs < existingStart ||
+        nowMs - existingStart >= windowMs;
+      const windowStartMs = expired ? nowMs : existingStart;
+      const framesCount =
+        expired || typeof existingFrames !== "number" || !Number.isFinite(existingFrames)
+          ? 1
+          : Math.trunc(existingFrames) + 1;
+      const syncsCount =
+        expired || typeof existingSyncs !== "number" || !Number.isFinite(existingSyncs)
+          ? 0
+          : Math.trunc(existingSyncs);
+      this.sql.exec(
+        "INSERT INTO repo_hub_principal_rates (principal_id, window_start_ms, frames_count, syncs_count) VALUES (?, ?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET window_start_ms = excluded.window_start_ms, frames_count = excluded.frames_count, syncs_count = excluded.syncs_count",
+        principalId,
+        windowStartMs,
+        framesCount,
+        syncsCount,
+      );
+      return { windowStartMs, framesCount, syncsCount };
+    };
+    return this.sql.transactionSync ? this.sql.transactionSync(run) : run();
+  }
+
+  private recordPrincipalSync(
+    principalId: string,
+    windowStartMs: number,
+    framesCount: number,
+    currentSyncsCount: number,
+  ): number {
+    const nextSyncs = currentSyncsCount + 1;
+    this.sql.exec(
+      "INSERT INTO repo_hub_principal_rates (principal_id, window_start_ms, frames_count, syncs_count) VALUES (?, ?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET window_start_ms = excluded.window_start_ms, frames_count = excluded.frames_count, syncs_count = excluded.syncs_count",
+      principalId,
+      windowStartMs,
+      framesCount,
+      nextSyncs,
+    );
+    return nextSyncs;
   }
 
   private computeNextAlarmMs(nowMs: number): number | null {

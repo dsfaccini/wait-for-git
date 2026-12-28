@@ -1,0 +1,253 @@
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createAdminFetch, type AdminEnv } from "./admin.js";
+import {
+  CF_ACCESS_JWT_HEADER,
+  bytesToBase64Url,
+  clearAccessJwksCache,
+  utf8ToBytes,
+  type AccessJwk,
+  type AccessJwks,
+} from "./auth/index.js";
+
+const TEST_TEAM_DOMAIN = "example-team.cloudflareaccess.com";
+const TEST_ISSUER = `https://${TEST_TEAM_DOMAIN}`;
+const TEST_AUDIENCE = "0123456789abcdef0123456789abcdef";
+const NOW_SEC = Math.floor(Date.parse("2026-12-26T12:00:00.000Z") / 1000);
+
+function encodeJsonBase64Url(value: unknown): string {
+  return bytesToBase64Url(utf8ToBytes(JSON.stringify(value)));
+}
+
+async function signJwt(
+  privateKey: CryptoKey,
+  kid: string,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const headerSegment = encodeJsonBase64Url({ alg: "ES384", kid });
+  const payloadSegment = encodeJsonBase64Url(payload);
+  const input = utf8ToBytes(`${headerSegment}.${payloadSegment}`);
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: { name: "SHA-384" } },
+    privateKey,
+    input,
+  );
+  return `${headerSegment}.${payloadSegment}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
+function toPublicEcJwk(raw: JsonWebKey, kid: string): AccessJwk {
+  if (
+    raw.kty !== "EC" ||
+    raw.crv === undefined ||
+    raw.x === undefined ||
+    raw.y === undefined
+  ) {
+    throw new Error("Expected EC public JWK");
+  }
+  return {
+    kty: "EC",
+    kid,
+    use: "sig",
+    alg: "ES384",
+    crv: raw.crv,
+    x: raw.x,
+    y: raw.y,
+  };
+}
+
+describe("admin Worker fetch handler", () => {
+  let privateKey: CryptoKey;
+  let jwks: AccessJwks;
+  const kid = "admin-test-kid-1";
+  const validEnv: AdminEnv = {
+    ACCESS_AUD: TEST_AUDIENCE,
+    ACCESS_TEAM_DOMAIN: TEST_TEAM_DOMAIN,
+  };
+
+  beforeAll(async () => {
+    const keyPair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-384" },
+      true,
+      ["sign", "verify"],
+    );
+    privateKey = keyPair.privateKey;
+    const exported = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    jwks = { keys: [toPublicEcJwk(exported, kid)] };
+  });
+
+  beforeEach(() => {
+    clearAccessJwksCache();
+  });
+
+  it("returns 503 with no-store when ACCESS_AUD or ACCESS_TEAM_DOMAIN is missing or invalid", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+    const badEnvs: readonly AdminEnv[] = [
+      {},
+      { ACCESS_AUD: "   ", ACCESS_TEAM_DOMAIN: TEST_TEAM_DOMAIN },
+      { ACCESS_AUD: TEST_AUDIENCE, ACCESS_TEAM_DOMAIN: "" },
+      { ACCESS_AUD: TEST_AUDIENCE, ACCESS_TEAM_DOMAIN: "not-access.example.com" },
+      { ACCESS_AUD: TEST_AUDIENCE, ACCESS_TEAM_DOMAIN: "https://example-team.cloudflareaccess.com" },
+    ];
+
+    for (const env of badEnvs) {
+      const response = await handler(
+        new Request("https://admin.waitforgit.dev/healthz"),
+        env,
+      );
+      expect(response.status).toBe(503);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.json()).toEqual({ error: "admin_access_not_configured" });
+    }
+  });
+
+  it("returns 403 when Cf-Access-Jwt-Assertion is missing or invalid", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+
+    const missingResponse = await handler(
+      new Request("https://admin.waitforgit.dev/healthz"),
+      validEnv,
+    );
+    expect(missingResponse.status).toBe(403);
+    expect(missingResponse.headers.get("Cache-Control")).toBe("no-store");
+
+    const wrongAudToken = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: "wrong-audience",
+      exp: NOW_SEC + 300,
+    });
+    const wrongAudResponse = await handler(
+      new Request("https://admin.waitforgit.dev/v1/admin/session", {
+        headers: { [CF_ACCESS_JWT_HEADER]: wrongAudToken },
+      }),
+      validEnv,
+    );
+    expect(wrongAudResponse.status).toBe(403);
+    expect(wrongAudResponse.headers.get("Cache-Control")).toBe("no-store");
+
+    const expiredToken = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC - 120,
+    });
+    const expiredResponse = await handler(
+      new Request("https://admin.waitforgit.dev/healthz", {
+        headers: { [CF_ACCESS_JWT_HEADER]: expiredToken },
+      }),
+      validEnv,
+    );
+    expect(expiredResponse.status).toBe(403);
+    expect(expiredResponse.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("serves /healthz and /v1/admin/session with a valid JWT and no-store headers", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+    const token = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+      email: "operator@example.com",
+      sub: "user-123",
+    });
+
+    const healthResponse = await handler(
+      new Request("https://admin.waitforgit.dev/healthz", {
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      }),
+      validEnv,
+    );
+    expect(healthResponse.status).toBe(200);
+    expect(healthResponse.headers.get("Cache-Control")).toBe("no-store");
+    expect(await healthResponse.json()).toEqual({ status: "ok" });
+
+    const sessionResponse = await handler(
+      new Request("https://admin.waitforgit.dev/v1/admin/session", {
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      }),
+      validEnv,
+    );
+    expect(sessionResponse.status).toBe(200);
+    expect(sessionResponse.headers.get("Cache-Control")).toBe("no-store");
+    expect(await sessionResponse.json()).toEqual({
+      ok: true,
+      email: "operator@example.com",
+      sub: "user-123",
+      aud: TEST_AUDIENCE,
+    });
+
+    const minimalToken = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+    });
+    const minimalSession = await handler(
+      new Request("https://admin.waitforgit.dev/v1/admin/session", {
+        headers: { [CF_ACCESS_JWT_HEADER]: minimalToken },
+      }),
+      {
+        ACCESS_AUD: ` ${TEST_AUDIENCE} `,
+        ACCESS_TEAM_DOMAIN: "EXAMPLE-TEAM.CLOUDFLAREACCESS.COM",
+      },
+    );
+    expect(minimalSession.status).toBe(200);
+    expect(await minimalSession.json()).toEqual({
+      ok: true,
+      email: null,
+      sub: null,
+      aud: TEST_AUDIENCE,
+    });
+  });
+
+  it("returns 405 for unsupported methods and 404 for unknown or probe paths", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+    const token = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+    });
+
+    for (const path of ["/healthz", "/v1/admin/session"]) {
+      const response = await handler(
+        new Request(`https://admin.waitforgit.dev${path}`, {
+          method: "POST",
+          headers: { [CF_ACCESS_JWT_HEADER]: token },
+        }),
+        validEnv,
+      );
+      expect(response.status).toBe(405);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+    }
+
+    const rejectedPaths = [
+      "/unknown",
+      "/./healthz",
+      "/./v1/admin/session",
+      "/v1/admin/../healthz",
+      "//healthz",
+      "/v1/admin/%2e%2e/healthz",
+      "/v1/admin/session%2fextra",
+      "/v1/admin\\session",
+    ];
+    for (const path of rejectedPaths) {
+      const request = new Request("https://admin.waitforgit.dev/healthz", {
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      });
+      Object.defineProperty(request, "url", {
+        value: `https://admin.waitforgit.dev${path}`,
+        configurable: true,
+      });
+      const response = await handler(request, validEnv);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+    }
+
+    const queryOnlyReq = new Request("https://admin.waitforgit.dev/healthz", {
+      headers: { [CF_ACCESS_JWT_HEADER]: token },
+    });
+    Object.defineProperty(queryOnlyReq, "url", {
+      value: "https://admin.waitforgit.dev?a=/b",
+      configurable: true,
+    });
+    const queryOnlyRes = await handler(queryOnlyReq, validEnv);
+    expect(queryOnlyRes.status).toBe(404);
+    expect(queryOnlyRes.headers.get("Cache-Control")).toBe("no-store");
+  });
+});
