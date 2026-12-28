@@ -19,7 +19,7 @@ wfg setup --self-hosted --own-app --gateway-url https://api.example.com --print-
 wfg setup --self-hosted --own-app --gateway-url https://api.example.com
 ```
 
-Uses GitHub's App Manifest flow so GitHub creates your own private GitHub App delivering webhooks directly to your Gateway (`/webhooks/github`) with zero third-party relay in the path. Pass `--print-manifest` to output the minimal read-only manifest JSON (`hook_attributes.url` and `redirect_url` bound to your Gateway origin).
+Uses GitHub's App Manifest flow so GitHub creates your own private GitHub App delivering webhooks directly to your Gateway (`/webhooks/github`) with zero third-party relay in the path. Pass `--print-manifest` to output the 9 read-only permission, 14 zero-code event manifest JSON (`hook_attributes.url` and `redirect_url` bound to your Gateway origin; `contents` and `release` are omitted by default, and self-hosted operators needing `wfg release` can opt into `Contents: Read-only` + `Release` post-creation).
 
 ## Gateway HTTP Endpoints
 

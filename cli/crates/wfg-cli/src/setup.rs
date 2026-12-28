@@ -8,7 +8,7 @@ use wfg_proto::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub const DEFAULT_GITHUB_CLIENT_ID: &str = "Ov23li_placeholder_wfg_app";
+pub const DEFAULT_GITHUB_CLIENT_ID: &str = "Iv23ligue05Cj4yzMH3I";
 pub const DEFAULT_GITHUB_OAUTH_BASE_URL: &str = "https://github.com";
 const MAX_DEVICE_EXPIRES_IN_SECS: u64 = 3600;
 

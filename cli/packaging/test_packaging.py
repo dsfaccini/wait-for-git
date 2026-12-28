@@ -919,6 +919,39 @@ class PackagingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_npm.get_platform_packages(bad_cfg)
 
+    def test_release_workflow_pypi_three_environment_oidc_matrix(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "cli-release.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        match = re.search(
+            r"(?ms)^  publish-pypi:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+            workflow_text,
+        )
+        self.assertIsNotNone(match, "publish-pypi job missing from cli-release.yml")
+        job_block = match.group(1)
+
+        self.assertIn("name: Publish PyPI (${{ matrix.pkg }})", job_block)
+        self.assertIn("fail-fast: false", job_block)
+        self.assertIn("environment: ${{ matrix.environment }}", job_block)
+        self.assertIn("id-token: write", job_block)
+        self.assertIn("packages-dir: dist/wheels-publish", job_block)
+        self.assertIn("WHEEL_GLOB: ${{ matrix.wheel_glob }}", job_block)
+        self.assertIn('[[ "${#matched[@]}" -ne 4 ]]', job_block)
+        self.assertIn("cp \"${whl}\" dist/wheels-publish/", job_block)
+
+        entries = re.findall(
+            r'- pkg:\s*(\S+)\n\s+wheel_glob:\s*"([^"]+)"\n\s+environment:\s*(\S+)',
+            job_block,
+        )
+        self.assertEqual(
+            entries,
+            [
+                ("wfg", "wfg-*.whl", "pypi"),
+                ("waitforgit", "waitforgit-*.whl", "pypi-waitforgit"),
+                ("wait-for-git", "wait_for_git-*.whl", "pypi-wait-for-git"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

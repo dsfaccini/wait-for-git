@@ -280,4 +280,24 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(adminBody).toContain('name = "ACCESS_AUD"');
     expect(adminBody).toContain('name = "ACCESS_TEAM_DOMAIN"');
   });
+
+  it("enforces zone TLS hardening settings in infra/tls.tf", () => {
+    const tlsTf = stripHclComments(readFileSync(resolve(REPO_ROOT, "infra/tls.tf"), "utf8"));
+    const settings = extractResourcesByType(tlsTf, "cloudflare_zone_setting");
+    const expected: Record<string, string> = {
+      ssl: "strict",
+      always_use_https: "on",
+      min_tls_version: "1.2",
+      tls_1_3: "on",
+    };
+
+    expect(settings.size).toBe(Object.keys(expected).length);
+    for (const [settingId, expectedValue] of Object.entries(expected)) {
+      const body = settings.get(settingId);
+      expect(body, `missing cloudflare_zone_setting.${settingId}`).toBeDefined();
+      expect(body).toMatch(/\bzone_id\s*=\s*var\.cloudflare_zone_id\b/);
+      expect(body).toMatch(new RegExp(`\\bsetting_id\\s*=\\s*"${settingId}"`));
+      expect(body).toMatch(new RegExp(`\\bvalue\\s*=\\s*"${expectedValue}"`));
+    }
+  });
 });

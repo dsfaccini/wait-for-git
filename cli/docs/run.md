@@ -35,7 +35,7 @@ Supports `--since <seq_n>`, `--exclude-author <login>`, `--added <label>`, and `
 wfg release [<tag>] [--repo owner/name] [--since <seq_n>] [--timeout 1h]
 ```
 
-Waits for a `release` webhook matching the optional tag name and Sequence Cursor (`--since`).
+Waits for a `release` webhook matching the optional tag name and Sequence Cursor (`--since`). Because GitHub requires `Contents: Read-only` for the `Release` webhook event, the default zero-`contents` Sovereign App manifest omits `release`; self-hosted operators must opt into `Contents: Read-only` and `Release` in their private GitHub App settings after creation to use `wfg release`.
 
 ## Deployments (`wfg deploy`)
 

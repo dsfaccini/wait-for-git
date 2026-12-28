@@ -1,23 +1,27 @@
 import { z } from "zod";
 
 export interface SovereignAppPermissions {
-  readonly checks: "read";
-  readonly statuses: "read";
-  readonly pull_requests: "read";
-  readonly issues: "read";
   readonly actions: "read";
+  readonly checks: "read";
   readonly deployments: "read";
+  readonly issues: "read";
+  readonly merge_queues: "read";
   readonly metadata: "read";
+  readonly pull_requests: "read";
+  readonly repository_advisories: "read";
+  readonly statuses: "read";
 }
 
 export const SOVEREIGN_APP_PERMISSIONS: SovereignAppPermissions = {
-  checks: "read",
-  statuses: "read",
-  pull_requests: "read",
-  issues: "read",
   actions: "read",
+  checks: "read",
   deployments: "read",
+  issues: "read",
+  merge_queues: "read",
   metadata: "read",
+  pull_requests: "read",
+  repository_advisories: "read",
+  statuses: "read",
 };
 
 export type SovereignAppEvent =
@@ -34,7 +38,6 @@ export type SovereignAppEvent =
   | "deployment_status"
   | "deployment_protection_rule"
   | "merge_group"
-  | "release"
   | "repository_advisory";
 
 export const SOVEREIGN_APP_EVENTS: readonly SovereignAppEvent[] = [
@@ -51,7 +54,6 @@ export const SOVEREIGN_APP_EVENTS: readonly SovereignAppEvent[] = [
   "deployment_status",
   "deployment_protection_rule",
   "merge_group",
-  "release",
   "repository_advisory",
 ];
 
@@ -269,13 +271,15 @@ export function buildSovereignAppManifest(
       active: true,
     },
     default_permissions: {
-      checks: SOVEREIGN_APP_PERMISSIONS.checks,
-      statuses: SOVEREIGN_APP_PERMISSIONS.statuses,
-      pull_requests: SOVEREIGN_APP_PERMISSIONS.pull_requests,
-      issues: SOVEREIGN_APP_PERMISSIONS.issues,
       actions: SOVEREIGN_APP_PERMISSIONS.actions,
+      checks: SOVEREIGN_APP_PERMISSIONS.checks,
       deployments: SOVEREIGN_APP_PERMISSIONS.deployments,
+      issues: SOVEREIGN_APP_PERMISSIONS.issues,
+      merge_queues: SOVEREIGN_APP_PERMISSIONS.merge_queues,
       metadata: SOVEREIGN_APP_PERMISSIONS.metadata,
+      pull_requests: SOVEREIGN_APP_PERMISSIONS.pull_requests,
+      repository_advisories: SOVEREIGN_APP_PERMISSIONS.repository_advisories,
+      statuses: SOVEREIGN_APP_PERMISSIONS.statuses,
     },
     default_events: [...SOVEREIGN_APP_EVENTS],
   };

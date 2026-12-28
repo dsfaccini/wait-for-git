@@ -38,7 +38,7 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
   `wfg pr <number> comment --marker <tag> --since <seq_n> --exclude-author <login>`
 - Merge-queue outcome (merged or ejected with reason):
   `wfg pr <number> queue --timeout 2h`
-- Release or deployment event (optionally filtered by tag/environment and Sequence Cursor):
+- Release or deployment event (optionally filtered by tag/environment and Sequence Cursor; `wfg release` requires a Sovereign App opted into `Contents: Read-only` + `Release` post-creation):
   `wfg release [<tag>] --since <seq_n> --timeout 1h`
   `wfg deploy [--environment production] --since <seq_n> --timeout 1h`
 - Coalesced continuous watch batch:

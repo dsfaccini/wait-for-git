@@ -78,13 +78,19 @@
 
       <h2>Read-Only Sovereign App Permissions</h2>
       <p>
-        The 2-click <strong>Sovereign App</strong> manifest requests only minimal read-only
-        permissions: <code>checks: read</code>, <code>statuses: read</code>,
-        <code>pull_requests: read</code>, <code>issues: read</code>, <code>actions: read</code>,
-        <code>deployments: read</code>, and <code>metadata: read</code>. It explicitly requests zero
-        <code>contents</code> permission and zero write permissions. Manifest conversion responses
-        are validated against an exact permission allowlist and rejected if empty or if any unknown
-        or non-<code>read</code> permission appears.
+        The 2-click <strong>Sovereign App</strong> manifest requests only 9 zero-code read-only
+        permissions and subscribes to 14 zero-code webhook events:
+        <code>actions: read</code>, <code>checks: read</code>, <code>deployments: read</code>,
+        <code>issues: read</code>, <code>merge_queues: read</code>, <code>metadata: read</code>,
+        <code>pull_requests: read</code>, <code>repository_advisories: read</code>, and
+        <code>statuses: read</code>. It explicitly requests zero <code>contents</code> permission,
+        zero write permissions, and omits the <code>release</code> event by default (GitHub requires
+        <code>Contents: Read-only</code> for <code>Release</code> webhooks). Self-hosted Sovereign
+        App operators who need <code>wfg release</code> can opt into
+        <code>Contents: Read-only</code> and the <code>Release</code> event in their private GitHub
+        App settings after creation. Manifest conversion responses are validated against an exact
+        permission allowlist and rejected if empty or if any unknown or non-<code>read</code>
+        permission appears.
       </p>
 
       <h2>Cloudflare Access Origin JWT Verification</h2>

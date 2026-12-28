@@ -14,7 +14,7 @@ wfg release --since seq_10
 wfg deploy --environment production
 ```
 
-`wfg release` matches release webhook events (`EVENT_MATCHED`, or `COMPLETE` once reconciled, exit `0`). `wfg deploy` returns `DEPLOYED` (exit `0`) on `success`, `CI_FAILED` (exit `1`) on `failure`/`error`, and `PENDING_DEPLOYMENT` (exit `3`) on `waiting` (while `pending` continues waiting server-side).
+`wfg release` matches release webhook events (`EVENT_MATCHED`, or `COMPLETE` once reconciled, exit `0`). Because GitHub requires `Contents: Read-only` for the `Release` webhook event, the default zero-`contents` Sovereign App manifest omits `release`; self-hosted operators must opt into `Contents: Read-only` and `Release` in their private GitHub App settings after creation to use `wfg release`. `wfg deploy` returns `DEPLOYED` (exit `0`) on `success`, `CI_FAILED` (exit `1`) on `failure`/`error`, and `PENDING_DEPLOYMENT` (exit `3`) on `waiting` (while `pending` continues waiting server-side).
 
 ## Key Flags
 

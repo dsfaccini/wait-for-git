@@ -29,7 +29,7 @@ wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-man
 wfg setup --self-hosted --own-app --gateway-url https://api.<domain>
 ```
 
-This uses GitHub's 2-click App Manifest flow to register a private **Sovereign App** (`public: false`) pointing its webhook URL directly to `https://<your-gateway>/webhooks/github` and its callback URL to `https://<your-gateway>/v1/auth/github/callback`. The generated manifest requests only read-only permissions and explicitly excludes `contents` access and all write permissions.
+This uses GitHub's 2-click App Manifest flow to register a private **Sovereign App** (`public: false`) pointing its webhook URL directly to `https://<your-gateway>/webhooks/github` and its callback URL to `https://<your-gateway>/v1/auth/github/callback`. The generated manifest requests 9 zero-code read-only permissions and 14 webhook events, explicitly excluding `contents` access, all write permissions, and the `release` event. Self-hosted Sovereign App operators who need `wfg release` can explicitly opt into `Contents: Read-only` and the `Release` event in their private GitHub App settings after creation.
 
 ## Gateway Secrets and Environment Variables
 
@@ -60,4 +60,4 @@ On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment vari
 
 - **Cloudflare Workers Gateway**: Native V8 TypeScript entry point handling webhook HMAC verification, `wfg_` Machine Key authentication, OAuth exchange, and routing.
 - **SQLite Durable Objects (`RepoHubDO` and `ControlPlaneDO`)**: `RepoHubDO` stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes updates over Hibernatable WebSockets; `ControlPlaneDO` manages control-plane state including Machine Key records, single-use OAuth state/callback nonces, and Official App Relay targets and challenges.
-- **OpenTofu WAF and Route Parity**: Provisions Workers, Durable Objects, disabled `workers_dev` and `preview_urls`, Cloudflare Access admin protection, and Zone WAF allowlists derived from `gateway/src/routes.ts` so unknown paths drop at the Cloudflare edge before invoking metered Workers.
+- **OpenTofu TLS, WAF, and Route Parity**: Provisions Workers, Durable Objects, disabled `workers_dev` and `preview_urls`, Cloudflare Access admin protection, zone TLS hardening (`infra/tls.tf`: `ssl = "strict"`, `always_use_https = "on"`, `min_tls_version = "1.2"`, `tls_1_3 = "on"`), and Zone WAF allowlists derived from `gateway/src/routes.ts` so unknown paths drop at the Cloudflare edge before invoking metered Workers.

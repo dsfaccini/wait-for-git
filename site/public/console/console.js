@@ -6,13 +6,15 @@
   const MANIFEST_DESCRIPTION = "Read-only webhook delivery for wait-for-git (wfg)";
 
   const SOVEREIGN_APP_PERMISSIONS = Object.freeze({
-    checks: "read",
-    statuses: "read",
-    pull_requests: "read",
-    issues: "read",
     actions: "read",
+    checks: "read",
     deployments: "read",
+    issues: "read",
+    merge_queues: "read",
     metadata: "read",
+    pull_requests: "read",
+    repository_advisories: "read",
+    statuses: "read",
   });
 
   const SOVEREIGN_APP_EVENTS = Object.freeze([
@@ -29,7 +31,6 @@
     "deployment_status",
     "deployment_protection_rule",
     "merge_group",
-    "release",
     "repository_advisory",
   ]);
 
@@ -571,7 +572,7 @@
           : "your personal GitHub account";
       setStatusMessage(
         statusEl,
-        `Valid manifest ready for ${targetDesc} (7 read-only permissions, 15 events, zero contents access).`,
+        `Valid manifest ready for ${targetDesc} (9 read-only permissions, 14 events, zero contents access).`,
         "ok",
       );
     }

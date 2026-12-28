@@ -823,11 +823,16 @@ describe("Sovereign App Manifest", () => {
     });
     expect(manifest.redirect_url).toBe("https://wfg.example.dev/v1/auth/github/callback");
     expect(manifest.default_permissions).toEqual(SOVEREIGN_APP_PERMISSIONS);
+    expect(Object.keys(manifest.default_permissions)).toHaveLength(9);
+    expect(manifest.default_permissions.merge_queues).toBe("read");
+    expect(manifest.default_permissions.repository_advisories).toBe("read");
     expect("contents" in manifest.default_permissions).toBe(false);
     for (const level of Object.values(manifest.default_permissions)) {
       expect(level).toBe("read");
     }
     expect(manifest.default_events).toEqual(SOVEREIGN_APP_EVENTS);
+    expect(manifest.default_events).toHaveLength(14);
+    expect(manifest.default_events).not.toContain("release");
   });
 
   it("rejects SSRF hosts, trailing/leading dots, octal/hex IPv4, RFC 6890 ranges, IPv6, and ports", () => {
@@ -1396,10 +1401,12 @@ describe("Cloudflare Access JWT verification", () => {
     expect(manifestRedirects[1]).toBe("manual");
     expect(opaqueCanceled).toBe(true);
 
-    // Sovereign App manifest includes issues, release, deployment_protection_rule, and repository_advisory.
-    for (const ev of ["issues", "release", "deployment_protection_rule", "repository_advisory"]) {
+    // Sovereign App manifest includes issues, deployment_protection_rule, and repository_advisory,
+    // and excludes release by default (requiring post-creation Contents opt-in).
+    for (const ev of ["issues", "deployment_protection_rule", "repository_advisory"]) {
       expect(SOVEREIGN_APP_EVENTS).toContain(ev);
     }
+    expect(SOVEREIGN_APP_EVENTS).not.toContain("release");
 
     // JWKS fetch uses redirect: manual and rejects 3xx and opaqueredirect.
     const key = await crypto.subtle.generateKey(
