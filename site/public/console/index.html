@@ -121,8 +121,8 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
         <div class="card">
           <p>
             Generate the exact minimal read-only GitHub App Manifest JSON for a private
-            <strong>Sovereign App</strong> (<code>public: false</code>) with 7 read-only
-            permissions (zero <code>contents</code> access) and 15 webhook events, then create the
+            <strong>Sovereign App</strong> (<code>public: false</code>) with 9 read-only
+            permissions (zero <code>contents</code> access) and 14 webhook events, then create the
             app directly on GitHub in two clicks.
           </p>
           <div class="form-grid">
@@ -194,13 +194,15 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
     "active": true
   },
   "default_permissions": {
-    "checks": "read",
-    "statuses": "read",
-    "pull_requests": "read",
-    "issues": "read",
     "actions": "read",
+    "checks": "read",
     "deployments": "read",
-    "metadata": "read"
+    "issues": "read",
+    "merge_queues": "read",
+    "metadata": "read",
+    "pull_requests": "read",
+    "repository_advisories": "read",
+    "statuses": "read"
   },
   "default_events": [
     "check_run",
@@ -216,7 +218,6 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
     "deployment_status",
     "deployment_protection_rule",
     "merge_group",
-    "release",
     "repository_advisory"
   ]
 }</code></pre>

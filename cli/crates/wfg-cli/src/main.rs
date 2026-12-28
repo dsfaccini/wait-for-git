@@ -760,13 +760,15 @@ fn build_sovereign_manifest_json(gateway_url: &str) -> serde_json::Value {
             "active": true
         },
         "default_permissions": {
-            "checks": "read",
-            "statuses": "read",
-            "pull_requests": "read",
-            "issues": "read",
             "actions": "read",
+            "checks": "read",
             "deployments": "read",
-            "metadata": "read"
+            "issues": "read",
+            "merge_queues": "read",
+            "metadata": "read",
+            "pull_requests": "read",
+            "repository_advisories": "read",
+            "statuses": "read"
         },
         "default_events": [
             "check_run",
@@ -779,7 +781,6 @@ fn build_sovereign_manifest_json(gateway_url: &str) -> serde_json::Value {
             "issues",
             "issue_comment",
             "workflow_run",
-            "release",
             "deployment_status",
             "deployment_protection_rule",
             "merge_group",
@@ -1818,7 +1819,20 @@ mod tests {
             manifest["redirect_url"],
             "https://api.example.com/v1/auth/github/callback"
         );
-        assert!(manifest["default_permissions"].get("contents").is_none());
+        let perms = manifest["default_permissions"]
+            .as_object()
+            .expect("permissions object");
+        assert_eq!(perms.len(), 9);
+        assert!(perms.get("contents").is_none());
+        assert_eq!(
+            perms.get("merge_queues").and_then(|v| v.as_str()),
+            Some("read")
+        );
+        assert_eq!(
+            perms.get("repository_advisories").and_then(|v| v.as_str()),
+            Some("read")
+        );
+        assert!(perms.values().all(|v| v.as_str() == Some("read")));
 
         let status = MuxResponse::Status {
             pid: 42,
@@ -1936,9 +1950,10 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
+        assert_eq!(events.len(), 14);
+        assert!(!events.contains(&"release"));
         for required in [
             "issues",
-            "release",
             "deployment_protection_rule",
             "repository_advisory",
         ] {

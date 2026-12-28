@@ -106,8 +106,11 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
         <strong>Sovereign App</strong> (<code>public: false</code>) pointing its webhook URL
         directly to <code>https://&lt;your-gateway&gt;/webhooks/github</code> and its callback URL
         to <code>https://&lt;your-gateway&gt;/v1/auth/github/callback</code>. The generated manifest
-        requests only read-only permissions and explicitly excludes <code>contents</code> access and
-        all write permissions.
+        requests 9 zero-code read-only permissions and 14 webhook events, explicitly excluding
+        <code>contents</code> access, all write permissions, and the <code>release</code> event.
+        Self-hosted Sovereign App operators who need <code>wfg release</code> can explicitly opt into
+        <code>Contents: Read-only</code> and the <code>Release</code> event in their private GitHub
+        App settings after creation.
       </p>
 
       <h2>Gateway Secrets and Environment Variables</h2>
@@ -185,10 +188,13 @@ pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code><
           challenges.
         </li>
         <li>
-          <strong>OpenTofu WAF and Route Parity</strong>: Provisions Workers, Durable Objects,
+          <strong>OpenTofu TLS, WAF, and Route Parity</strong>: Provisions Workers, Durable Objects,
           disabled <code>workers_dev</code> and <code>preview_urls</code>, Cloudflare Access admin
-          protection, and Zone WAF allowlists derived from <code>gateway/src/routes.ts</code> so
-          unknown paths drop at the Cloudflare edge before invoking metered Workers.
+          protection, zone TLS hardening (<code>infra/tls.tf</code>: <code>ssl = "strict"</code>,
+          <code>always_use_https = "on"</code>, <code>min_tls_version = "1.2"</code>,
+          <code>tls_1_3 = "on"</code>), and Zone WAF allowlists derived from
+          <code>gateway/src/routes.ts</code> so unknown paths drop at the Cloudflare edge before
+          invoking metered Workers.
         </li>
       </ul>
     </main>

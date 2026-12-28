@@ -18,17 +18,19 @@ We recommend storing WFG_API_KEY in [scro](https://scro.dev) so coding agents ca
 
 ## Read-Only Sovereign App Permissions
 
-The 2-click **Sovereign App** manifest requests only minimal read-only permissions:
+The 2-click **Sovereign App** manifest requests only 9 zero-code read-only permissions and subscribes to 14 zero-code webhook events:
 
-- `checks: read`
-- `statuses: read`
-- `pull_requests: read`
-- `issues: read`
 - `actions: read`
+- `checks: read`
 - `deployments: read`
+- `issues: read`
+- `merge_queues: read`
 - `metadata: read`
+- `pull_requests: read`
+- `repository_advisories: read`
+- `statuses: read`
 
-It explicitly requests zero `contents` permission and zero write permissions. Manifest conversion responses are validated against an exact permission allowlist and rejected if empty or if any unknown or non-`read` permission appears.
+It explicitly requests zero `contents` permission, zero write permissions, and omits the `release` event by default (GitHub requires `Contents: Read-only` for `Release` webhooks). Self-hosted Sovereign App operators who need `wfg release` can opt into `Contents: Read-only` and the `Release` event in their private GitHub App settings after creation. Manifest conversion responses are validated against an exact permission allowlist and rejected if empty or if any unknown or non-`read` permission appears.
 
 ## Cloudflare Access Origin JWT Verification
 

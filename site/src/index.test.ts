@@ -615,8 +615,8 @@ describe("@wfg/site verification", () => {
     const consoleJs = readPublic("console/console.js");
     const gatewayManifestSource = readFileSync(GATEWAY_MANIFEST_PATH, "utf8");
     const gatewaySpec = parseManifestSpec(gatewayManifestSource);
-    expect(Object.keys(gatewaySpec.permissions).length).toBe(7);
-    expect(gatewaySpec.events.length).toBe(15);
+    expect(Object.keys(gatewaySpec.permissions).length).toBe(9);
+    expect(gatewaySpec.events.length).toBe(14);
     expect(gatewaySpec.defaultAppName).toBe("wait-for-git Sovereign");
     expect(gatewaySpec.defaultDescription).toBe("Read-only webhook delivery for wait-for-git (wfg)");
     expect(gatewaySpec.redirectPath).toBe("/v1/auth/github/callback");
@@ -663,6 +663,26 @@ describe("@wfg/site verification", () => {
     expect(hiddenParsed).toEqual(expectedManifest);
     expect(outputParsed).toEqual(expectedManifest);
     expect(hiddenInput.value).not.toContain('"contents"');
+
+    expect(consoleHtml).toContain("9 read-only");
+    expect(consoleHtml).toContain("14 webhook events");
+    const previewMatch = /<code id="manifest-json-output">([\s\S]*?)<\/code>/.exec(consoleHtml);
+    expect(previewMatch?.[1]).toBeDefined();
+    const previewParsed: unknown = JSON.parse(previewMatch?.[1] ?? "{}");
+    const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+      typeof value === "object" && value !== null && !Array.isArray(value);
+    if (!isPlainRecord(previewParsed)) {
+      throw new Error("manifest-json-output must parse to an object");
+    }
+    expect(previewParsed.default_permissions).toEqual(gatewaySpec.permissions);
+    expect(previewParsed.default_events).toEqual(gatewaySpec.events);
+    if (!isPlainRecord(previewParsed.default_permissions)) {
+      throw new Error("manifest-json-output default_permissions must be an object");
+    }
+    expect(Object.keys(previewParsed.default_permissions)).toHaveLength(9);
+    expect(Array.isArray(previewParsed.default_events)).toBe(true);
+    expect(previewParsed.default_events).toHaveLength(14);
+    expect(previewParsed.default_events).not.toContain("release");
 
     orgInput.value = "acme-org";
     orgInput.dispatchEvent("input");

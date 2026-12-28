@@ -7,6 +7,7 @@ Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloud
 - **Admin Worker (`wfg-admin`)**: isolated Worker on `admin.<domain>` behind Cloudflare Access, receiving `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN` bindings for origin JWT verification.
 - **Disabled default URLs**: `workers_dev` and `preview_urls` are disabled on every Worker (`enabled = false`, `previews_enabled = false` on `cloudflare_workers_script_subdomain`, and `previews_enabled = false` on custom domains).
 - **Zone WAF rulesets (`waf.tf`)**: Cloudflare Free-plan custom and rate-limiting rulesets derived from `gateway/src/routes.ts`.
+- **Zone TLS hardening (`tls.tf`)**: enforces `ssl = "strict"`, `always_use_https = "on"`, `min_tls_version = "1.2"`, and `tls_1_3 = "on"` on the zone via `cloudflare_zone_setting`.
 
 ## Prerequisites
 
@@ -14,7 +15,7 @@ Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloud
 - Built Worker bundles at `gateway/dist/index.js` and `gateway/dist/admin.js` (generated with `pnpm --filter @wfg/gateway run build`), and static assets in `site/public` (or override `gateway_bundle_path`, `admin_bundle_path`, and `site_assets_directory`)
 - `CLOUDFLARE_API_TOKEN` exported in the environment with:
   - Account: Workers Scripts (Edit), Access: Apps and Policies (Edit)
-  - Zone: Zone (Read), Workers Routes (Edit), Zone WAF (Edit)
+  - Zone: Zone (Read), Workers Routes (Edit), Zone WAF (Edit), Zone Settings (Edit)
 
 ## Deploying
 
