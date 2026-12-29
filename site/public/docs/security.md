@@ -39,7 +39,7 @@ Admin routes protected by Cloudflare Access verify the `Cf-Access-Jwt-Assertion`
 - Exact `iss`, `aud`, `exp`, `nbf`, and `iat` checks with bounded clock skew (`0..60s`, default `30s`).
 - Verifies the cryptographic signature before parsing payload claims, and rejects `crit` headers.
 - Rejects `alg: "none"`, HMAC algorithm confusion (`HS256`/`HS384`/`HS512`), mismatched `jwk.kty`/`jwk.alg`/`jwk.crv`, non-`sig` keys, and keys whose `key_ops` exclude `verify`.
-- Enforces RSA modulus >= 3072 bits (`RS256`/`RS384`/`RS512`) and accepts `ES384` (P-384) by default; legacy `ES256` (P-256) is disabled by default and requires explicit opt-in (`allowLegacyEs256: true`).
+- Enforces RSA modulus >= 3072 bits (`RS256`/`RS384`/`RS512`) and accepts `ES384` (P-384) by default in `verifyCloudflareAccessJwt` (legacy `ES256` / P-256 requires explicit `allowLegacyEs256: true`). Because Cloudflare Zero Trust's managed `/cdn-cgi/access/certs` JWKS signs `Cf-Access-Jwt-Assertion` with 2048-bit `RS256` keys, `wfg-admin` sets `minRsaModulusBits` to `2048` by default (overridable via `ACCESS_MIN_RSA_MODULUS_BITS`, such as `"3072"`, while always rejecting keys below `2048` bits).
 - Refreshes HTTPS JWKS cache with cooldown throttling and single-flight deduplication on unknown `kid` rotation, failing closed with HTTP `403` (`Cache-Control: no-store`).
 
 ## Edge Route-to-WAF Parity

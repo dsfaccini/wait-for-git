@@ -163,6 +163,13 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
           <code>ACCESS_TEAM_DOMAIN</code> — Cloudflare Zero Trust team domain bound to
           <code>wfg-admin</code>.
         </li>
+        <li>
+          <code>ACCESS_MIN_RSA_MODULUS_BITS</code> — Optional minimum RSA modulus bit length
+          enforced by <code>wfg-admin</code> on Cloudflare Access JWKS keys (default
+          <code>2048</code> to match Cloudflare Zero Trust's managed
+          <code>/cdn-cgi/access/certs</code> <code>RS256</code> keys; set <code>"3072"</code> when
+          using &gt;= 3072-bit RSA signing keys).
+        </li>
       </ul>
       <pre><code>pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
 pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code></pre>
