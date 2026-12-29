@@ -1,31 +1,3 @@
-resource "cloudflare_zero_trust_access_policy" "admin_allow" {
-  account_id = var.cloudflare_account_id
-  name       = "${var.admin_script_name}-allow"
-  decision   = "allow"
-
-  include = concat(
-    [
-      for email in var.admin_allowed_emails : {
-        email        = { email = email }
-        email_domain = null
-      }
-    ],
-    [
-      for domain in var.admin_allowed_email_domains : {
-        email        = null
-        email_domain = { domain = domain }
-      }
-    ]
-  )
-
-  lifecycle {
-    precondition {
-      condition     = length(var.admin_allowed_emails) + length(var.admin_allowed_email_domains) > 0
-      error_message = "Set at least one entry in admin_allowed_emails or admin_allowed_email_domains before applying the admin Access policy."
-    }
-  }
-}
-
 resource "cloudflare_zero_trust_access_application" "admin" {
   account_id                 = var.cloudflare_account_id
   name                       = var.admin_script_name
@@ -40,8 +12,30 @@ resource "cloudflare_zero_trust_access_application" "admin" {
 
   policies = [
     {
-      id         = cloudflare_zero_trust_access_policy.admin_allow.id
+      name       = "${var.admin_script_name}-allow"
+      decision   = "allow"
       precedence = 1
+      include = concat(
+        [
+          for email in var.admin_allowed_emails : {
+            email        = { email = email }
+            email_domain = null
+          }
+        ],
+        [
+          for domain in var.admin_allowed_email_domains : {
+            email        = null
+            email_domain = { domain = domain }
+          }
+        ]
+      )
     }
   ]
+
+  lifecycle {
+    precondition {
+      condition     = length(var.admin_allowed_emails) + length(var.admin_allowed_email_domains) > 0
+      error_message = "Set at least one entry in admin_allowed_emails or admin_allowed_email_domains before applying the admin Access policy."
+    }
+  }
 }
