@@ -300,4 +300,76 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
       expect(body).toMatch(new RegExp(`\\bvalue\\s*=\\s*"${expectedValue}"`));
     }
   });
+
+  it("inlines the admin allow policy on cloudflare_zero_trust_access_application in infra/access.tf", () => {
+    const accessTf = stripHclComments(readFileSync(resolve(REPO_ROOT, "infra/access.tf"), "utf8"));
+    const standalonePolicies = extractResourcesByType(
+      accessTf,
+      "cloudflare_zero_trust_access_policy",
+    );
+    const applications = extractResourcesByType(
+      accessTf,
+      "cloudflare_zero_trust_access_application",
+    );
+
+    expect(standalonePolicies.size).toBe(0);
+    const adminApp = applications.get("admin");
+    expect(adminApp).toBeDefined();
+    if (adminApp === undefined) {
+      return;
+    }
+
+    expect(adminApp).toMatch(/\btype\s*=\s*"self_hosted"/);
+    expect(adminApp).toMatch(/\benable_binding_cookie\s*=\s*true\b/);
+    expect(adminApp).toMatch(/\bhttp_only_cookie_attribute\s*=\s*true\b/);
+    expect(adminApp).toMatch(/\bsame_site_cookie_attribute\s*=\s*"lax"/);
+
+    const policiesMatch = /\bpolicies\s*=\s*\[/.exec(adminApp);
+    expect(policiesMatch).not.toBeNull();
+    if (policiesMatch !== null && policiesMatch.index !== undefined) {
+      const openBracket = policiesMatch.index + policiesMatch[0].length - 1;
+      let depth = 0;
+      let inString = false;
+      let closeBracket = -1;
+      for (let i = openBracket; i < adminApp.length; i += 1) {
+        const ch = adminApp[i];
+        if (inString) {
+          if (ch === "\\") {
+            i += 1;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "[") {
+          depth += 1;
+        } else if (ch === "]") {
+          depth -= 1;
+          if (depth === 0) {
+            closeBracket = i;
+            break;
+          }
+        }
+      }
+      expect(closeBracket).toBeGreaterThan(openBracket);
+      const policiesBlock = adminApp.slice(openBracket + 1, closeBracket);
+      expect(policiesBlock).toMatch(/\bdecision\s*=\s*"allow"/);
+      expect(policiesBlock).toMatch(/\bprecedence\s*=\s*1\b/);
+      expect(policiesBlock).toContain("var.admin_allowed_emails");
+      expect(policiesBlock).toContain("var.admin_allowed_email_domains");
+    }
+
+    const preconditionMatch = /\bprecondition\s*\{/.exec(adminApp);
+    expect(preconditionMatch).not.toBeNull();
+    if (preconditionMatch !== null && preconditionMatch.index !== undefined) {
+      const openBrace = preconditionMatch.index + preconditionMatch[0].length - 1;
+      const closeBrace = findMatchingBrace(adminApp, openBrace);
+      const preconditionBlock = adminApp.slice(openBrace + 1, closeBrace);
+      expect(preconditionBlock).toMatch(
+        /\bcondition\s*=\s*length\(var\.admin_allowed_emails\)\s*\+\s*length\(var\.admin_allowed_email_domains\)\s*>\s*0/,
+      );
+    }
+  });
 });
