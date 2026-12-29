@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python 3 stdlib PEP 427 wheel builder for wfg, waitforgit, and wait-for-git."""
+"""Pure Python 3 stdlib PEP 427 wheel builder for wfg and waitforgit (exposing wfg, waitforgit, and wait-for-git)."""
 
 from __future__ import annotations
 

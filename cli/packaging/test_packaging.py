@@ -302,7 +302,7 @@ class PackagingTest(unittest.TestCase):
 
     def test_npm_root_packages_and_execution(self) -> None:
         self.assertEqual(self.names_cfg["npm_packages"], ["wait-for-git"])
-        self.assertEqual(self.names_cfg["pypi_packages"], ["wfg", "waitforgit", "wait-for-git"])
+        self.assertEqual(self.names_cfg["pypi_packages"], ["wfg", "waitforgit"])
         self.assertEqual(self.names_cfg["aliases"], ["wfg", "waitforgit", "wait-for-git"])
 
         host_os, host_cpu = detect_host_node_platform()
@@ -939,9 +939,19 @@ class PackagingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_npm.get_platform_packages(bad_cfg)
 
-    def test_release_workflow_pypi_three_environment_oidc_matrix(self) -> None:
+    def test_release_workflow_pypi_oidc_matrix(self) -> None:
         workflow_path = REPO_ROOT / ".github" / "workflows" / "cli-release.yml"
         workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        build_match = re.search(
+            r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+            workflow_text,
+        )
+        self.assertIsNotNone(build_match, "build job missing from cli-release.yml")
+        self.assertIn(
+            "Build PyPI alias wheels (wfg, waitforgit)",
+            build_match.group(1),
+        )
 
         match = re.search(
             r"(?ms)^  publish-pypi:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
@@ -963,12 +973,12 @@ class PackagingTest(unittest.TestCase):
             r'- pkg:\s*(\S+)\n\s+wheel_glob:\s*"([^"]+)"\n\s+environment:\s*(\S+)',
             job_block,
         )
+        self.assertEqual([pkg for pkg, _, _ in entries], self.names_cfg["pypi_packages"])
         self.assertEqual(
             entries,
             [
                 ("wfg", "wfg-*.whl", "pypi"),
                 ("waitforgit", "waitforgit-*.whl", "pypi-waitforgit"),
-                ("wait-for-git", "wait_for_git-*.whl", "pypi-wait-for-git"),
             ],
         )
 
