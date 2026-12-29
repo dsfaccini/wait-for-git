@@ -6,9 +6,11 @@ Get started with `wait-for-git` (`wfg`) in two commands.
 
 ```bash
 uv tool install wfg
+# or via npm:
+npm install -g wait-for-git
 ```
 
-The CLI is also published as `waitforgit` and `wait-for-git` on PyPI and npm.
+PyPI publishes `wfg`, `waitforgit`, and `wait-for-git`; npm publishes `wait-for-git`. Both install the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
 
 ## 2. Run `wfg setup`
 

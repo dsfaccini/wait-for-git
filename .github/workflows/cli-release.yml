@@ -143,7 +143,7 @@ jobs:
             --os "${NPM_OS}" \
             --cpu "${NPM_CPU}" \
             --out-dir "dist/npm-platform-${MATRIX_LABEL}"
-      - name: Build npm root launcher tarballs (wfg, waitforgit, wait-for-git)
+      - name: Build npm root launcher tarball (wait-for-git, exposing wfg, waitforgit, and wait-for-git)
         if: matrix.label == 'linux-x64'
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -266,7 +266,7 @@ jobs:
               sys.exit(1)
           print(f"Verified npm {raw} >= 11.5.1")
           PY
-      - name: Publish platform binaries first, then root launchers with provenance
+      - name: Publish platform binaries first, then root launcher with provenance
         shell: bash
         run: |
           set -euo pipefail
@@ -289,8 +289,6 @@ jobs:
             "wait-for-git-darwin-arm64"
           )
           expected_root_pkgs=(
-            "wfg"
-            "waitforgit"
             "wait-for-git"
           )
 
