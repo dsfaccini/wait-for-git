@@ -114,8 +114,13 @@
         <li>
           Enforces RSA modulus &gt;= 3072 bits
           (<code>RS256</code>/<code>RS384</code>/<code>RS512</code>) and accepts
-          <code>ES384</code> (P-384) by default; legacy <code>ES256</code> (P-256) is disabled by
-          default and requires explicit opt-in (<code>allowLegacyEs256: true</code>).
+          <code>ES384</code> (P-384) by default in <code>verifyCloudflareAccessJwt</code> (legacy
+          <code>ES256</code> / P-256 requires explicit <code>allowLegacyEs256: true</code>).
+          Because Cloudflare Zero Trust's managed <code>/cdn-cgi/access/certs</code> JWKS signs
+          <code>Cf-Access-Jwt-Assertion</code> with 2048-bit <code>RS256</code> keys,
+          <code>wfg-admin</code> sets <code>minRsaModulusBits</code> to <code>2048</code> by
+          default (overridable via <code>ACCESS_MIN_RSA_MODULUS_BITS</code>, such as
+          <code>"3072"</code>, while always rejecting keys below <code>2048</code> bits).
         </li>
         <li>
           Refreshes the HTTPS JWKS cache with cooldown throttling and single-flight deduplication on

@@ -54,6 +54,36 @@ function toPublicEcJwk(raw: JsonWebKey, kid: string): AccessJwk {
   };
 }
 
+function toPublicRsaJwk(raw: JsonWebKey, kid: string): AccessJwk {
+  if (raw.kty !== "RSA" || raw.n === undefined || raw.e === undefined) {
+    throw new Error("Expected RSA public JWK");
+  }
+  return {
+    kty: "RSA",
+    kid,
+    use: "sig",
+    alg: "RS256",
+    n: raw.n,
+    e: raw.e,
+  };
+}
+
+async function signRs256Jwt(
+  privateKey: CryptoKey,
+  kid: string,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const headerSegment = encodeJsonBase64Url({ alg: "RS256", kid, typ: "JWT" });
+  const payloadSegment = encodeJsonBase64Url(payload);
+  const input = utf8ToBytes(`${headerSegment}.${payloadSegment}`);
+  const signature = await crypto.subtle.sign(
+    { name: "RSASSA-PKCS1-v1_5" },
+    privateKey,
+    input,
+  );
+  return `${headerSegment}.${payloadSegment}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
 describe("admin Worker fetch handler", () => {
   let privateKey: CryptoKey;
   let jwks: AccessJwks;
@@ -249,5 +279,74 @@ describe("admin Worker fetch handler", () => {
     const queryOnlyRes = await handler(queryOnlyReq, validEnv);
     expect(queryOnlyRes.status).toBe(404);
     expect(queryOnlyRes.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("accepts 2048-bit RS256 Cloudflare Access JWKS by default and enforces ACCESS_MIN_RSA_MODULUS_BITS overrides", async () => {
+    const rsa2048Pair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: { name: "SHA-256" },
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const rsa2048Kid = "cf-access-rsa2048-kid";
+    const rsa2048Jwk = toPublicRsaJwk(
+      await crypto.subtle.exportKey("jwk", rsa2048Pair.publicKey),
+      rsa2048Kid,
+    );
+    const handler = createAdminFetch({
+      jwks: { keys: [rsa2048Jwk] },
+      nowSec: () => NOW_SEC,
+    });
+    const rsa2048Token = await signRs256Jwt(rsa2048Pair.privateKey, rsa2048Kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+      email: "operator@example.com",
+      sub: "user-rsa-2048",
+    });
+
+    const defaultRes = await handler(
+      new Request("https://admin.waitforgit.dev/v1/admin/session", {
+        headers: { [CF_ACCESS_JWT_HEADER]: rsa2048Token },
+      }),
+      validEnv,
+    );
+    expect(defaultRes.status).toBe(200);
+    expect(defaultRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(await defaultRes.json()).toEqual({
+      ok: true,
+      email: "operator@example.com",
+      sub: "user-rsa-2048",
+      aud: TEST_AUDIENCE,
+    });
+
+    const strict3072Res = await handler(
+      new Request("https://admin.waitforgit.dev/v1/admin/session", {
+        headers: { [CF_ACCESS_JWT_HEADER]: rsa2048Token },
+      }),
+      { ...validEnv, ACCESS_MIN_RSA_MODULUS_BITS: "3072" },
+    );
+    expect(strict3072Res.status).toBe(403);
+    expect(strict3072Res.headers.get("Cache-Control")).toBe("no-store");
+    expect(await strict3072Res.json()).toEqual({
+      error: "access_denied",
+      reason: "weak_rsa_key",
+    });
+
+    for (const badMinBits of ["1024", "2047", "02048", "0", "-2048", "abc", "16385", "32768"]) {
+      const badEnvRes = await handler(
+        new Request("https://admin.waitforgit.dev/healthz", {
+          headers: { [CF_ACCESS_JWT_HEADER]: rsa2048Token },
+        }),
+        { ...validEnv, ACCESS_MIN_RSA_MODULUS_BITS: badMinBits },
+      );
+      expect(badEnvRes.status).toBe(503);
+      expect(badEnvRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(await badEnvRes.json()).toEqual({ error: "admin_access_not_configured" });
+    }
   });
 });

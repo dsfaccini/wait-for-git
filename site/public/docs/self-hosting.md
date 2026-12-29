@@ -46,6 +46,7 @@ Configure these secrets and environment variables on your self-hosted Workers de
 - `GITHUB_API_BASE_URL` — Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
 - `ACCESS_AUD` — Cloudflare Access application audience tag bound to `wfg-admin`.
 - `ACCESS_TEAM_DOMAIN` — Cloudflare Zero Trust team domain bound to `wfg-admin`.
+- `ACCESS_MIN_RSA_MODULUS_BITS` — Optional minimum RSA modulus bit length enforced by `wfg-admin` on Cloudflare Access JWKS keys (default `2048` to match Cloudflare Zero Trust's managed `/cdn-cgi/access/certs` `RS256` keys; set `"3072"` when using >= 3072-bit RSA signing keys).
 
 Set Gateway secrets using the workspace Wrangler dependency:
 
