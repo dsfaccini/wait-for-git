@@ -6,6 +6,7 @@
 
 ```bash
 uv tool install wfg
+# or: npm install -g wait-for-git
 wfg setup
 ```
 

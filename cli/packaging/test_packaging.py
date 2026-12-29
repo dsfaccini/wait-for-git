@@ -301,6 +301,10 @@ class PackagingTest(unittest.TestCase):
                 )
 
     def test_npm_root_packages_and_execution(self) -> None:
+        self.assertEqual(self.names_cfg["npm_packages"], ["wait-for-git"])
+        self.assertEqual(self.names_cfg["pypi_packages"], ["wfg", "waitforgit", "wait-for-git"])
+        self.assertEqual(self.names_cfg["aliases"], ["wfg", "waitforgit", "wait-for-git"])
+
         host_os, host_cpu = detect_host_node_platform()
         host_key = f"{host_os}-{host_cpu}"
         self.assertIn(host_key, self.platform_packages)
@@ -381,40 +385,54 @@ class PackagingTest(unittest.TestCase):
                         self.assertEqual(member.mtime, build_npm.DETERMINISTIC_MTIME)
 
                 extracted_root = safe_extract_tgz(tgz_path, node_modules / pkg_name)
-                bin_link = dot_bin / pkg_name
-                bin_link.symlink_to(pathlib.Path("..") / pkg_name / "bin" / "launcher.cjs")
-
-                # Execute directly via shebang (no node prefix) and via node.
-                for cmd in (
-                    [str(bin_link), "--version"],
-                    ["node", str(extracted_root / "bin" / "launcher.cjs"), "--version"],
-                    ["node", str(bin_link), "--version"],
-                ):
-                    ver_res = subprocess.run(cmd, check=True, capture_output=True, text=True)
-                    self.assertIn(f"wfg {self.version}", ver_res.stdout)
-
-                skill_res = subprocess.run(
-                    [str(bin_link), "skill"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                self.assertEqual(
+                    set(pkg_json["bin"].keys()),
+                    {"wfg", "waitforgit", "wait-for-git"},
                 )
-                self.assertIn("name: wfg", skill_res.stdout)
+                for alias, rel_bin in pkg_json["bin"].items():
+                    bin_link = dot_bin / str(alias)
+                    bin_link.symlink_to(pathlib.Path("..") / pkg_name / str(rel_bin))
 
-                docs_res = subprocess.run(
-                    [str(bin_link), "docs", "exit-codes"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertIn("https://waitforgit.dev/docs/cli/#exit-codes", docs_res.stdout)
+                    # Execute directly via shebang (no node prefix) and via node.
+                    for cmd in (
+                        [str(bin_link), "--version"],
+                        ["node", str(extracted_root / str(rel_bin)), "--version"],
+                        ["node", str(bin_link), "--version"],
+                    ):
+                        ver_res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+                        self.assertIn(f"wfg {self.version}", ver_res.stdout)
 
-                invalid_res = subprocess.run(
-                    [str(bin_link), "--definitely-invalid-flag"],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(invalid_res.returncode, 2)
+                    skill_res = subprocess.run(
+                        [str(bin_link), "skill"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertIn("name: wfg", skill_res.stdout)
+
+                    docs_res = subprocess.run(
+                        [str(bin_link), "docs", "exit-codes"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertIn("https://waitforgit.dev/docs/cli/#exit-codes", docs_res.stdout)
+
+                    update_res = subprocess.run(
+                        [str(bin_link), "update"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertIn("npm install -g wait-for-git", update_res.stdout)
+                    self.assertNotIn("npm install -g wfg", update_res.stdout)
+
+                    invalid_res = subprocess.run(
+                        [str(bin_link), "--definitely-invalid-flag"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(invalid_res.returncode, 2)
 
     def test_npm_launcher_signal_forwarding_and_propagation(self) -> None:
         host_os, host_cpu = detect_host_node_platform()
@@ -423,7 +441,7 @@ class PackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             _, root_tgz = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -432,7 +450,7 @@ class PackagingTest(unittest.TestCase):
                 out_dir=tmp_path / "npm-root",
             )
             node_modules = tmp_path / "install" / "node_modules"
-            installed_root = safe_extract_tgz(root_tgz, node_modules / "wfg")
+            installed_root = safe_extract_tgz(root_tgz, node_modules / "wait-for-git")
             launcher_bin = installed_root / "bin" / "launcher.cjs"
 
             # Case 1: SIGINT forwarded cleanly to child stub.
@@ -496,7 +514,7 @@ class PackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             _, root_tgz = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -506,7 +524,7 @@ class PackagingTest(unittest.TestCase):
             )
 
             # Layout 1: nested <pkgRoot>/node_modules/<platform>
-            nested_root = safe_extract_tgz(root_tgz, tmp_path / "layout-nested" / "node_modules" / "wfg")
+            nested_root = safe_extract_tgz(root_tgz, tmp_path / "layout-nested" / "node_modules" / "wait-for-git")
             write_stub_platform_package(
                 nested_root / "node_modules" / host_pkg_name,
                 host_pkg_name,
@@ -517,11 +535,11 @@ class PackagingTest(unittest.TestCase):
             self.assertEqual(r1.returncode, 0)
             self.assertEqual(r1.stdout.strip(), "LAYOUT_OK")
 
-            # Layout 2: hoisted nested <proj>/node_modules/some-dep/node_modules/wfg
+            # Layout 2: hoisted nested <proj>/node_modules/some-dep/node_modules/wait-for-git
             proj2 = tmp_path / "layout-hoisted"
             hoisted_root = safe_extract_tgz(
                 root_tgz,
-                proj2 / "node_modules" / "some-dep" / "node_modules" / "wfg",
+                proj2 / "node_modules" / "some-dep" / "node_modules" / "wait-for-git",
             )
             write_stub_platform_package(
                 proj2 / "node_modules" / host_pkg_name,
@@ -533,11 +551,11 @@ class PackagingTest(unittest.TestCase):
             self.assertEqual(r2.returncode, 0)
             self.assertEqual(r2.stdout.strip(), "LAYOUT_OK")
 
-            # Layout 3: scoped hoisted nested <proj>/node_modules/@scope/dep/node_modules/wfg
+            # Layout 3: scoped hoisted nested <proj>/node_modules/@scope/dep/node_modules/wait-for-git
             proj3 = tmp_path / "layout-scoped"
             scoped_root = safe_extract_tgz(
                 root_tgz,
-                proj3 / "node_modules" / "@scope" / "dep" / "node_modules" / "wfg",
+                proj3 / "node_modules" / "@scope" / "dep" / "node_modules" / "wait-for-git",
             )
             write_stub_platform_package(
                 proj3 / "node_modules" / host_pkg_name,
@@ -549,19 +567,19 @@ class PackagingTest(unittest.TestCase):
             self.assertEqual(r3.returncode, 0)
             self.assertEqual(r3.stdout.strip(), "LAYOUT_OK")
 
-            # Layout 4: pnpm-style symlinked .pnpm/wfg@0.1.0/node_modules/wfg + sibling symlink
+            # Layout 4: pnpm-style symlinked .pnpm/wait-for-git@0.1.0/node_modules/wait-for-git + sibling symlink
             proj4 = tmp_path / "layout-pnpm"
-            pnpm_nm = proj4 / "node_modules" / ".pnpm" / f"wfg@{self.version}" / "node_modules"
-            real_wfg = safe_extract_tgz(root_tgz, pnpm_nm / "wfg")
+            pnpm_nm = proj4 / "node_modules" / ".pnpm" / f"wait-for-git@{self.version}" / "node_modules"
+            real_root = safe_extract_tgz(root_tgz, pnpm_nm / "wait-for-git")
             real_plat_store = proj4 / "node_modules" / ".pnpm" / f"{host_pkg_name}@{self.version}" / "node_modules" / host_pkg_name
             write_stub_platform_package(real_plat_store, host_pkg_name, self.version, ok_stub)
             (pnpm_nm / host_pkg_name).symlink_to(real_plat_store)
             consumer_bin = proj4 / "node_modules" / ".bin"
             consumer_bin.mkdir(parents=True, exist_ok=True)
-            consumer_wfg_link = proj4 / "node_modules" / "wfg"
-            consumer_wfg_link.symlink_to(real_wfg)
+            consumer_root_link = proj4 / "node_modules" / "wait-for-git"
+            consumer_root_link.symlink_to(real_root)
             pnpm_link = consumer_bin / "wfg"
-            pnpm_link.symlink_to(pathlib.Path("..") / "wfg" / "bin" / "launcher.cjs")
+            pnpm_link.symlink_to(pathlib.Path("..") / "wait-for-git" / "bin" / "launcher.cjs")
             r4 = subprocess.run([str(pnpm_link)], capture_output=True, text=True)
             self.assertEqual(r4.returncode, 0)
             self.assertEqual(r4.stdout.strip(), "LAYOUT_OK")
@@ -570,7 +588,7 @@ class PackagingTest(unittest.TestCase):
             isolated_base = tmp_path / "ancestor-attack"
             isolated_root = safe_extract_tgz(
                 root_tgz,
-                isolated_base / "isolated" / "node_modules" / "wfg",
+                isolated_base / "isolated" / "node_modules" / "wait-for-git",
             )
             write_stub_platform_package(
                 isolated_base / "node_modules" / host_pkg_name,
@@ -597,7 +615,7 @@ class PackagingTest(unittest.TestCase):
             tmp_path = pathlib.Path(tmp)
             root_out = tmp_path / "npm-root"
             _, root_tgz = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -605,7 +623,7 @@ class PackagingTest(unittest.TestCase):
                 notice_bytes=self.notice_bytes,
                 out_dir=root_out,
             )
-            isolated_root = safe_extract_tgz(root_tgz, tmp_path / "isolated" / "node_modules" / "wfg")
+            isolated_root = safe_extract_tgz(root_tgz, tmp_path / "isolated" / "node_modules" / "wait-for-git")
 
             attacker_dir = tmp_path / "attacker"
             write_stub_platform_package(
@@ -637,6 +655,7 @@ class PackagingTest(unittest.TestCase):
             self.assertNotIn("HIJACKED", res.stdout + res.stderr)
             self.assertIn(host_pkg_name, res.stderr)
             self.assertIn("--omit=optional", res.stderr)
+            self.assertIn("npm install -g wait-for-git", res.stderr)
 
     def test_npm_launcher_negative_paths(self) -> None:
         host_os, host_cpu = detect_host_node_platform()
@@ -645,7 +664,7 @@ class PackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             _, root_tgz = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -654,7 +673,7 @@ class PackagingTest(unittest.TestCase):
                 out_dir=tmp_path / "npm-root",
             )
             node_modules = tmp_path / "install" / "node_modules"
-            installed_root = safe_extract_tgz(root_tgz, node_modules / "wfg")
+            installed_root = safe_extract_tgz(root_tgz, node_modules / "wait-for-git")
             launcher_bin = installed_root / "bin" / "launcher.cjs"
             plat_dir = node_modules / host_pkg_name
             plat_bin = plat_dir / "bin"
@@ -671,6 +690,7 @@ class PackagingTest(unittest.TestCase):
             self.assertEqual(mismatch.returncode, 1)
             self.assertEqual(mismatch.stdout, "")
             self.assertIn("version mismatch", mismatch.stderr)
+            self.assertIn("npm install -g wait-for-git", mismatch.stderr)
 
             # Wrong platformPkgJson.name.
             (plat_dir / "package.json").write_text(
@@ -731,7 +751,7 @@ class PackagingTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (installed_root / "package.json").write_text(
-                json.dumps({"name": "wfg", "version": ""}),
+                json.dumps({"name": "wait-for-git", "version": ""}),
                 encoding="utf-8",
             )
             empty_ver = subprocess.run([str(launcher_bin), "--version"], capture_output=True, text=True)
@@ -865,7 +885,7 @@ class PackagingTest(unittest.TestCase):
             )
 
             _, r1 = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -874,7 +894,7 @@ class PackagingTest(unittest.TestCase):
                 out_dir=pathlib.Path(tmp1),
             )
             _, r2 = build_npm.build_root_package(
-                pkg_name="wfg",
+                pkg_name="wait-for-git",
                 version=self.version,
                 launcher_path=self.launcher,
                 names_cfg=self.names_cfg,
@@ -951,6 +971,39 @@ class PackagingTest(unittest.TestCase):
                 ("wait-for-git", "wait_for_git-*.whl", "pypi-wait-for-git"),
             ],
         )
+
+    def test_release_workflow_npm_canonical_root_package(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "cli-release.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        build_match = re.search(
+            r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+            workflow_text,
+        )
+        self.assertIsNotNone(build_match, "build job missing from cli-release.yml")
+        self.assertIn(
+            "Build npm root launcher tarball (wait-for-git, exposing wfg, waitforgit, and wait-for-git)",
+            build_match.group(1),
+        )
+
+        publish_match = re.search(
+            r"(?ms)^  publish-npm:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+            workflow_text,
+        )
+        self.assertIsNotNone(publish_match, "publish-npm job missing from cli-release.yml")
+        job_block = publish_match.group(1)
+
+        root_match = re.search(r"expected_root_pkgs=\((.*?)\)", job_block, flags=re.DOTALL)
+        self.assertIsNotNone(root_match, "expected_root_pkgs missing from publish-npm")
+        root_pkgs = re.findall(r'"([^"]+)"', root_match.group(1))
+        self.assertEqual(root_pkgs, self.names_cfg["npm_packages"])
+        self.assertEqual(root_pkgs, ["wait-for-git"])
+
+        platform_match = re.search(r"expected_platform_pkgs=\((.*?)\)", job_block, flags=re.DOTALL)
+        self.assertIsNotNone(platform_match, "expected_platform_pkgs missing from publish-npm")
+        platform_pkgs = re.findall(r'"([^"]+)"', platform_match.group(1))
+        expected_platform_names = [entry["name"] for entry in self.platform_packages.values()]
+        self.assertEqual(platform_pkgs, expected_platform_names)
 
 
 if __name__ == "__main__":

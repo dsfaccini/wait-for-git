@@ -4,7 +4,7 @@
 
 ## Quickstart
 
-- Install: `uv tool install wfg`
+- Install: `uv tool install wfg` (or `npm install -g wait-for-git`)
 - Authenticate and configure: `wfg setup`
 - One-Shot Wait: `wfg pr 42 ready` or `wfg run 12345`
 - Continuous Watch: `wfg watch --repo owner/name --window 5m`

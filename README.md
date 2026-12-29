@@ -13,10 +13,13 @@ AI coding agents and CI automations burn millions of GitHub REST and GraphQL cal
 
 ```bash
 uv tool install wfg
+# or via npm:
+npm install -g wait-for-git
+
 wfg setup
 ```
 
-Also published as `waitforgit` and `wait-for-git` on PyPI and npm.
+PyPI publishes `wfg`, `waitforgit`, and `wait-for-git`; npm publishes `wait-for-git` (with `wait-for-git-{linux,darwin}-{x64,arm64}` platform binaries). Every package installs the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
 
 ## Local Playground
 

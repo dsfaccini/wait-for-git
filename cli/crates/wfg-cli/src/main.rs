@@ -1483,7 +1483,7 @@ fn main() -> ProcessExitCode {
         },
         Command::Update => {
             println!(
-                "wfg {} — upgrade with `uv tool upgrade wfg`, `pip install -U wfg`, or `npm install -g wfg`",
+                "wfg {} — upgrade with `uv tool upgrade wfg`, `pip install -U wfg`, or `npm install -g wait-for-git`",
                 env!("CARGO_PKG_VERSION")
             );
             ProcessExitCode::from(ExitCode::Match.as_u8())

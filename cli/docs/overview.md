@@ -34,7 +34,7 @@ Canonical online documentation: https://waitforgit.dev/docs/
 - `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon (`start` runs in the foreground).
 - `wfg skill [--install] [--json]` — print or install the embedded `SKILL.md` offline.
 - `wfg doctor [--json]` — verify credential permissions, `scro` detection, installed skill drift, and Local Multiplexer health.
-- `wfg update` — print installed version and upgrade instructions (`uv tool upgrade wfg`, `pip install -U wfg`, `npm install -g wfg`).
+- `wfg update` — print installed version and upgrade instructions (`uv tool upgrade wfg`, `pip install -U wfg`, `npm install -g wait-for-git`).
 - `wfg uninstall [--purge]` — stop the Local Multiplexer, remove non-symlink skill files, and remove config/credentials when `--purge` is passed.
 
 ## Quiet Stdout Contract

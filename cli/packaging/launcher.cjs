@@ -6,6 +6,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const NPM_ROOT_PACKAGE = "wait-for-git";
+
 const PLATFORM_PACKAGES = Object.assign(Object.create(null), {
   "linux-x64": "wait-for-git-linux-x64",
   "linux-arm64": "wait-for-git-linux-arm64",
@@ -111,7 +113,7 @@ if (platformPkgJsonPath === null) {
   fail(
     `${command}: optional dependency ${platformPackage} is not installed. ` +
       `npm skips optional dependencies when --no-optional or --omit=optional is set. ` +
-      `Reinstall ${command} without omitting optional dependencies (for example: npm install -g ${command}).`,
+      `Reinstall ${NPM_ROOT_PACKAGE} without omitting optional dependencies (for example: npm install -g ${NPM_ROOT_PACKAGE}).`,
   );
 }
 
@@ -140,7 +142,7 @@ if (
   platformPkgJson.version !== launcherPkgJson.version
 ) {
   fail(
-    `${command}: version mismatch between ${command} (${String(launcherPkgJson.version)}) and ${platformPackage} (${String(platformPkgJson.version)}). Reinstall ${command} so both packages match.`,
+    `${command}: version mismatch between ${command} (${String(launcherPkgJson.version)}) and ${platformPackage} (${String(platformPkgJson.version)}). Reinstall ${NPM_ROOT_PACKAGE} (for example: npm install -g ${NPM_ROOT_PACKAGE}) so both packages match.`,
   );
 }
 
