@@ -19,7 +19,7 @@ npm install -g wait-for-git
 wfg setup
 ```
 
-PyPI publishes `wfg`, `waitforgit`, and `wait-for-git`; npm publishes `wait-for-git` (with `wait-for-git-{linux,darwin}-{x64,arm64}` platform binaries). Every package installs the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
+PyPI publishes `wfg` and `waitforgit`; npm publishes `wait-for-git` (with `wait-for-git-{linux,darwin}-{x64,arm64}` platform binaries). Every package installs the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
 
 ## Local Playground
 

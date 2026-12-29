@@ -1,7 +1,7 @@
 {
   "primary_command": "wfg",
   "aliases": ["wfg", "waitforgit", "wait-for-git"],
-  "pypi_packages": ["wfg", "waitforgit", "wait-for-git"],
+  "pypi_packages": ["wfg", "waitforgit"],
   "npm_packages": ["wait-for-git"],
   "npm_platform_packages": {
     "linux-x64": {

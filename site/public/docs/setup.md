@@ -10,7 +10,7 @@ uv tool install wfg
 npm install -g wait-for-git
 ```
 
-PyPI publishes `wfg`, `waitforgit`, and `wait-for-git`; npm publishes `wait-for-git`. Both install the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
+PyPI publishes `wfg` and `waitforgit`; npm publishes `wait-for-git`. Every package installs the `wfg`, `waitforgit`, and `wait-for-git` CLI commands.
 
 ## 2. Run `wfg setup`
 
