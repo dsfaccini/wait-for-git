@@ -511,18 +511,54 @@ export class SqlMachineKeyStore implements MachineKeyStore {
       id,
     );
   }
+
+  public countActiveOwners(): number {
+    const rows = this.sql.exec(
+      "SELECT COUNT(DISTINCT owner_user_id) AS OWNER_COUNT FROM cp_machine_keys WHERE revoked = 0 AND revoked_at IS NULL",
+    );
+    return readNumber(rows[0], "OWNER_COUNT") ?? 0;
+  }
+}
+
+export const DEFAULT_MAX_ACTIVE_OAUTH_CHALLENGES = 1000;
+
+export class OAuthChallengeLimitError extends Error {
+  public readonly code: "oauth_challenge_limit_exceeded" = "oauth_challenge_limit_exceeded";
+
+  public constructor(limit: number) {
+    super(`Active OAuth challenge limit of ${String(limit)} reached`);
+    this.name = "OAuthChallengeLimitError";
+  }
+}
+
+export function isOAuthChallengeLimitError(error: unknown): error is OAuthChallengeLimitError {
+  if (error instanceof OAuthChallengeLimitError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "oauth_challenge_limit_exceeded"
+  );
+}
+
+export interface SqlOAuthChallengeStoreOptions {
+  readonly maxActiveChallenges?: number;
 }
 
 function parseOAuthChallengeRow(row: SqlRow | undefined): OAuthLoginChallenge | null {
   if (row === undefined) {
     return null;
   }
+  const returnOrigin = readNullableString(row, "return_origin");
   const candidate = {
     state: readString(row, "state"),
     codeVerifier: readString(row, "code_verifier"),
     codeChallenge: readString(row, "code_challenge"),
     createdAtMs: readNumber(row, "created_at_ms"),
     expiresAtMs: readNumber(row, "expires_at_ms"),
+    ...(returnOrigin !== null && returnOrigin.length > 0 ? { returnOrigin } : {}),
   };
   const parsed = OAuthLoginChallengeSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
@@ -530,12 +566,26 @@ function parseOAuthChallengeRow(row: SqlRow | undefined): OAuthLoginChallenge | 
 
 export class SqlOAuthChallengeStore implements OAuthChallengeStore {
   private readonly sql: SqlStorageAdapter;
+  private readonly maxActiveChallenges: number;
 
-  public constructor(sql: SqlStorageAdapter) {
+  public constructor(
+    sql: SqlStorageAdapter,
+    options: SqlOAuthChallengeStoreOptions = {},
+  ) {
+    const maxActive = options.maxActiveChallenges ?? DEFAULT_MAX_ACTIVE_OAUTH_CHALLENGES;
+    if (!Number.isSafeInteger(maxActive) || maxActive <= 0) {
+      throw new Error("maxActiveChallenges must be a positive safe integer");
+    }
     this.sql = sql;
+    this.maxActiveChallenges = maxActive;
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS cp_oauth_challenges (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, code_verifier TEXT NOT NULL, code_challenge TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS cp_oauth_challenges (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, code_verifier TEXT NOT NULL, code_challenge TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, return_origin TEXT)",
     );
+    try {
+      this.sql.exec("ALTER TABLE cp_oauth_challenges ADD COLUMN return_origin TEXT");
+    } catch {
+      // Column already exists on migrated Durable Objects.
+    }
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_cp_oauth_challenges_expires ON cp_oauth_challenges (expires_at_ms)",
     );
@@ -550,18 +600,32 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
       throw new Error("OAuth sessionId must be between 1 and 256 characters");
     }
     const validated = OAuthLoginChallengeSchema.parse(challenge);
+    const effectiveNowMs =
+      nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : validated.createdAtMs;
     runInTx(this.sql, () => {
-      if (nowMs !== undefined && Number.isFinite(nowMs)) {
-        this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", nowMs);
+      this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", effectiveNowMs);
+      const existing = this.sql.exec(
+        "SELECT session_id FROM cp_oauth_challenges WHERE session_id = ?",
+        sessionId,
+      );
+      if (existing.length === 0) {
+        const countRows = this.sql.exec(
+          "SELECT COUNT(*) AS ACTIVE_COUNT FROM cp_oauth_challenges",
+        );
+        const activeCount = readNumber(countRows[0], "ACTIVE_COUNT") ?? 0;
+        if (activeCount >= this.maxActiveChallenges) {
+          throw new OAuthChallengeLimitError(this.maxActiveChallenges);
+        }
       }
       this.sql.exec(
-        "INSERT INTO cp_oauth_challenges (session_id, state, code_verifier, code_challenge, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, code_verifier = excluded.code_verifier, code_challenge = excluded.code_challenge, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms",
+        "INSERT INTO cp_oauth_challenges (session_id, state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, code_verifier = excluded.code_verifier, code_challenge = excluded.code_challenge, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms, return_origin = excluded.return_origin",
         sessionId,
         validated.state,
         validated.codeVerifier,
         validated.codeChallenge,
         validated.createdAtMs,
         validated.expiresAtMs,
+        validated.returnOrigin ?? null,
       );
     });
   }
@@ -573,7 +637,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
     return runInTx(this.sql, () => {
       this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", nowMs);
       const rows = this.sql.exec(
-        "SELECT state, code_verifier, code_challenge, created_at_ms, expires_at_ms FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ?",
+        "SELECT state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ?",
         sessionId,
         nowMs,
       );
@@ -588,7 +652,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
     return runInTx(this.sql, () => {
       this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", nowMs);
       const rows = this.sql.exec(
-        "DELETE FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ? RETURNING state, code_verifier, code_challenge, created_at_ms, expires_at_ms",
+        "DELETE FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ? RETURNING state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin",
         sessionId,
         nowMs,
       );
@@ -1539,6 +1603,25 @@ export class SqlRateBudgetStore {
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_cp_rate_counters_expires ON cp_rate_counters (expires_at_ms)",
     );
+  }
+
+  public readCount(
+    bucketKey: string,
+    windowKind: RateBudgetWindowKind,
+    nowMs: number = Date.now(),
+  ): number {
+    const trimmedKey = bucketKey.trim();
+    if (trimmedKey.length === 0 || trimmedKey.length > 256) {
+      throw new Error("Rate budget bucketKey must be between 1 and 256 characters");
+    }
+    const effectiveNowMs = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : Date.now();
+    const { windowId } = computeUtcWindow(windowKind, effectiveNowMs);
+    const rows = this.sql.exec(
+      "SELECT count FROM cp_rate_counters WHERE bucket_key = ? AND window_id = ?",
+      trimmedKey,
+      windowId,
+    );
+    return readNumber(rows[0], "count") ?? 0;
   }
 
   public peek(

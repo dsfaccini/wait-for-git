@@ -34,6 +34,7 @@ export type {
 
 export {
   AuthExchangeRequestSchema,
+  DEFAULT_GITHUB_OAUTH_BASE_URL,
   DEFAULT_OAUTH_CHALLENGE_TTL_MS,
   GitHubInstallationReposResponseSchema,
   GitHubInstallationsResponseSchema,
@@ -46,6 +47,8 @@ export {
   computeS256CodeChallenge,
   createOAuthLoginChallenge,
   handleAuthExchange,
+  mintMachineKeyFromGitHubToken,
+  validateAndNormalizeGitHubBaseUrl,
   verifyOAuthCallback,
   verifyPkceVerifier,
 } from "./device-flow.js";
@@ -59,7 +62,11 @@ export type {
   GitHubInstallationsResponse,
   GitHubUser,
   HandleAuthExchangeDeps,
+  MintMachineKeyFromGitHubTokenInput,
+  MintMachineKeyFromGitHubTokenResult,
+  MintedMachineKeySummary,
   OAuthLoginChallenge,
+  RepoInstallationMapping,
   VerifyOAuthCallbackInput,
   VerifyOAuthCallbackResult,
   VerifyPkceVerifierInput,
@@ -113,6 +120,11 @@ export {
   DEFAULT_GITHUB_REST_TIMEOUT_MS,
   MAX_GITHUB_REST_TIMEOUT_MS,
   createGitHubRestAuthClient,
+  exchangeGitHubOAuthCode,
 } from "./github-rest.js";
 
-export type { GitHubRestAuthClientOptions } from "./github-rest.js";
+export type {
+  ExchangeGitHubOAuthCodeInput,
+  ExchangeGitHubOAuthCodeResult,
+  GitHubRestAuthClientOptions,
+} from "./github-rest.js";

@@ -97,6 +97,12 @@ resource "cloudflare_workers_script" "admin" {
       name = "ACCESS_TEAM_DOMAIN"
       type = "plain_text"
       text = var.access_team_domain
+    },
+    {
+      name        = "CONTROL_PLANE"
+      type        = "durable_object_namespace"
+      class_name  = "ControlPlaneDO"
+      script_name = cloudflare_workers_script.gateway.script_name
     }
   ]
 }

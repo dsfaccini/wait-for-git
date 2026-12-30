@@ -5,19 +5,27 @@ import {
 } from "@wfg/protocol";
 import { z } from "zod";
 import {
+  DEFAULT_OAUTH_CHALLENGE_TTL_MS,
   GitHubInstallationReposResponseSchema,
+  buildGitHubAuthorizeUrl,
   canSubscribeRepo,
   constantTimeEqual,
+  createOAuthLoginChallenge,
   handleAuthExchange,
   mintMachineKey,
+  mintMachineKeyFromGitHubToken,
   normalizeRepoSlug,
+  randomBase64Url,
+  validateGatewayOrigin,
   verifyMachineKey,
   verifyOAuthCallback,
+  type ExchangeGitHubOAuthCodeResult,
   type GitHubAuthClient,
   type MachineKeyRecord,
   type MachineKeyStore,
   type OAuthLoginChallenge,
 } from "./auth/index.js";
+import { escapeHtml, renderSignalPage } from "./html/signal-page.js";
 import {
   InMemoryRepoHubSqlAdapter,
   RepoHubCore,
@@ -55,6 +63,355 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
 };
+
+const OAUTH_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "Cache-Control": "no-store",
+  Pragma: "no-cache",
+  "X-Content-Type-Options": "nosniff",
+  "X-Robots-Tag": "noindex, nofollow",
+  "Referrer-Policy": "no-referrer",
+};
+
+const MANIFEST_CODE_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
+const OAUTH_SESSION_ID_REGEX = /^[\x21-\x7e]{1,256}$/;
+
+export const DEFAULT_CONSOLE_ORIGIN = "https://waitforgit.dev";
+
+export interface ConsoleOriginConfig {
+  readonly primaryConsoleOrigin: string;
+  readonly allowedConsoleOrigins: ReadonlySet<string>;
+}
+
+export function resolveConsoleOriginConfig(rawConsoleOrigin?: string): ConsoleOriginConfig {
+  const allowed = new Set<string>([DEFAULT_CONSOLE_ORIGIN]);
+  let primary = DEFAULT_CONSOLE_ORIGIN;
+  const trimmed = rawConsoleOrigin?.trim() ?? "";
+  if (trimmed.length > 0) {
+    try {
+      const validated = validateGatewayOrigin(trimmed);
+      allowed.add(validated);
+      primary = validated;
+    } catch {
+      // Fail closed to default console origin when CONSOLE_ORIGIN is invalid.
+    }
+  }
+  return {
+    primaryConsoleOrigin: primary,
+    allowedConsoleOrigins: allowed,
+  };
+}
+
+function isHtmlRequest(request: Request): boolean {
+  return (request.headers.get("Accept") ?? "").toLowerCase().includes("text/html");
+}
+
+function appendVaryOrigin(headers: Headers): void {
+  const existing = headers.get("Vary");
+  if (existing === null || existing.trim().length === 0) {
+    headers.set("Vary", "Origin");
+    return;
+  }
+  const tokens = existing.split(",").map((part) => part.trim().toLowerCase());
+  if (!tokens.includes("origin")) {
+    headers.set("Vary", `${existing}, Origin`);
+  }
+}
+
+function applyCorsHeaders(
+  response: Response,
+  origin: string | null,
+  allowedOrigins: ReadonlySet<string>,
+  methods: readonly string[],
+): Response {
+  const headers = new Headers(response.headers);
+  appendVaryOrigin(headers);
+  if (origin !== null && allowedOrigins.has(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Methods", methods.join(", "));
+    headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    headers.set("Access-Control-Max-Age", "86400");
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function renderOAuthErrorPage(options: {
+  readonly status: number;
+  readonly title: string;
+  readonly message: string;
+  readonly consoleHref: string;
+  readonly badgeLabel?: string;
+  readonly extraHeaders?: Readonly<Record<string, string>>;
+}): Response {
+  const bodyHtml = `<section class="card">
+<p class="notice notice-danger">${escapeHtml(options.message)}</p>
+<div class="actions">
+<a class="btn btn-primary" href="${escapeHtml(options.consoleHref)}">Return to Console</a>
+</div>
+</section>`;
+  return renderSignalPage({
+    title: options.title,
+    badge: { label: options.badgeLabel ?? "Sign-in Error", tone: "danger" },
+    bodyHtml,
+    status: options.status,
+    ...(options.extraHeaders !== undefined ? { extraHeaders: options.extraHeaders } : {}),
+  });
+}
+
+function mapOAuthErrorCopy(rawError: string): { readonly reason: string; readonly message: string } {
+  switch (rawError) {
+    case "access_denied":
+      return {
+        reason: "access_denied",
+        message: "GitHub authorization was canceled. No Machine Key was created.",
+      };
+    case "redirect_uri_mismatch":
+      return {
+        reason: "redirect_uri_mismatch",
+        message: "GitHub rejected the callback URL configuration for this Gateway.",
+      };
+    default:
+      return {
+        reason: "oauth_error",
+        message: "GitHub returned an authorization error. Please start sign-in again.",
+      };
+  }
+}
+
+const OAUTH_COMPLETE_SCRIPT = `(function () {
+  var dataNode = document.getElementById("wfg-oauth-result");
+  var banner = document.getElementById("wfg-popup-banner");
+  var closeBtn = document.getElementById("wfg-close-tab");
+  var copyBtn = document.getElementById("wfg-copy-key");
+  var copyStatus = document.getElementById("wfg-copy-status");
+  var keyNode = document.getElementById("wfg-machine-key");
+
+  if (dataNode) {
+    try {
+      var data = JSON.parse(dataNode.textContent || "{}");
+      if (
+        data &&
+        typeof data.targetOrigin === "string" &&
+        data.payload &&
+        window.opener &&
+        typeof window.opener.postMessage === "function"
+      ) {
+        window.opener.postMessage(data.payload, data.targetOrigin);
+        if (banner) {
+          banner.classList.remove("hidden");
+        }
+      }
+    } catch (err) {
+      if (copyStatus) {
+        copyStatus.textContent = "Copy the Machine Key below manually.";
+      }
+    }
+  }
+
+  if (closeBtn) {
+    closeBtn.addEventListener("click", function () {
+      window.close();
+    });
+  }
+
+  if (copyBtn && keyNode) {
+    copyBtn.addEventListener("click", function () {
+      var value = keyNode.textContent || "";
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        if (copyStatus) {
+          copyStatus.textContent = "Clipboard unavailable. Select and copy manually.";
+        }
+        return;
+      }
+      navigator.clipboard.writeText(value).then(
+        function () {
+          if (copyStatus) {
+            copyStatus.textContent = "Copied Machine Key to clipboard.";
+          }
+        },
+        function () {
+          if (copyStatus) {
+            copyStatus.textContent = "Copy failed. Select and copy manually.";
+          }
+        }
+      );
+    });
+  }
+})();`;
+
+const MANIFEST_CONVERSION_SCRIPT = `(function () {
+  var dataNode = document.getElementById("wfg-manifest-data");
+  var convertBtn = document.getElementById("wfg-convert-btn");
+  var statusEl = document.getElementById("wfg-manifest-status");
+  var resultCard = document.getElementById("wfg-manifest-result");
+  var fieldsEl = document.getElementById("wfg-manifest-fields");
+  var commandsEl = document.getElementById("wfg-manifest-commands");
+
+  function setStatus(message, tone) {
+    if (!statusEl) {
+      return;
+    }
+    statusEl.textContent = message;
+    statusEl.className = "notice " + (tone ? "notice-" + tone : "");
+    statusEl.classList.remove("hidden");
+  }
+
+  function appendCopyField(parent, labelText, valueText) {
+    var group = document.createElement("div");
+    group.className = "field-group";
+
+    var label = document.createElement("span");
+    label.className = "field-label";
+    label.textContent = labelText;
+
+    var row = document.createElement("div");
+    row.className = "token-row token-row-inline";
+
+    var pre = document.createElement("pre");
+    pre.className = "code-block";
+    pre.textContent = valueText;
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = "Copy";
+    btn.addEventListener("click", function () {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        setStatus("Clipboard unavailable. Select and copy manually.", "warn");
+        return;
+      }
+      navigator.clipboard.writeText(valueText).then(
+        function () {
+          btn.textContent = "Copied";
+          window.setTimeout(function () {
+            btn.textContent = "Copy";
+          }, 1500);
+        },
+        function () {
+          setStatus("Copy failed. Select and copy manually.", "warn");
+        }
+      );
+    });
+
+    row.appendChild(pre);
+    row.appendChild(btn);
+    group.appendChild(label);
+    group.appendChild(row);
+    parent.appendChild(group);
+  }
+
+  if (!dataNode || !convertBtn || !fieldsEl || !commandsEl || !resultCard) {
+    return;
+  }
+
+  var data;
+  try {
+    data = JSON.parse(dataNode.textContent || "{}");
+  } catch (err) {
+    setStatus("Manifest conversion payload is invalid.", "danger");
+    convertBtn.disabled = true;
+    return;
+  }
+
+  if (!data || typeof data.code !== "string" || typeof data.gatewayOrigin !== "string") {
+    setStatus("Manifest conversion payload is missing required fields.", "danger");
+    convertBtn.disabled = true;
+    return;
+  }
+
+  convertBtn.addEventListener("click", function () {
+    convertBtn.disabled = true;
+    setStatus("Converting manifest directly with GitHub...", "warn");
+    var endpoint = "https://api.github.com/app-manifests/" + encodeURIComponent(data.code) + "/conversions";
+    fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+      }
+    }).then(
+      function (response) {
+        if (!response.ok) {
+          throw new Error("GitHub rejected manifest conversion with HTTP " + String(response.status));
+        }
+        return response.json();
+      }
+    ).then(
+      function (payload) {
+        if (!payload || typeof payload !== "object") {
+          throw new Error("Unexpected response from GitHub.");
+        }
+        var clientId = payload.client_id;
+        var webhookSecret = payload.webhook_secret;
+        var pem = payload.pem;
+        var permissions = payload.permissions;
+        if (
+          typeof clientId !== "string" ||
+          clientId.length === 0 ||
+          typeof webhookSecret !== "string" ||
+          webhookSecret.length === 0 ||
+          typeof pem !== "string" ||
+          pem.length === 0 ||
+          !permissions ||
+          typeof permissions !== "object" ||
+          Array.isArray(permissions)
+        ) {
+          throw new Error("Converted App payload is missing required credentials.");
+        }
+        if (Object.prototype.hasOwnProperty.call(permissions, "contents")) {
+          throw new Error("Rejected: converted App unexpectedly includes contents permission.");
+        }
+        var permKeys = Object.keys(permissions);
+        if (permKeys.length === 0) {
+          throw new Error("Rejected: converted App permissions map is empty.");
+        }
+        for (var i = 0; i < permKeys.length; i += 1) {
+          var key = permKeys[i];
+          if (permissions[key] !== "read") {
+            throw new Error("Rejected: converted App includes non-read permission " + key + ".");
+          }
+        }
+        if (!/^[A-Za-z0-9._-]{4,128}$/.test(clientId)) {
+          throw new Error("Rejected: converted App client_id format is invalid.");
+        }
+
+        while (fieldsEl.firstChild) {
+          fieldsEl.removeChild(fieldsEl.firstChild);
+        }
+        while (commandsEl.firstChild) {
+          commandsEl.removeChild(commandsEl.firstChild);
+        }
+
+        appendCopyField(fieldsEl, "client_id", clientId);
+        appendCopyField(fieldsEl, "webhook_secret", webhookSecret);
+        appendCopyField(fieldsEl, "pem (private key)", pem);
+
+        appendCopyField(
+          commandsEl,
+          "1. Store webhook secret in Gateway Worker",
+          "pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET"
+        );
+        appendCopyField(
+          commandsEl,
+          "2. Configure CLI against your Sovereign App",
+          "WFG_GITHUB_CLIENT_ID=" + clientId + " wfg setup --self-hosted --own-app --gateway-url " + data.gatewayOrigin
+        );
+
+        resultCard.classList.remove("hidden");
+        setStatus("App credentials retrieved directly in your browser. They never touched Gateway memory.", "ok");
+      }
+    ).catch(
+      function (err) {
+        var msg = err && typeof err.message === "string" ? err.message : "Manifest conversion failed.";
+        setStatus(msg, "danger");
+        convertBtn.disabled = false;
+      }
+    );
+  });
+})();`;
 
 const MAX_API_BODY_BYTES = 64 * 1024;
 export const MAX_KEYS_PER_OWNER = PLATFORM_LIMITS.maxActiveKeysPerOwner;
@@ -368,7 +725,11 @@ async function authorizeMachineKeyRepoAsync(
 }
 
 export interface OAuthChallengeStore {
-  set?(sessionId: string, challenge: OAuthLoginChallenge): Promise<void> | void;
+  set?(
+    sessionId: string,
+    challenge: OAuthLoginChallenge,
+    nowMs?: number,
+  ): Promise<void> | void;
   get(sessionId: string, nowMs?: number): Promise<OAuthLoginChallenge | null>;
   delete(sessionId: string): Promise<void>;
   consume?(sessionId: string, nowMs: number): Promise<OAuthLoginChallenge | null>;
@@ -656,13 +1017,27 @@ export function isOwnerWebhookQuotaExceededError(
   );
 }
 
+export interface WebOAuthConfig {
+  readonly clientId: string;
+  readonly oauthBaseUrl?: string;
+  readonly allowLoopbackHttp?: boolean;
+  readonly exchangeCode: (input: {
+    readonly code: string;
+    readonly codeVerifier: string;
+    readonly redirectUri: string;
+  }) => Promise<ExchangeGitHubOAuthCodeResult>;
+}
+
 export interface GatewayRuntimeDeps {
   readonly webhookSecret?: string;
   readonly keyStore: MachineKeyStore;
   readonly installationRegistry: RepoInstallationRegistry;
   readonly installationStore?: AsyncRepoInstallationStore;
   readonly github?: GitHubAuthClient;
+  readonly webOAuth?: WebOAuthConfig;
+  readonly consoleOrigin?: string;
   readonly oauthChallenges?: OAuthChallengeStore;
+  readonly checkOAuthStartBudget?: (nowMs: number) => Promise<BudgetCheckOutcome>;
   readonly relayChallenges?: RelayChallengeStore;
   readonly relayChallengeTtlMs?: number;
   readonly relayFetchImpl?: typeof fetch;
@@ -738,8 +1113,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
   const maxWebhookBytes = deps.maxWebhookPayloadBytes ?? DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES;
   const installationStore: AsyncRepoInstallationStore =
     deps.installationStore ?? deps.installationRegistry;
+  const consoleConfig = resolveConsoleOriginConfig(deps.consoleOrigin);
 
-  return async (request: Request): Promise<Response> => {
+  const handleRequest = async (request: Request): Promise<Response> => {
     if (hasForbiddenRawPath(request.url)) {
       return jsonNoStore({ error: "not_found" }, 404);
     }
@@ -758,6 +1134,28 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         405,
         { Allow: route.methods.join(", ") },
       );
+    }
+
+    if (route.allowCors === true && request.method === "OPTIONS") {
+      const origin = request.headers.get("Origin");
+      if (origin === null || !consoleConfig.allowedConsoleOrigins.has(origin)) {
+        return jsonNoStore(
+          { error: "cors_origin_denied" },
+          403,
+          { Vary: "Origin" },
+        );
+      }
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": origin,
+          "Access-Control-Allow-Methods": route.methods.join(", "),
+          "Access-Control-Allow-Headers": "Authorization, Content-Type",
+          "Access-Control-Max-Age": "86400",
+          Vary: "Origin",
+          ...NO_STORE_HEADERS,
+        },
+      });
     }
 
     const nowMs = nowMsFn();
@@ -931,31 +1329,363 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         );
       }
 
+      case "/v1/auth/github/start": {
+        const isHtml = isHtmlRequest(request);
+        const consoleHref = `${consoleConfig.primaryConsoleOrigin}/console/`;
+        if (deps.ingestPaused === true) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Sign-in paused",
+              message: "Gateway sign-in is temporarily paused. Please retry in a few minutes.",
+              consoleHref,
+              badgeLabel: "Paused",
+              extraHeaders: { "Retry-After": "300" },
+            });
+          }
+          return jsonNoStore(
+            { error: "service_paused" },
+            503,
+            { ...OAUTH_SECURITY_HEADERS, "Retry-After": "300" },
+          );
+        }
+        if (deps.isGlobalAuthExchangeTripped !== undefined) {
+          const tripped = deps.isGlobalAuthExchangeTripped(nowMs);
+          if (tripped !== null) {
+            const retryAfter = String(Math.max(1, Math.ceil(tripped.retryAfterSeconds)));
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Daily sign-in limit reached",
+                message: "The daily sign-in budget on this Gateway is exhausted. Please retry later.",
+                consoleHref,
+                badgeLabel: "Rate Limited",
+                extraHeaders: { "Retry-After": retryAfter },
+              });
+            }
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { ...OAUTH_SECURITY_HEADERS, "Retry-After": retryAfter },
+            );
+          }
+        }
+        if (
+          deps.webOAuth === undefined ||
+          deps.oauthChallenges === undefined ||
+          deps.oauthChallenges.set === undefined
+        ) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Web sign-in not configured",
+              message: "Web OAuth sign-in is not enabled on this Gateway. Use wfg setup from your terminal instead.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+            });
+          }
+          return jsonNoStore(
+            { error: "web_oauth_not_configured" },
+            503,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
+
+        const mode = url.searchParams.get("mode");
+        if (mode !== null && mode !== "popup" && mode !== "redirect") {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Invalid sign-in mode",
+              message: "The requested sign-in mode is unsupported.",
+              consoleHref,
+            });
+          }
+          return jsonNoStore(
+            { error: "invalid_mode" },
+            400,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
+
+        const rawReturnOrigin = url.searchParams.get("return_origin");
+        let validatedReturnOrigin: string | undefined;
+        if (rawReturnOrigin !== null) {
+          if (!consoleConfig.allowedConsoleOrigins.has(rawReturnOrigin)) {
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 400,
+                title: "Invalid return origin",
+                message: "The requested return origin is not allowlisted by this Gateway.",
+                consoleHref,
+              });
+            }
+            return jsonNoStore(
+              { error: "invalid_return_origin" },
+              400,
+              OAUTH_SECURITY_HEADERS,
+            );
+          }
+          validatedReturnOrigin = rawReturnOrigin;
+        }
+
+        if (deps.checkOAuthStartBudget !== undefined) {
+          const budget = await deps.checkOAuthStartBudget(nowMs);
+          if (!budget.allowed) {
+            const retryAfter = String(Math.max(1, Math.ceil(budget.retryAfterSeconds)));
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Daily sign-in limit reached",
+                message: "The daily sign-in start budget on this Gateway is exhausted. Please retry later.",
+                consoleHref,
+                badgeLabel: "Rate Limited",
+                extraHeaders: { "Retry-After": retryAfter },
+              });
+            }
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { ...OAUTH_SECURITY_HEADERS, "Retry-After": retryAfter },
+            );
+          }
+        }
+
+        const sessionId = randomBase64Url(32);
+        const challenge = await createOAuthLoginChallenge({
+          nowMs,
+          ttlMs: DEFAULT_OAUTH_CHALLENGE_TTL_MS,
+          ...(validatedReturnOrigin !== undefined ? { returnOrigin: validatedReturnOrigin } : {}),
+        });
+        try {
+          await deps.oauthChallenges.set(sessionId, challenge, nowMs);
+        } catch (error: unknown) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "oauth_challenge_limit_exceeded"
+          ) {
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Too many active sign-ins",
+                message: "Too many pending sign-in sessions exist right now. Please retry shortly.",
+                consoleHref,
+                badgeLabel: "Busy",
+              });
+            }
+            return jsonNoStore(
+              { error: "oauth_challenge_limit_exceeded" },
+              429,
+              OAUTH_SECURITY_HEADERS,
+            );
+          }
+          throw error;
+        }
+
+        let authorizeUrl: string;
+        try {
+          authorizeUrl = buildGitHubAuthorizeUrl({
+            clientId: deps.webOAuth.clientId,
+            redirectUri: `${url.origin}/v1/auth/github/callback`,
+            state: challenge.state,
+            codeChallenge: challenge.codeChallenge,
+            ...(deps.webOAuth.oauthBaseUrl !== undefined
+              ? { oauthBaseUrl: deps.webOAuth.oauthBaseUrl }
+              : {}),
+            ...(deps.webOAuth.allowLoopbackHttp !== undefined
+              ? { allowLoopbackHttp: deps.webOAuth.allowLoopbackHttp }
+              : {}),
+          });
+        } catch {
+          await deps.oauthChallenges.delete(sessionId).catch(() => undefined);
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Web sign-in misconfigured",
+              message: "Gateway OAuth configuration is invalid. Use wfg setup from your terminal instead.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+            });
+          }
+          return jsonNoStore(
+            { error: "web_oauth_misconfigured" },
+            503,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
+
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: authorizeUrl,
+            "Set-Cookie": buildOAuthSessionCookie(sessionId, 600),
+            ...OAUTH_SECURITY_HEADERS,
+          },
+        });
+      }
+
       case "/v1/auth/github/callback": {
-        const state = url.searchParams.get("state");
-        const code = url.searchParams.get("code");
-        if (code === null || code.trim().length === 0) {
-          return jsonNoStore({ error: "missing_code" }, 400);
-        }
-        if (state === null || state.length === 0) {
-          return jsonNoStore({ error: "missing_state" }, 400);
-        }
-        if (deps.oauthChallenges === undefined) {
-          return jsonNoStore({ error: "oauth_not_configured" }, 503);
-        }
+        const isHtml = isHtmlRequest(request);
+        const consoleHref = `${consoleConfig.primaryConsoleOrigin}/console/`;
+        const manifestHref = `${consoleConfig.primaryConsoleOrigin}/console/#sovereign-manifest`;
+        const clearCookie = buildOAuthSessionCookie("", 0);
         const sessionId = parseCookieValue(
           request.headers.get("Cookie"),
           OAUTH_SESSION_COOKIE_NAME,
         );
+
+        const oauthError = url.searchParams.get("error");
+        if (oauthError !== null) {
+          if (
+            sessionId !== null &&
+            OAUTH_SESSION_ID_REGEX.test(sessionId) &&
+            deps.oauthChallenges !== undefined
+          ) {
+            await deps.oauthChallenges.delete(sessionId).catch(() => undefined);
+          }
+          const mapped = mapOAuthErrorCopy(oauthError);
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "GitHub authorization canceled",
+              message: mapped.message,
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "oauth_denied", reason: mapped.reason },
+            400,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
+        }
+
+        const state = url.searchParams.get("state");
+        const code = url.searchParams.get("code");
+        if (code === null || code.trim().length === 0) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Missing authorization code",
+              message: "GitHub did not include an authorization code in this callback request.",
+              consoleHref,
+            });
+          }
+          return jsonNoStore({ error: "missing_code" }, 400, OAUTH_SECURITY_HEADERS);
+        }
+
+        if (state === null || state.length === 0) {
+          if (isHtml) {
+            if (!MANIFEST_CODE_REGEX.test(code)) {
+              return renderOAuthErrorPage({
+                status: 400,
+                title: "Invalid manifest code",
+                message: "The GitHub App manifest conversion code format is invalid.",
+                consoleHref: manifestHref,
+              });
+            }
+            const bodyHtml = `<section class="card">
+<p>GitHub redirected back with a one-time manifest code. Conversion runs directly in your browser so your App private key and webhook secret never transit Gateway memory.</p>
+<div class="actions">
+<button id="wfg-convert-btn" type="button" class="btn btn-primary">Convert Manifest &amp; Reveal App Credentials</button>
+<a class="btn" href="${escapeHtml(manifestHref)}">Back to Console</a>
+</div>
+<p id="wfg-manifest-status" class="notice hidden" role="status" aria-live="polite"></p>
+</section>
+<section id="wfg-manifest-result" class="card hidden">
+<h2 class="section-title">Sovereign App Credentials</h2>
+<div id="wfg-manifest-fields" class="stack"></div>
+<h2 class="section-title">Next Steps</h2>
+<div id="wfg-manifest-commands" class="stack"></div>
+</section>`;
+            return renderSignalPage({
+              title: "Complete Sovereign GitHub App Setup",
+              subtitle: "Finish creating your private read-only GitHub App directly from this browser tab.",
+              badge: { label: "Sovereign App", tone: "neutral" },
+              bodyHtml,
+              connectSrc: "https://api.github.com",
+              jsonScript: {
+                id: "wfg-manifest-data",
+                data: {
+                  code,
+                  gatewayOrigin: url.origin,
+                },
+              },
+              scriptCode: MANIFEST_CONVERSION_SCRIPT,
+              status: 200,
+            });
+          }
+          return jsonNoStore({ error: "missing_state" }, 400, OAUTH_SECURITY_HEADERS);
+        }
+
+        if (deps.oauthChallenges === undefined) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "OAuth not configured",
+              message: "OAuth session storage is not configured on this Gateway.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+            });
+          }
+          return jsonNoStore(
+            { error: "oauth_not_configured" },
+            503,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
         if (sessionId === null) {
-          return jsonNoStore({ error: "missing_oauth_session" }, 400);
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Missing sign-in session",
+              message: "Your browser did not send the sign-in session cookie. Start sign-in again from the console.",
+              consoleHref,
+            });
+          }
+          return jsonNoStore(
+            { error: "missing_oauth_session" },
+            400,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
+        if (!OAUTH_SESSION_ID_REGEX.test(sessionId)) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Sign-in session expired",
+              message: "This sign-in session cookie is malformed. Start sign-in again from the console.",
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "invalid_state" },
+            400,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
         }
         const challenge =
           deps.oauthChallenges.consume !== undefined
             ? await deps.oauthChallenges.consume(sessionId, nowMs)
             : await deps.oauthChallenges.get(sessionId, nowMs);
         if (challenge === null) {
-          return jsonNoStore({ error: "invalid_state" }, 400);
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Sign-in session expired",
+              message: "This sign-in session expired or was already used. Start sign-in again from the console.",
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "invalid_state" },
+            400,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
         }
         const checked = verifyOAuthCallback({
           challenge,
@@ -965,11 +1695,320 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         if (deps.oauthChallenges.consume === undefined) {
           await deps.oauthChallenges.delete(sessionId);
         }
-        const clearCookie = buildOAuthSessionCookie("", 0);
         if (!checked.ok) {
-          return jsonNoStore({ error: checked.reason }, 400, { "Set-Cookie": clearCookie });
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Sign-in verification failed",
+              message: "The OAuth state check did not succeed. Start sign-in again from the console.",
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: checked.reason },
+            400,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
         }
-        return jsonNoStore({ ok: true, state }, 200, { "Set-Cookie": clearCookie });
+
+        if (deps.webOAuth === undefined) {
+          if (!isHtml) {
+            return jsonNoStore(
+              { ok: true, state },
+              200,
+              { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+            );
+          }
+          return renderOAuthErrorPage({
+            status: 503,
+            title: "Web sign-in not configured",
+            message: "Web OAuth sign-in is not configured on this Gateway. Run wfg setup from your terminal to authenticate.",
+            consoleHref,
+            badgeLabel: "Unavailable",
+            extraHeaders: { "Set-Cookie": clearCookie },
+          });
+        }
+
+        if (deps.ingestPaused === true) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Sign-in paused",
+              message: "Gateway sign-in is temporarily paused. Please retry in a few minutes.",
+              consoleHref,
+              badgeLabel: "Paused",
+              extraHeaders: { "Set-Cookie": clearCookie, "Retry-After": "300" },
+            });
+          }
+          return jsonNoStore(
+            { error: "service_paused" },
+            503,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie, "Retry-After": "300" },
+          );
+        }
+
+        if (deps.isGlobalAuthExchangeTripped !== undefined) {
+          const tripped = deps.isGlobalAuthExchangeTripped(nowMs);
+          if (tripped !== null) {
+            const retryAfter = String(Math.max(1, Math.ceil(tripped.retryAfterSeconds)));
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Daily sign-in limit reached",
+                message: "The daily sign-in budget on this Gateway is exhausted. Please retry later.",
+                consoleHref,
+                badgeLabel: "Rate Limited",
+                extraHeaders: { "Set-Cookie": clearCookie, "Retry-After": retryAfter },
+              });
+            }
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie, "Retry-After": retryAfter },
+            );
+          }
+        }
+
+        if (deps.github === undefined) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "GitHub client unavailable",
+              message: "GitHub authentication is not configured on this Gateway.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "github_auth_not_configured" },
+            503,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
+        }
+
+        const exchanged = await deps.webOAuth.exchangeCode({
+          code,
+          codeVerifier: challenge.codeVerifier,
+          redirectUri: `${url.origin}/v1/auth/github/callback`,
+        });
+        if (!exchanged.ok) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 502,
+              title: "GitHub code exchange failed",
+              message: "Could not complete sign-in with GitHub. Please start sign-in again.",
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: exchanged.error },
+            502,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
+        }
+
+        const admitAuthExchangeFn = deps.admitAuthExchange;
+        let minted: Awaited<ReturnType<typeof mintMachineKeyFromGitHubToken>>;
+        try {
+          minted = await mintMachineKeyFromGitHubToken({
+            github: deps.github,
+            store: deps.keyStore,
+            githubToken: exchanged.accessToken,
+            label: "Web Console",
+            nowIso,
+            ...(admitAuthExchangeFn !== undefined
+              ? {
+                  admitAuthExchange: (ownerUserId: number) =>
+                    admitAuthExchangeFn(ownerUserId, nowMs),
+                }
+              : {}),
+            ...(deps.checkGlobalAuthExchangeBudget !== undefined
+              ? {
+                  checkGlobalBudget: () =>
+                    deps.checkGlobalAuthExchangeBudget !== undefined
+                      ? deps.checkGlobalAuthExchangeBudget(nowMs)
+                      : Promise.resolve({
+                          allowed: true,
+                          retryAfterSeconds: 1,
+                          resetAt: nowIso,
+                        }),
+                }
+              : {}),
+            ...(deps.checkOwnerAuthExchangeBudget !== undefined
+              ? {
+                  checkOwnerBudget: (ownerUserId: number) =>
+                    deps.checkOwnerAuthExchangeBudget !== undefined
+                      ? deps.checkOwnerAuthExchangeBudget(ownerUserId, nowMs)
+                      : Promise.resolve({
+                          allowed: true,
+                          retryAfterSeconds: 1,
+                          resetAt: nowIso,
+                        }),
+                }
+              : {}),
+          });
+        } catch (error: unknown) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "global_owner_limit_exceeded"
+          ) {
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Owner capacity reached",
+                message: "This Gateway reached its registered owner limit. Please retry later.",
+                consoleHref,
+                badgeLabel: "Rate Limited",
+                extraHeaders: { "Set-Cookie": clearCookie, "Retry-After": "300" },
+              });
+            }
+            return jsonNoStore(
+              { error: "global_daily_budget_exceeded" },
+              429,
+              { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie, "Retry-After": "300" },
+            );
+          }
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "key_limit_exceeded"
+          ) {
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 429,
+                title: "Machine Key limit reached",
+                message: "Revoke an unused Machine Key in the console before creating another.",
+                consoleHref,
+                badgeLabel: "Limit Reached",
+                extraHeaders: { "Set-Cookie": clearCookie },
+              });
+            }
+            return jsonNoStore(
+              { error: "key_limit_exceeded" },
+              429,
+              { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+            );
+          }
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "custody_violation"
+          ) {
+            if (isHtml) {
+              return renderOAuthErrorPage({
+                status: 400,
+                title: "Key storage rejected",
+                message: "Could not store the minted Machine Key.",
+                consoleHref,
+                extraHeaders: { "Set-Cookie": clearCookie },
+              });
+            }
+            return jsonNoStore(
+              { error: "invalid_request" },
+              400,
+              { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+            );
+          }
+          throw error;
+        }
+
+        if (!minted.ok) {
+          const extraHeaders: Record<string, string> = {
+            "Set-Cookie": clearCookie,
+            ...(minted.retryAfterSeconds !== undefined
+              ? { "Retry-After": String(minted.retryAfterSeconds) }
+              : {}),
+          };
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: minted.status,
+              title: "Could not mint Machine Key",
+              message: `GitHub sign-in stopped (${minted.error}). Verify the wait-for-git App is installed on your repositories.`,
+              consoleHref,
+              extraHeaders,
+            });
+          }
+          return jsonNoStore(
+            { error: minted.error },
+            minted.status,
+            { ...OAUTH_SECURITY_HEADERS, ...extraHeaders },
+          );
+        }
+
+        for (const mapping of minted.repoInstallations) {
+          await installationStore.record(mapping.repo, mapping.installationId);
+        }
+
+        const targetOrigin =
+          challenge.returnOrigin !== undefined &&
+          consoleConfig.allowedConsoleOrigins.has(challenge.returnOrigin)
+            ? challenge.returnOrigin
+            : consoleConfig.primaryConsoleOrigin;
+
+        if (!isHtml) {
+          return jsonNoStore(
+            {
+              ok: true,
+              state,
+              token: minted.token,
+              key: minted.key,
+            },
+            200,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
+        }
+
+        const bodyHtml = `<section id="wfg-popup-banner" class="card hidden" role="status" aria-live="polite">
+<p class="notice notice-ok">Signed in &#8212; you can close this tab</p>
+<div class="actions">
+<button id="wfg-close-tab" type="button" class="btn btn-primary">Close tab</button>
+</div>
+</section>
+<section class="card">
+<h2 class="section-title">One-Time Machine Key</h2>
+<p class="muted">Signed in for <strong>${escapeHtml(minted.key.ownerLogin)}</strong>. Save this key now &#8212; it will not appear again. Your temporary GitHub token has been discarded.</p>
+<div class="token-row token-row-inline">
+<pre id="wfg-machine-key" class="code-block">${escapeHtml(minted.token)}</pre>
+<button id="wfg-copy-key" type="button" class="btn">Copy</button>
+</div>
+<p id="wfg-copy-status" class="muted" role="status" aria-live="polite"></p>
+<p class="notice">Store <code>WFG_API_KEY</code> in your <code>scro</code> vault and run <code>scro run -- wfg ...</code></p>
+<div class="actions">
+<a class="btn" href="${escapeHtml(`${targetOrigin}/console/`)}">Open Console</a>
+</div>
+</section>`;
+
+        return renderSignalPage({
+          title: "Signed in to wait-for-git",
+          subtitle: "Machine Key minted and scoped to your GitHub App installations.",
+          badge: { label: "Connected", tone: "ok" },
+          bodyHtml,
+          jsonScript: {
+            id: "wfg-oauth-result",
+            data: {
+              targetOrigin,
+              payload: {
+                type: "wfg:oauth-complete",
+                machineKey: minted.token,
+                keyId: minted.key.id,
+                keyPrefix: minted.key.prefix,
+                ownerLogin: minted.key.ownerLogin,
+                installations: minted.key.allowedInstallations,
+                repos: minted.key.allowedRepos,
+              },
+            },
+          },
+          scriptCode: OAUTH_COMPLETE_SCRIPT,
+          status: 200,
+          extraHeaders: { "Set-Cookie": clearCookie },
+        });
       }
 
       case "/v1/auth/exchange": {
@@ -1570,6 +2609,32 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         return jsonNoStore({ error: "not_found" }, 404);
       }
     }
+  };
+
+  return async (request: Request): Promise<Response> => {
+    const response = await handleRequest(request);
+    if (hasForbiddenRawPath(request.url)) {
+      return response;
+    }
+    let pathname: string;
+    try {
+      pathname = new URL(request.url).pathname;
+    } catch {
+      return response;
+    }
+    if (extractRawPath(request.url) !== pathname) {
+      return response;
+    }
+    const route = GATEWAY_ROUTES.find((entry) => entry.path === pathname);
+    if (route?.allowCors === true && request.method !== "OPTIONS") {
+      return applyCorsHeaders(
+        response,
+        request.headers.get("Origin"),
+        consoleConfig.allowedConsoleOrigins,
+        route.methods,
+      );
+    }
+    return response;
   };
 }
 

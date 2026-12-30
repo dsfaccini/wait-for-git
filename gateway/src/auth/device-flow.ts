@@ -10,21 +10,66 @@ import {
   sha256Bytes,
   utf8ToBytes,
 } from "./machine-keys.js";
-import { isForbiddenHost } from "./manifest.js";
+import { isForbiddenHost, validateGatewayOrigin } from "./manifest.js";
 
 export const DEFAULT_OAUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 export const MAX_OAUTH_CHALLENGE_TTL_MS = 15 * 60 * 1000;
 export const MAX_AUTH_EXCHANGE_BODY_BYTES = 64 * 1024;
 export const MAX_UNNARROWED_INSTALLATIONS = PLATFORM_LIMITS.maxInstallationsPerExchange;
+export const DEFAULT_GITHUB_OAUTH_BASE_URL = "https://github.com";
 
 const PKCE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
 const BASE64URL_43_REGEX = /^[A-Za-z0-9_-]{43}$/;
 const PRINTABLE_NON_WS_TOKEN_REGEX = /^[\x21-\x7e]{10,512}$/;
-const GITHUB_AUTHORIZE_ENDPOINT = "https://github.com/login/oauth/authorize";
 const NO_STORE_HEADERS: Record<string, string> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
 };
+
+function isStrictLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "[::1]";
+}
+
+export function validateAndNormalizeGitHubBaseUrl(
+  rawBaseUrl: string,
+  allowLoopbackHttp: boolean,
+  label: string,
+): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawBaseUrl);
+  } catch {
+    throw new Error(`${label} must be a valid URL`);
+  }
+  if (
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    throw new Error(
+      `${label} must not include credentials, query parameters, or fragments`,
+    );
+  }
+  if (isStrictLoopbackHost(parsed.hostname)) {
+    if (!allowLoopbackHttp) {
+      throw new Error(`Loopback ${label} is disabled`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Loopback ${label} must use http:// or https://`);
+    }
+  } else {
+    if (parsed.protocol !== "https:") {
+      throw new Error(`${label} must use HTTPS`);
+    }
+    if (isForbiddenHost(parsed.hostname)) {
+      throw new Error(`${label} host is disallowed`);
+    }
+  }
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${trimmedPath}`;
+}
 
 export const OAuthLoginChallengeSchema = z
   .object({
@@ -33,6 +78,7 @@ export const OAuthLoginChallengeSchema = z
     codeChallenge: z.string().regex(BASE64URL_43_REGEX),
     createdAtMs: z.number().int().nonnegative(),
     expiresAtMs: z.number().int().positive(),
+    returnOrigin: z.string().min(1).max(255).optional(),
   })
   .strict();
 
@@ -49,6 +95,7 @@ export async function computeS256CodeChallenge(codeVerifier: string): Promise<st
 export interface CreateOAuthChallengeOptions {
   readonly nowMs?: number;
   readonly ttlMs?: number;
+  readonly returnOrigin?: string;
 }
 
 export async function createOAuthLoginChallenge(
@@ -62,6 +109,10 @@ export async function createOAuthLoginChallenge(
   if (!Number.isInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_OAUTH_CHALLENGE_TTL_MS) {
     throw new Error("OAuth challenge TTL must be within 1..900000 milliseconds");
   }
+  const validatedReturnOrigin =
+    options.returnOrigin !== undefined
+      ? validateGatewayOrigin(options.returnOrigin)
+      : undefined;
   const state = randomBase64Url(32);
   const codeVerifier = randomBase64Url(32);
   const codeChallenge = await computeS256CodeChallenge(codeVerifier);
@@ -71,6 +122,7 @@ export async function createOAuthLoginChallenge(
     codeChallenge,
     createdAtMs: nowMs,
     expiresAtMs: nowMs + ttlMs,
+    ...(validatedReturnOrigin !== undefined ? { returnOrigin: validatedReturnOrigin } : {}),
   });
 }
 
@@ -79,6 +131,8 @@ export interface BuildGitHubAuthorizeUrlInput {
   readonly redirectUri: string;
   readonly state: string;
   readonly codeChallenge: string;
+  readonly oauthBaseUrl?: string;
+  readonly allowLoopbackHttp?: boolean;
 }
 
 export function buildGitHubAuthorizeUrl(input: BuildGitHubAuthorizeUrlInput): string {
@@ -117,7 +171,12 @@ export function buildGitHubAuthorizeUrl(input: BuildGitHubAuthorizeUrlInput): st
     throw new Error("OAuth redirectUri host is disallowed");
   }
 
-  const authorizeUrl = new URL(GITHUB_AUTHORIZE_ENDPOINT);
+  const oauthBaseUrl = validateAndNormalizeGitHubBaseUrl(
+    input.oauthBaseUrl ?? DEFAULT_GITHUB_OAUTH_BASE_URL,
+    input.allowLoopbackHttp === true,
+    "GitHub OAuth base URL",
+  );
+  const authorizeUrl = new URL(`${oauthBaseUrl}/login/oauth/authorize`);
   authorizeUrl.searchParams.set("client_id", clientId);
   authorizeUrl.searchParams.set("redirect_uri", redirect.toString());
   authorizeUrl.searchParams.set("response_type", "code");
@@ -326,6 +385,242 @@ async function readBoundedText(
   return { ok: true, text: new TextDecoder("utf-8").decode(merged) };
 }
 
+export interface MintedMachineKeySummary {
+  readonly id: string;
+  readonly prefix: string;
+  readonly label: string;
+  readonly ownerUserId: number;
+  readonly ownerLogin: string;
+  readonly allowedInstallations: readonly number[];
+  readonly allowedRepos: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface RepoInstallationMapping {
+  readonly repo: string;
+  readonly installationId: number;
+}
+
+export interface MintMachineKeyFromGitHubTokenInput {
+  readonly github: GitHubAuthClient;
+  readonly store: MachineKeyStore;
+  readonly githubToken: string;
+  readonly requestedInstallations?: readonly number[];
+  readonly uniqueRequestedRepos?: readonly string[];
+  readonly label?: string;
+  readonly nowIso?: string;
+  readonly admitAuthExchange?: HandleAuthExchangeDeps["admitAuthExchange"];
+  readonly checkGlobalBudget?: HandleAuthExchangeDeps["checkGlobalBudget"];
+  readonly checkOwnerBudget?: HandleAuthExchangeDeps["checkOwnerBudget"];
+}
+
+export type MintMachineKeyFromGitHubTokenResult =
+  | {
+      readonly ok: true;
+      readonly token: string;
+      readonly key: MintedMachineKeySummary;
+      readonly repoInstallations: readonly RepoInstallationMapping[];
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly retryAfterSeconds?: number;
+    };
+
+export async function mintMachineKeyFromGitHubToken(
+  input: MintMachineKeyFromGitHubTokenInput,
+): Promise<MintMachineKeyFromGitHubTokenResult> {
+  const { githubToken, requestedInstallations, uniqueRequestedRepos } = input;
+
+  let rawUser: unknown;
+  try {
+    rawUser = await input.github.getAuthenticatedUser(githubToken);
+  } catch {
+    return { ok: false, status: 401, error: "github_auth_failed" };
+  }
+
+  const parsedUser = GitHubUserSchema.safeParse(rawUser);
+  if (!parsedUser.success) {
+    return { ok: false, status: 502, error: "invalid_github_user_response" };
+  }
+
+  if (input.admitAuthExchange !== undefined) {
+    const admitted = await input.admitAuthExchange(parsedUser.data.id);
+    if (!admitted.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        error:
+          admitted.reason === "owner_quota_exceeded"
+            ? "auth_exchange_rate_exceeded"
+            : "global_daily_budget_exceeded",
+        retryAfterSeconds: Math.max(1, Math.ceil(admitted.retryAfterSeconds)),
+      };
+    }
+  } else {
+    if (input.checkOwnerBudget !== undefined) {
+      const ownerBudget = await input.checkOwnerBudget(parsedUser.data.id);
+      if (!ownerBudget.allowed) {
+        return {
+          ok: false,
+          status: 429,
+          error: "auth_exchange_rate_exceeded",
+          retryAfterSeconds: Math.max(1, Math.ceil(ownerBudget.retryAfterSeconds)),
+        };
+      }
+    }
+
+    if (input.checkGlobalBudget !== undefined) {
+      const globalBudget = await input.checkGlobalBudget();
+      if (!globalBudget.allowed) {
+        return {
+          ok: false,
+          status: 429,
+          error: "global_daily_budget_exceeded",
+          retryAfterSeconds: Math.max(1, Math.ceil(globalBudget.retryAfterSeconds)),
+        };
+      }
+    }
+  }
+
+  let rawInstallations: unknown;
+  try {
+    rawInstallations = await input.github.listUserInstallations(githubToken);
+  } catch {
+    return { ok: false, status: 502, error: "github_installations_failed" };
+  }
+
+  const parsedInstallations = GitHubInstallationsResponseSchema.safeParse(rawInstallations);
+  if (!parsedInstallations.success) {
+    return { ok: false, status: 502, error: "invalid_github_installations_response" };
+  }
+
+  if (
+    parsedInstallations.data.total_count !== undefined &&
+    parsedInstallations.data.total_count > parsedInstallations.data.installations.length
+  ) {
+    return { ok: false, status: 502, error: "scope_list_truncated" };
+  }
+
+  const authorizedInstallationIds = new Set<number>(
+    parsedInstallations.data.installations.map((entry) => entry.id),
+  );
+  if (authorizedInstallationIds.size === 0) {
+    return { ok: false, status: 403, error: "no_authorized_installations" };
+  }
+
+  if (requestedInstallations !== undefined) {
+    for (const installationId of requestedInstallations) {
+      if (!authorizedInstallationIds.has(installationId)) {
+        return { ok: false, status: 403, error: "installation_scope_denied" };
+      }
+    }
+  }
+
+  const targetInstallations =
+    requestedInstallations !== undefined
+      ? requestedInstallations
+      : Array.from(authorizedInstallationIds);
+
+  if (
+    requestedInstallations === undefined &&
+    targetInstallations.length > MAX_UNNARROWED_INSTALLATIONS
+  ) {
+    return { ok: false, status: 400, error: "too_many_installations" };
+  }
+
+  const repoOwners = new Map<string, Set<number>>();
+  const repoInstallations: RepoInstallationMapping[] = [];
+  for (const installationId of targetInstallations) {
+    let rawRepos: unknown;
+    try {
+      rawRepos = await input.github.listInstallationRepositories(githubToken, installationId);
+    } catch {
+      return { ok: false, status: 502, error: "github_repositories_failed" };
+    }
+    const parsedRepos = GitHubInstallationReposResponseSchema.safeParse(rawRepos);
+    if (!parsedRepos.success) {
+      return { ok: false, status: 502, error: "invalid_github_repositories_response" };
+    }
+    if (
+      parsedRepos.data.total_count !== undefined &&
+      parsedRepos.data.total_count > parsedRepos.data.repositories.length
+    ) {
+      return { ok: false, status: 502, error: "scope_list_truncated" };
+    }
+    for (const repo of parsedRepos.data.repositories) {
+      const normalized = normalizeRepoSlug(repo.full_name);
+      if (normalized !== null) {
+        const owners = repoOwners.get(normalized) ?? new Set<number>();
+        owners.add(installationId);
+        repoOwners.set(normalized, owners);
+        repoInstallations.push({ repo: normalized, installationId });
+      }
+    }
+  }
+
+  let allowedRepos: readonly string[];
+  let allowedInstallations: readonly number[];
+  if (uniqueRequestedRepos !== undefined) {
+    for (const repo of uniqueRequestedRepos) {
+      if (!repoOwners.has(repo)) {
+        return { ok: false, status: 403, error: "repo_scope_denied" };
+      }
+    }
+    allowedRepos = uniqueRequestedRepos;
+    if (requestedInstallations !== undefined) {
+      allowedInstallations = requestedInstallations;
+    } else {
+      const narrowedInstallations = new Set<number>();
+      for (const repo of allowedRepos) {
+        const owners = repoOwners.get(repo);
+        if (owners !== undefined) {
+          for (const ownerId of owners) {
+            narrowedInstallations.add(ownerId);
+          }
+        }
+      }
+      allowedInstallations = Array.from(narrowedInstallations);
+    }
+  } else {
+    allowedRepos = Array.from(repoOwners.keys());
+    allowedInstallations = targetInstallations;
+  }
+
+  if (allowedRepos.length === 0) {
+    return { ok: false, status: 403, error: "no_authorized_repos" };
+  }
+
+  const label = (input.label ?? `wfg-${parsedUser.data.login}`).slice(0, 100);
+  const minted = await mintMachineKey({
+    ownerUserId: parsedUser.data.id,
+    ownerLogin: parsedUser.data.login,
+    allowedInstallations: [...allowedInstallations],
+    allowedRepos: [...allowedRepos],
+    label,
+    ...(input.nowIso !== undefined ? { nowIso: input.nowIso } : {}),
+  });
+
+  await input.store.put(minted.record);
+
+  return {
+    ok: true,
+    token: minted.token,
+    key: {
+      id: minted.record.id,
+      prefix: minted.record.prefix,
+      label: minted.record.label,
+      ownerUserId: minted.record.ownerUserId,
+      ownerLogin: minted.record.ownerLogin,
+      allowedInstallations: minted.record.allowedInstallations,
+      allowedRepos: minted.record.allowedRepos,
+      createdAt: minted.record.createdAt,
+    },
+    repoInstallations,
+  };
+}
+
 export async function handleAuthExchange(
   request: Request,
   deps: HandleAuthExchangeDeps,
@@ -358,7 +653,6 @@ export async function handleAuthExchange(
     return jsonNoStore({ error: "invalid_request" }, 400);
   }
 
-  const githubToken = parsedRequest.data.githubAccessToken;
   const requestedInstallations =
     parsedRequest.data.installationIds !== undefined
       ? Array.from(new Set(parsedRequest.data.installationIds))
@@ -377,187 +671,39 @@ export async function handleAuthExchange(
     uniqueRequestedRepos = Array.from(new Set(requestedReposNormalized));
   }
 
-  let rawUser: unknown;
-  try {
-    rawUser = await deps.github.getAuthenticatedUser(githubToken);
-  } catch {
-    return jsonNoStore({ error: "github_auth_failed" }, 401);
-  }
-
-  const parsedUser = GitHubUserSchema.safeParse(rawUser);
-  if (!parsedUser.success) {
-    return jsonNoStore({ error: "invalid_github_user_response" }, 502);
-  }
-
-  if (deps.admitAuthExchange !== undefined) {
-    const admitted = await deps.admitAuthExchange(parsedUser.data.id);
-    if (!admitted.allowed) {
-      return jsonNoStore(
-        {
-          error:
-            admitted.reason === "owner_quota_exceeded"
-              ? "auth_exchange_rate_exceeded"
-              : "global_daily_budget_exceeded",
-        },
-        429,
-        { "Retry-After": String(Math.max(1, Math.ceil(admitted.retryAfterSeconds))) },
-      );
-    }
-  } else {
-    if (deps.checkOwnerBudget !== undefined) {
-      const ownerBudget = await deps.checkOwnerBudget(parsedUser.data.id);
-      if (!ownerBudget.allowed) {
-        return jsonNoStore(
-          { error: "auth_exchange_rate_exceeded" },
-          429,
-          { "Retry-After": String(Math.max(1, Math.ceil(ownerBudget.retryAfterSeconds))) },
-        );
-      }
-    }
-
-    if (deps.checkGlobalBudget !== undefined) {
-      const globalBudget = await deps.checkGlobalBudget();
-      if (!globalBudget.allowed) {
-        return jsonNoStore(
-          { error: "global_daily_budget_exceeded" },
-          429,
-          { "Retry-After": String(Math.max(1, Math.ceil(globalBudget.retryAfterSeconds))) },
-        );
-      }
-    }
-  }
-
-  let rawInstallations: unknown;
-  try {
-    rawInstallations = await deps.github.listUserInstallations(githubToken);
-  } catch {
-    return jsonNoStore({ error: "github_installations_failed" }, 502);
-  }
-
-  const parsedInstallations = GitHubInstallationsResponseSchema.safeParse(rawInstallations);
-  if (!parsedInstallations.success) {
-    return jsonNoStore({ error: "invalid_github_installations_response" }, 502);
-  }
-
-  if (
-    parsedInstallations.data.total_count !== undefined &&
-    parsedInstallations.data.total_count > parsedInstallations.data.installations.length
-  ) {
-    return jsonNoStore({ error: "scope_list_truncated" }, 502);
-  }
-
-  const authorizedInstallationIds = new Set<number>(
-    parsedInstallations.data.installations.map((entry) => entry.id),
-  );
-  if (authorizedInstallationIds.size === 0) {
-    return jsonNoStore({ error: "no_authorized_installations" }, 403);
-  }
-
-  if (requestedInstallations !== undefined) {
-    for (const installationId of requestedInstallations) {
-      if (!authorizedInstallationIds.has(installationId)) {
-        return jsonNoStore({ error: "installation_scope_denied" }, 403);
-      }
-    }
-  }
-
-  const targetInstallations =
-    requestedInstallations !== undefined
-      ? requestedInstallations
-      : Array.from(authorizedInstallationIds);
-
-  if (
-    requestedInstallations === undefined &&
-    targetInstallations.length > MAX_UNNARROWED_INSTALLATIONS
-  ) {
-    return jsonNoStore({ error: "too_many_installations" }, 400);
-  }
-
-  const repoOwners = new Map<string, Set<number>>();
-  for (const installationId of targetInstallations) {
-    let rawRepos: unknown;
-    try {
-      rawRepos = await deps.github.listInstallationRepositories(githubToken, installationId);
-    } catch {
-      return jsonNoStore({ error: "github_repositories_failed" }, 502);
-    }
-    const parsedRepos = GitHubInstallationReposResponseSchema.safeParse(rawRepos);
-    if (!parsedRepos.success) {
-      return jsonNoStore({ error: "invalid_github_repositories_response" }, 502);
-    }
-    if (
-      parsedRepos.data.total_count !== undefined &&
-      parsedRepos.data.total_count > parsedRepos.data.repositories.length
-    ) {
-      return jsonNoStore({ error: "scope_list_truncated" }, 502);
-    }
-    for (const repo of parsedRepos.data.repositories) {
-      const normalized = normalizeRepoSlug(repo.full_name);
-      if (normalized !== null) {
-        const owners = repoOwners.get(normalized) ?? new Set<number>();
-        owners.add(installationId);
-        repoOwners.set(normalized, owners);
-      }
-    }
-  }
-
-  let allowedRepos: readonly string[];
-  let allowedInstallations: readonly number[];
-  if (uniqueRequestedRepos !== undefined) {
-    for (const repo of uniqueRequestedRepos) {
-      if (!repoOwners.has(repo)) {
-        return jsonNoStore({ error: "repo_scope_denied" }, 403);
-      }
-    }
-    allowedRepos = uniqueRequestedRepos;
-    if (requestedInstallations !== undefined) {
-      allowedInstallations = requestedInstallations;
-    } else {
-      const narrowedInstallations = new Set<number>();
-      for (const repo of allowedRepos) {
-        const owners = repoOwners.get(repo);
-        if (owners !== undefined) {
-          for (const ownerId of owners) {
-            narrowedInstallations.add(ownerId);
-          }
-        }
-      }
-      allowedInstallations = Array.from(narrowedInstallations);
-    }
-  } else {
-    allowedRepos = Array.from(repoOwners.keys());
-    allowedInstallations = targetInstallations;
-  }
-
-  if (allowedRepos.length === 0) {
-    return jsonNoStore({ error: "no_authorized_repos" }, 403);
-  }
-
-  const label = (parsedRequest.data.label ?? `wfg-${parsedUser.data.login}`).slice(0, 100);
-  const minted = await mintMachineKey({
-    ownerUserId: parsedUser.data.id,
-    ownerLogin: parsedUser.data.login,
-    allowedInstallations: [...allowedInstallations],
-    allowedRepos: [...allowedRepos],
-    label,
+  const result = await mintMachineKeyFromGitHubToken({
+    github: deps.github,
+    store: deps.store,
+    githubToken: parsedRequest.data.githubAccessToken,
+    ...(requestedInstallations !== undefined ? { requestedInstallations } : {}),
+    ...(uniqueRequestedRepos !== undefined ? { uniqueRequestedRepos } : {}),
+    ...(parsedRequest.data.label !== undefined ? { label: parsedRequest.data.label } : {}),
     ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
+    ...(deps.admitAuthExchange !== undefined
+      ? { admitAuthExchange: deps.admitAuthExchange }
+      : {}),
+    ...(deps.checkGlobalBudget !== undefined
+      ? { checkGlobalBudget: deps.checkGlobalBudget }
+      : {}),
+    ...(deps.checkOwnerBudget !== undefined
+      ? { checkOwnerBudget: deps.checkOwnerBudget }
+      : {}),
   });
 
-  await deps.store.put(minted.record);
+  if (!result.ok) {
+    return jsonNoStore(
+      { error: result.error },
+      result.status,
+      result.retryAfterSeconds !== undefined
+        ? { "Retry-After": String(result.retryAfterSeconds) }
+        : undefined,
+    );
+  }
 
   return jsonNoStore(
     {
-      token: minted.token,
-      key: {
-        id: minted.record.id,
-        prefix: minted.record.prefix,
-        label: minted.record.label,
-        ownerUserId: minted.record.ownerUserId,
-        ownerLogin: minted.record.ownerLogin,
-        allowedInstallations: minted.record.allowedInstallations,
-        allowedRepos: minted.record.allowedRepos,
-        createdAt: minted.record.createdAt,
-      },
+      token: result.token,
+      key: result.key,
     },
     201,
   );

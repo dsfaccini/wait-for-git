@@ -358,8 +358,16 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
     expect(edgePrecheck?.action).toBe("block");
     expect(edgePrecheck?.expression).toContain("len(http.request.uri.query) gt 4096");
     expect(edgePrecheck?.expression).toContain("bearer wfg_");
+    expect(edgePrecheck?.expression).toContain('http.request.method ne "OPTIONS"');
+    expect(edgePrecheck?.expression).toContain(
+      'http.request.method eq "OPTIONS" and not has_key(http.request.headers, "origin")',
+    );
     expect(edgePrecheck?.expression).toContain("websocket");
     expect(edgePrecheck?.expression).not.toContain("http.request.body.size");
+    const allowlist = parsed.customRules.find(
+      (entry) => entry.ref === "wfg_api_closed_route_allowlist",
+    );
+    expect(allowlist?.expression).toContain("/v1/auth/github/start");
     const foreignWorkerRefs = [
       "wfg_block_foreign_workers",
       "wfg_challenge_foreign_workers_webhooks",
@@ -380,6 +388,7 @@ describe("infra/waf.tf route parity and Free-plan compliance", () => {
     expect(parsed.rateLimitRules).toEqual([expected]);
     expect(parsed.rateLimitRules[0]?.enabled).toBe(true);
     expect(parsed.rateLimitRules[0]?.expression).toContain("lower(http.host)");
+    expect(parsed.rateLimitRules[0]?.expression).toContain("/v1/auth/github/start");
     expect(parsed.rateLimitRules[0]?.expression).toContain("/v1/auth/github/callback");
     expect(parsed.rateLimitRules[0]?.expression).toContain("/healthz");
     expect(parsed.rateLimitRules[0]?.expression).not.toContain("/webhooks/github");
