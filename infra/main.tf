@@ -55,6 +55,7 @@ resource "cloudflare_workers_script" "site" {
     config = {
       not_found_handling = "404-page"
       html_handling      = "auto-trailing-slash"
+      headers            = file("${var.site_assets_directory}/_headers")
     }
   }
 }

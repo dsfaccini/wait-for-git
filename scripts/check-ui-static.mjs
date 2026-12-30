@@ -582,8 +582,132 @@ function walkHtml(relDir) {
   }
 }
 
+function stripHclComments(src) {
+  let out = "";
+  let inString = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        out += "  ";
+        i += 1;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && next !== "") {
+        out += next;
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "#") {
+      inLineComment = true;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      out += "  ";
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out += "  ";
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function hasGlobalWildcardCsp(headersText) {
+  let inGlobalRule = false;
+  for (const rawLine of headersText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const isIndented = /^[ \t]/.test(rawLine);
+    if (!isIndented) {
+      inGlobalRule = trimmed === "/*";
+      continue;
+    }
+    if (inGlobalRule && /^Content-Security-Policy:\s+\S+/i.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
+  const fullInfra = path.join(repoRoot, relInfraPath);
+  const fullHeaders = path.join(repoRoot, relHeadersPath);
+  if (!fs.existsSync(fullHeaders)) {
+    fail(fullHeaders, 1, "site-headers-file", "missing site static-assets _headers file");
+    return;
+  }
+  const headersText = fs.readFileSync(fullHeaders, "utf8");
+  if (!hasGlobalWildcardCsp(headersText)) {
+    fail(
+      fullHeaders,
+      1,
+      "site-headers-csp",
+      "site _headers must define Content-Security-Policy under the global /* rule",
+    );
+  }
+  const rawInfraText = fs.readFileSync(fullInfra, "utf8");
+  const infraText = stripHclComments(rawInfraText);
+  const siteBlockMatch =
+    /^[ \t]*resource\s+"cloudflare_workers_script"\s+"site"\s*\{([\s\S]*?)\n[ \t]*\}/m.exec(
+      infraText,
+    );
+  if (!siteBlockMatch) {
+    fail(fullInfra, 1, "site-infra-resource", 'missing resource "cloudflare_workers_script" "site"');
+    return;
+  }
+  const siteBody = siteBlockMatch[1] ?? "";
+  if (
+    !/^[ \t]*headers\s*=\s*file\(\s*"\$\{var\.site_assets_directory\}\/_headers"\s*\)[ \t]*$/m.test(
+      siteBody,
+    )
+  ) {
+    const ln = lineNumberAt(rawInfraText, siteBlockMatch.index ?? 0);
+    fail(
+      fullInfra,
+      ln,
+      "site-infra-headers",
+      'cloudflare_workers_script.site assets.config must wire `headers = file("${var.site_assets_directory}/_headers")` so OpenTofu attaches custom response headers',
+    );
+  }
+}
+
 checkStylesheet("site/public/styles.css");
 checkGatewaySignalPage("gateway/src/html/signal-page.ts");
+checkSiteInfraHeaders("infra/main.tf", "site/public/_headers");
 walkHtml("site/public");
 
 if (failures.length > 0) {

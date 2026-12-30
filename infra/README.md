@@ -3,7 +3,7 @@
 Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloudflare` v5 provider:
 
 - **Gateway Worker (`wfg-gateway`)**: hosts the Gateway entry point and SQLite-backed `RepoHubDO` (`RepoHub`) and `ControlPlaneDO` Durable Objects on `api.<domain>`.
-- **Site Worker (`wfg-site`)**: pure static-assets Worker (no script bundle) serving docs on `<domain>` with `llms.txt`, `.md`, `.txt`, `.json`, `.xml`, and bot access left open.
+- **Site Worker (`wfg-site`)**: pure static-assets Worker (no script bundle) serving docs on `<domain>` with `site/public/_headers` attached via `assets.config.headers` and `llms.txt`, `.md`, `.txt`, `.json`, `.xml`, and bot access left open.
 - **Admin Worker (`wfg-admin`)**: isolated Worker on `admin.<domain>` behind Cloudflare Access, receiving `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN`, and a cross-script `CONTROL_PLANE` Durable Object binding to `ControlPlaneDO` on `wfg-gateway`. Serves an Access-authenticated read-only HTML operator status dashboard on `GET /`, `GET /robots.txt`, `GET /healthz`, and `GET /v1/admin/session`.
 - **Disabled default URLs**: `workers_dev` and `preview_urls` are disabled on every Worker (`enabled = false`, `previews_enabled = false` on `cloudflare_workers_script_subdomain`, and `previews_enabled = false` on custom domains).
 - **Zone WAF rulesets (`waf.tf`)**: Cloudflare Free-plan custom and rate-limiting rulesets derived from `gateway/src/routes.ts`.
