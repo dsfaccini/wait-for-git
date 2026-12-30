@@ -2,22 +2,47 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0e11" />
     <meta name="robots" content="noindex" />
     <title>Page Not Found — wait-for-git (wfg)</title>
     <meta
       name="description"
       content="The requested wait-for-git page could not be found. Browse the CLI documentation, setup guide, or home page."
     />
-    <link rel="canonical" href="https://waitforgit.dev/404.html" />
+    <meta property="og:site_name" content="wait-for-git" />
+    <meta property="og:title" content="Page Not Found — wait-for-git (wfg)" />
+    <meta
+      property="og:description"
+      content="The requested wait-for-git page could not be found. Browse the CLI documentation, setup guide, or home page."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://waitforgit.dev/404.html" />
+    <meta property="og:image" content="https://waitforgit.dev/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Page Not Found — wait-for-git (wfg)" />
+    <meta
+      name="twitter:description"
+      content="The requested wait-for-git page could not be found. Browse the CLI documentation, setup guide, or home page."
+    />
+    <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="describedby" href="https://waitforgit.dev/llms.txt" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <div class="top-edge" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <header class="site-header">
       <div class="header-inner">
         <a class="brand" href="/">
-          <span>wait-for-git</span>
-          <span class="brand-badge">wfg</span>
+          <span translate="no">wait-for-git</span>
+          <span class="brand-badge" translate="no">wfg</span>
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="/docs/">Docs</a>
@@ -26,7 +51,7 @@
       </div>
     </header>
 
-    <main>
+    <main id="main" tabindex="-1">
       <h1>Page Not Found</h1>
       <p class="lead">
         That path does not exist on <code>waitforgit.dev</code>.
@@ -36,11 +61,23 @@
         <a class="button" href="/">Return Home</a>
       </div>
       <h2>Helpful Links</h2>
-      <ul>
-        <li><a href="/docs/setup/">Setup Guide</a> — install <code>wfg</code> and mint a Machine Key</li>
-        <li><a href="/docs/cli/">CLI Reference</a> — One-Shot Waits, flags, and exit codes</li>
-        <li><a href="/docs/continuous-watch/">Continuous Watch</a> — Digest Windows and Quiet Hours</li>
-        <li><a href="/docs/self-hosting/">Self-Hosting</a> — Official App Relay and Sovereign App</li>
+      <ul class="recovery-links">
+        <li class="recovery-item">
+          <a href="/docs/setup/">Setup Guide</a>
+          <span class="recovery-desc">Install <code>wfg</code> and mint a Machine Key</span>
+        </li>
+        <li class="recovery-item">
+          <a href="/docs/cli/">CLI Reference</a>
+          <span class="recovery-desc">One-Shot Waits, flags, and exit codes</span>
+        </li>
+        <li class="recovery-item">
+          <a href="/docs/continuous-watch/">Continuous Watch</a>
+          <span class="recovery-desc">Digest Windows and Quiet Hours</span>
+        </li>
+        <li class="recovery-item">
+          <a href="/docs/self-hosting/">Self-Hosting</a>
+          <span class="recovery-desc">Official App Relay and Sovereign App</span>
+        </li>
       </ul>
     </main>
 

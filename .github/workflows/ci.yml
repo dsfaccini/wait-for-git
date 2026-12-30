@@ -25,6 +25,20 @@ jobs:
       - run: pnpm --filter @wfg/site run check
       - run: pnpm --filter @wfg/gateway exec tsc --noEmit && pnpm --filter @wfg/gateway exec vitest run --exclude src/seam-e2e.test.ts
 
+  site-browser:
+    name: Site Browser A11y (Playwright + axe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @wfg/site exec playwright install --with-deps chromium
+      - run: pnpm --filter @wfg/site run browser
+
   rust-cli:
     name: Rust CLI (fmt, clippy, test, packaging)
     runs-on: ubuntu-latest

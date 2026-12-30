@@ -364,9 +364,38 @@ describe("@wfg/site verification", () => {
         /<meta\b[^>]*name="description"[^>]*content="[^"]+"/i.test(html),
         `missing meta description in ${file}`,
       ).toBe(true);
+      if (file === "404.html") {
+        expect(
+          /<link\b[^>]*rel="canonical"/i.test(html),
+          "404.html must omit rel=canonical",
+        ).toBe(false);
+        expect(html).toContain('<meta name="robots" content="noindex" />');
+      } else {
+        expect(
+          /<link\b[^>]*rel="canonical"[^>]*href="https:\/\/waitforgit\.dev\/[^"]*"/i.test(html),
+          `missing canonical link in ${file}`,
+        ).toBe(true);
+      }
+
       expect(
-        /<link\b[^>]*rel="canonical"[^>]*href="https:\/\/waitforgit\.dev\/[^"]*"/i.test(html),
-        `missing canonical link in ${file}`,
+        /<meta\b[^>]*property="og:title"[^>]*content="[^"]+"/i.test(html),
+        `missing og:title in ${file}`,
+      ).toBe(true);
+      expect(
+        /<meta\b[^>]*property="og:image"[^>]*content="https:\/\/waitforgit\.dev\/og-image\.png"/i.test(html),
+        `missing og:image in ${file}`,
+      ).toBe(true);
+      expect(
+        /<link\b[^>]*rel="describedby"[^>]*href="https:\/\/waitforgit\.dev\/llms\.txt"/i.test(html),
+        `missing describedby link in ${file}`,
+      ).toBe(true);
+      expect(
+        /<link\b[^>]*rel="icon"[^>]*href="\/favicon\.svg"/i.test(html),
+        `missing favicon link in ${file}`,
+      ).toBe(true);
+      expect(
+        /<link\b[^>]*rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/i.test(html),
+        `missing apple-touch-icon link in ${file}`,
       ).toBe(true);
 
       const headings = extractHtmlHeadings(html);
@@ -544,13 +573,19 @@ describe("@wfg/site verification", () => {
     }
   });
 
-  it("includes strict security headers and 404 page", () => {
+  it("includes strict security headers, markdown canonical Link rules, and 404 page", () => {
     const headers = readPublic("_headers");
     expect(headers).toContain("X-Content-Type-Options: nosniff");
     expect(headers).toContain("X-Frame-Options: DENY");
     expect(headers).toContain("Content-Security-Policy:");
+    for (const page of DOC_PAGES) {
+      const canonicalPath = page.htmlFile.replace(/index\.html$/, "");
+      const expectedBlock = `/${page.mdFile}\n  Link: <https://${SITE_DOMAIN}/${canonicalPath}>; rel="canonical"`;
+      expect(headers, `missing canonical Link rule for ${page.mdFile}`).toContain(expectedBlock);
+    }
     const notFound = readPublic("404.html");
     expect(notFound).toContain('<meta name="robots" content="noindex" />');
+    expect(notFound).not.toContain('rel="canonical"');
   });
 
   it("enforces strict CSP hygiene across all HTML files in site/public", () => {
@@ -571,12 +606,28 @@ describe("@wfg/site verification", () => {
       for (const match of scriptFullMatches) {
         const attrs = match[1] ?? "";
         const body = match[2] ?? "";
-        const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-        const src = srcMatch?.[1] ?? srcMatch?.[2] ?? "";
-        expect(/^\/(?!\/)/.test(src), `script must use same-origin path src in ${file}: ${src}`).toBe(
-          true,
+        const isJsonLd = /^type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')$/i.test(
+          attrs.trim(),
         );
-        expect(body.trim().length, `inline script body in ${file}`).toBe(0);
+        if (isJsonLd) {
+          expect(/<\/script|<!--/i.test(body), `unsafe script-data token in JSON-LD of ${file}`).toBe(
+            false,
+          );
+          expect(/javascript:/i.test(body), `javascript: in JSON-LD of ${file}`).toBe(false);
+          const parsed: unknown = JSON.parse(body);
+          expect(typeof parsed === "object" && parsed !== null && !Array.isArray(parsed), `JSON-LD must be an object in ${file}`).toBe(true);
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            const record: Record<string, unknown> = Object.fromEntries(Object.entries(parsed));
+            expect(record["@context"], `JSON-LD @context in ${file}`).toBe("https://schema.org");
+          }
+        } else {
+          const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+          const src = srcMatch?.[1] ?? srcMatch?.[2] ?? "";
+          expect(/^\/(?!\/)/.test(src), `script must use same-origin path src in ${file}: ${src}`).toBe(
+            true,
+          );
+          expect(body.trim().length, `inline script body in ${file}`).toBe(0);
+        }
       }
 
       for (const tagMatch of html.matchAll(/<[a-z][a-z0-9-]*\b([^>]*)>/gi)) {
@@ -636,12 +687,15 @@ describe("@wfg/site verification", () => {
     const hiddenInput = getEl("manifest-hidden-input");
     const jsonOutput = getEl("manifest-json-output");
     const submitBtn = getEl("manifest-submit-button");
+    const manifestStatus = getEl("manifest-validation-status");
 
     expect(submitBtn.disabled).toBe(true);
+    expect(manifestStatus.classList.contains("validation-error")).toBe(false);
     originInput.value = "https://api.example.com";
     originInput.dispatchEvent("input");
 
     expect(submitBtn.disabled).toBe(false);
+    expect(manifestStatus.classList.contains("validation-ok")).toBe(true);
     expect(form.action).toBe("https://github.com/settings/apps/new");
 
     const expectedManifest = {
@@ -692,6 +746,7 @@ describe("@wfg/site verification", () => {
       originInput.value = badOrigin;
       originInput.dispatchEvent("input");
       expect(submitBtn.disabled, `expected submit disabled for ${badOrigin}`).toBe(true);
+      expect(manifestStatus.classList.contains("validation-error"), `expected validation-error for ${badOrigin}`).toBe(true);
       expect(form.action).toBe("https://github.com/settings/apps/new");
       expect(form.dispatchEvent("submit").defaultPrevented).toBe(true);
     }

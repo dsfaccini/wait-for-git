@@ -2,22 +2,57 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0e11" />
     <title>Self-Hosting — wait-for-git (wfg)</title>
     <meta
       name="description"
       content="Self-host wait-for-git on Cloudflare Workers and RepoHub SQLite Durable Objects with Official App Relay or 2-click Sovereign App."
     />
+    <meta property="og:site_name" content="wait-for-git" />
+    <meta property="og:title" content="Self-Hosting — wait-for-git (wfg)" />
+    <meta
+      property="og:description"
+      content="Self-host wait-for-git on Cloudflare Workers and RepoHub SQLite Durable Objects with Official App Relay or 2-click Sovereign App."
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://waitforgit.dev/docs/self-hosting/" />
+    <meta property="og:image" content="https://waitforgit.dev/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Self-Hosting — wait-for-git (wfg)" />
+    <meta
+      name="twitter:description"
+      content="Self-host wait-for-git on Cloudflare Workers and RepoHub SQLite Durable Objects with Official App Relay or 2-click Sovereign App."
+    />
+    <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="describedby" href="https://waitforgit.dev/llms.txt" />
     <link rel="canonical" href="https://waitforgit.dev/docs/self-hosting/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs/self-hosting.md" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Self-Hosting — wait-for-git (wfg)",
+        "url": "https://waitforgit.dev/docs/self-hosting/",
+        "description": "Self-host wait-for-git on Cloudflare Workers and RepoHub SQLite Durable Objects with Official App Relay or 2-click Sovereign App."
+      }
+    </script>
   </head>
   <body>
+    <div class="top-edge" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <header class="site-header">
       <div class="header-inner">
         <a class="brand" href="/">
-          <span>wait-for-git</span>
-          <span class="brand-badge">wfg</span>
+          <span translate="no">wait-for-git</span>
+          <span class="brand-badge" translate="no">wfg</span>
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="/docs/" aria-current="page">Docs</a>
@@ -26,7 +61,7 @@
       </div>
     </header>
 
-    <main>
+    <main id="main" tabindex="-1">
       <div class="meta-bar">
         <span>Self-Hosting</span>
         <a href="/docs/self-hosting.md">Markdown</a>
@@ -47,7 +82,7 @@
       </p>
 
       <h2>Hosted vs Self-Hosted Modes</h2>
-      <div class="table-wrap">
+      <div class="table-wrap" tabindex="0">
         <table>
           <thead>
             <tr>
@@ -88,7 +123,7 @@
         the configured monthly delivery allowance. Hostname validation blocks loopback, private,
         link-local, and metadata addresses to guard against SSRF.
       </p>
-      <pre><code>wfg setup --self-hosted --gateway-url https://api.&lt;domain&gt;</code></pre>
+      <pre tabindex="0"><code>wfg setup --self-hosted --gateway-url https://api.&lt;domain&gt;</code></pre>
       <p>
         Then verify your Gateway domain via <code>POST https://api.&lt;domain&gt;/v1/relay/verify</code>.
       </p>
@@ -99,7 +134,7 @@
         <a href="/console/#sovereign-manifest">Console Manifest Generator</a>, or print the minimal
         read-only GitHub App Manifest JSON from the CLI and run Sovereign App setup:
       </p>
-      <pre><code>wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt; --print-manifest
+      <pre tabindex="0"><code>wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt; --print-manifest
 wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code></pre>
       <p>
         This uses GitHub's 2-click App Manifest flow to register a private
@@ -171,7 +206,7 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
           using &gt;= 3072-bit RSA signing keys).
         </li>
       </ul>
-      <pre><code>pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+      <pre tabindex="0"><code>pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
 pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code></pre>
       <p>
         On the client side, <code>WFG_GITHUB_CLIENT_ID</code> is an optional

@@ -277,6 +277,7 @@
     if (!button || !sourceElement) {
       return;
     }
+    let resetTimer = null;
     button.addEventListener("click", () => {
       const text = sourceElement.textContent || "";
       if (text.length === 0 || button.disabled) {
@@ -288,9 +289,14 @@
       }
       navigator.clipboard.writeText(text).then(
         () => {
+          if (resetTimer !== null && typeof window.clearTimeout === "function") {
+            window.clearTimeout(resetTimer);
+            resetTimer = null;
+          }
           button.textContent = "Copied";
           setStatusMessage(statusElement, "Copied to clipboard.", "ok");
-          window.setTimeout(() => {
+          resetTimer = window.setTimeout(() => {
+            resetTimer = null;
             button.textContent = defaultLabel;
           }, 1800);
         },
@@ -483,7 +489,7 @@
     function buildValidatedManifest() {
       const originCheck = validateStrictHttpsOrigin(originInput.value);
       if (!originCheck.ok) {
-        return { ok: false, error: originCheck.error };
+        return { ok: false, error: originCheck.error, field: originInput };
       }
 
       const appName = appNameInput.value.trim();
@@ -491,6 +497,7 @@
         return {
           ok: false,
           error: "App display name must be 3 to 34 characters using letters, numbers, spaces, or hyphens.",
+          field: appNameInput,
         };
       }
 
@@ -499,6 +506,7 @@
         return {
           ok: false,
           error: "Organization slug must be 1 to 39 alphanumeric characters or internal hyphens (cannot start or end with a hyphen).",
+          field: orgInput,
         };
       }
 
@@ -525,7 +533,7 @@
       return { ok: true, manifest, action, orgSlug };
     }
 
-    function render() {
+    function render(showErrors) {
       const result = buildValidatedManifest();
       if (!result.ok) {
         isValid = false;
@@ -552,8 +560,8 @@
           null,
           2,
         );
-        setStatusMessage(statusEl, result.error, "error");
-        return;
+        setStatusMessage(statusEl, result.error, showErrors ? "error" : "neutral");
+        return result.field;
       }
 
       isValid = true;
@@ -575,19 +583,27 @@
         `Valid manifest ready for ${targetDesc} (9 read-only permissions, 14 events, zero contents access).`,
         "ok",
       );
+      return null;
     }
 
-    originInput.addEventListener("input", render);
-    appNameInput.addEventListener("input", render);
-    orgInput.addEventListener("input", render);
+    function handleInput() {
+      render(true);
+    }
+
+    originInput.addEventListener("input", handleInput);
+    appNameInput.addEventListener("input", handleInput);
+    orgInput.addEventListener("input", handleInput);
     form.addEventListener("submit", (event) => {
-      render();
+      const invalidField = render(true);
       if (!isValid) {
         event.preventDefault();
+        if (invalidField && typeof invalidField.focus === "function") {
+          invalidField.focus();
+        }
       }
     });
     attachCopyButton(copyBtn, outputEl, copyStatusEl, "Copy Manifest JSON");
-    render();
+    render(false);
   }
 
   document.addEventListener("DOMContentLoaded", () => {
