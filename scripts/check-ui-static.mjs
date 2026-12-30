@@ -582,8 +582,41 @@ function walkHtml(relDir) {
   }
 }
 
+function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
+  const fullInfra = path.join(repoRoot, relInfraPath);
+  const fullHeaders = path.join(repoRoot, relHeadersPath);
+  if (!fs.existsSync(fullHeaders)) {
+    fail(fullHeaders, 1, "site-headers-file", "missing site static-assets _headers file");
+    return;
+  }
+  const headersText = fs.readFileSync(fullHeaders, "utf8");
+  if (!/^\s*Content-Security-Policy:\s+\S+/m.test(headersText)) {
+    fail(fullHeaders, 1, "site-headers-csp", "site _headers must define Content-Security-Policy");
+  }
+  const infraText = fs.readFileSync(fullInfra, "utf8");
+  const siteBlockMatch =
+    /resource\s+"cloudflare_workers_script"\s+"site"\s*\{([\s\S]*?)\n\}/.exec(infraText);
+  if (!siteBlockMatch) {
+    fail(fullInfra, 1, "site-infra-resource", 'missing resource "cloudflare_workers_script" "site"');
+    return;
+  }
+  const siteBody = siteBlockMatch[1] ?? "";
+  if (
+    !/\bheaders\s*=\s*file\(\s*"\$\{var\.site_assets_directory\}\/_headers"\s*\)/.test(siteBody)
+  ) {
+    const ln = lineNumberAt(infraText, siteBlockMatch.index ?? 0);
+    fail(
+      fullInfra,
+      ln,
+      "site-infra-headers",
+      'cloudflare_workers_script.site assets.config must wire `headers = file("${var.site_assets_directory}/_headers")` so OpenTofu attaches custom response headers',
+    );
+  }
+}
+
 checkStylesheet("site/public/styles.css");
 checkGatewaySignalPage("gateway/src/html/signal-page.ts");
+checkSiteInfraHeaders("infra/main.tf", "site/public/_headers");
 walkHtml("site/public");
 
 if (failures.length > 0) {
