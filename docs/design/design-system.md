@@ -1,0 +1,49 @@
+# wait-for-git (`wfg`) Design System
+
+Current-state UI and UX specification for web surfaces in `wait-for-git` (`site/public/` and browser-facing Gateway screens). Machine-readable semantic tokens live in `docs/design/tokens.json` and are enforced by `scripts/check-ui-static.mjs` and `scripts/browser-a11y-checks.mjs`.
+
+Security invariants (`AGENTS.md`, `DECISIONS.md` C3, C6, C7, C8) and strict Content Security Policy (`default-src 'none'; style-src 'self'; script-src 'self'`) always outrank visual polish.
+
+## Brand Identity: Signal Amber-Ink
+
+`wait-for-git` uses the **Signal Amber-Ink** palette across light and dark modes:
+
+- **Warm stone-paper light canvas** (`#f7f6f3`) with crisp `#ffffff` hairline cards and burnt-amber signal accent (`#9a4d06`, `6.11:1` on `#ffffff`).
+- **Rich ink dark canvas** (`#0d0e11`) with `#15171c` hairline cards and luminous amber signal accent (`#f0b35a`, `9.65:1` on `#15171c`, `#181004` on-accent text at `10.14:1`).
+- **Semantic separation for warnings**: Because the brand accent is warm amber, semantic `warn` states (`BLOCKED`, `TIMEOUT`, Quiet Hours, preview notices) use distinct gold-ochre tokens (`--warn-fg`, `--warn-border`, `--warn-surface`) paired with explicit status labels or inline icons—never relying on hue alone to distinguish brand accent from caution states.
+- **Semantic `ok` and `danger`**: Green (`--ok-*`) marks `MATCH` / valid states; crimson (`--danger-*`) marks `NEGATIVE_VERDICT`, `UNAVAILABLE`, validation errors, and destructive actions.
+- **Verified WCAG 2.2 AA contrast**: Every text/surface pair meets `>= 4.5:1` (body text `>= 7:1`) and every interactive control border (`--control-border`, `--ok-border`, `--warn-border`, `--danger-border`) meets `>= 3:1` non-text contrast in both light and dark modes.
+
+## Named Rules
+
+- **The Single-Token-Block Rule.** Each stylesheet defines exactly one top-level light `:root` block and one `@media (prefers-color-scheme: dark)` `:root` block matching `docs/design/tokens.json`. Zero raw hex, `rgb()`, `hsl()`, `oklch()`, or `oklab()` color literals appear outside those two blocks.
+- **The No-Colored-Card-Edge Rule.** Never put a one-sided thick colored accent border (`border-top`, `border-left`, `border-right`, or `border-bottom` >= `2px`) on any rounded card or callout. Use a uniform `1px` semantic border (`--card-edge`, `--accent`, `--warn-border`, `--ok-border`, `--danger-border`), a subtle tinted surface, and explicit text labels instead.
+- **The 3:1 Control-Border Rule.** Interactive controls (buttons, inputs, selects, textareas) use `--control-border` (`>= 3:1` non-text contrast against both `--bg` and `--surface` in light and dark modes). Passive cards and table dividers use `--card-edge`.
+- **The px-Floored Touch Target Rule.** Phone interactive targets enforce `max(44px, 2.75rem)` height and width (relaxing to `36px` only inside `@media (pointer: fine) and (min-width: 48rem)`), preventing small targets on narrow viewports. Inline hyperlinks inside running prose paragraphs and list sentences follow WCAG 2.2 AA 2.5.8's inline exception; standalone navigation, header, footer, doc-nav, recovery links, summaries, buttons, and form controls always meet the `44px` floor.
+- **The 16px Input Floor Rule.** Every visible `<input>`, `<select>`, and `<textarea>` enforces `font-size: max(16px, 1rem)` so iOS Safari never auto-zooms on focus.
+- **The Scrim-Over-Blur Rule.** Overlays and modal backdrops use `--scrim` (`rgb(0 0 0 / 38%)` light, `rgb(0 0 0 / 68%)` dark) and never `backdrop-filter: blur()`.
+- **The Zero-Runtime-Dependency & Strict CSP Rule.** All public pages load zero external webfonts, zero third-party scripts, zero inline `<style>`, zero `style=""` attributes, zero `on*=` handlers, and zero inline executable `<script>` blocks. Non-executable structured data (`<script type="application/ld+json">`) is permitted and validated as strict JSON.
+- **The Browser Craft Rule.** Every HTML page declares:
+  - `viewport-fit=cover` with no `user-scalable=no` or `maximum-scale=1` zoom lock.
+  - `<meta name="color-scheme" content="light dark">` and dual `<meta name="theme-color">` tags matching `tokens.light.bg` and `tokens.dark.bg`.
+  - Fixed `.top-edge` status-bar strip (`z-index: var(--z-top-edge)`) whose background matches `<meta name="theme-color">`.
+  - `.skip-link` (`z-index: var(--z-skip)`) targeting `<main id="main" tabindex="-1">`.
+  - `min-height: 100dvh` (never `100vh`), explicit property transitions (never `transition: all`), `@media (prefers-reduced-motion: reduce)`, `touch-action: manipulation`, `font-variant-numeric: tabular-nums` on codes/tables/cursors, `text-wrap: balance` on headings, `overflow-wrap: break-word` on prose/inline code (with unbroken tokens inside horizontally scrollable `.table-wrap` containers) for `320px` overflow safety, `::selection`, `caret-color`, `scroll-padding-top`, and dark-calibrated `<option>` styling.
+- **The Pristine-Form Rule.** Interactive forms on `/console/` never display red `.validation-error` banners before user interaction. Submitting an invalid form moves focus to the first invalid control, and copy-status confirmations cancel prior timers without shifting sibling controls.
+
+## Brand Assets & Metadata
+
+- `site/public/favicon.svg` — Geometric Signal Amber-Ink rounded-square mark with a crisp push-signal pulse chevron and terminal node.
+- `site/public/apple-touch-icon.png` — `180×180` PNG export of the brand mark.
+- `site/public/og-image.png` — `1200×630` Signal Amber-Ink social card for Open Graph and Twitter previews.
+- Every HTML page includes `<link rel="icon">`, `<link rel="apple-touch-icon">`, `<link rel="describedby" href="https://waitforgit.dev/llms.txt">`, Open Graph (`og:title`, `og:description`, `og:type`, `og:url`, `og:image`), and `twitter:card`. Non-error pages also include `SoftwareApplication` or `TechArticle` JSON-LD.
+- `404.html` keeps `<meta name="robots" content="noindex" />` and omits both `<link rel="canonical">` and JSON-LD.
+- `site/public/_headers` attaches `Link: <https://waitforgit.dev/.../>; rel="canonical"` to each `.md` mirror so crawlers index canonical HTML pages while AI agents consume `.md` twins cleanly.
+
+## Verification Gates
+
+| Gate | Command | Enforces |
+|---|---|---|
+| Static UI & token parity | `node scripts/check-ui-static.mjs` (also in `pnpm --filter @wfg/site run check`) | `tokens.json` parity, single light/dark `:root`, zero raw colors outside `:root`, no colored card edges, no `transition: all`, no `100vh`, no backdrop blur, no zoom lock, zero inline styles/handlers/scripts, meta & landmark hygiene |
+| Site unit & link tests | `pnpm --filter @wfg/site run check` | Internal link/fragment resolution, HTML↔`.md` H2 parity, `llms.txt`/`sitemap.xml`/`_headers` parity, protocol `EXIT_CODE`/`VerdictSchema` parity, zero currency pricing, `scro` recommendation, `console.js` manifest parity |
+| Headless Chromium + axe | `pnpm --filter @wfg/site run browser` | Every HTML page at `390×844`, `320×568`, and `1280×800` in light & dark: WCAG 2.2 AA (`0` axe violations), zero horizontal overflow, `>= 44×44px` phone touch targets, `>= 16px` inputs, zero nested interactive controls, `theme-color`/`.top-edge` match, focus-not-obscured, pristine console load |

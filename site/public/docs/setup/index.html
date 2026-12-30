@@ -2,22 +2,57 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0e11" />
     <title>Setup Guide — wait-for-git (wfg)</title>
     <meta
       name="description"
       content="Install wfg, authenticate with GitHub Device Flow, mint a subscribe-only Machine Key, and store WFG_API_KEY in scro."
     />
+    <meta property="og:site_name" content="wait-for-git" />
+    <meta property="og:title" content="Setup Guide — wait-for-git (wfg)" />
+    <meta
+      property="og:description"
+      content="Install wfg, authenticate with GitHub Device Flow, mint a subscribe-only Machine Key, and store WFG_API_KEY in scro."
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://waitforgit.dev/docs/setup/" />
+    <meta property="og:image" content="https://waitforgit.dev/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Setup Guide — wait-for-git (wfg)" />
+    <meta
+      name="twitter:description"
+      content="Install wfg, authenticate with GitHub Device Flow, mint a subscribe-only Machine Key, and store WFG_API_KEY in scro."
+    />
+    <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="describedby" href="https://waitforgit.dev/llms.txt" />
     <link rel="canonical" href="https://waitforgit.dev/docs/setup/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs/setup.md" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": "Setup Guide — wait-for-git (wfg)",
+        "url": "https://waitforgit.dev/docs/setup/",
+        "description": "Install wfg, authenticate with GitHub Device Flow, mint a subscribe-only Machine Key, and store WFG_API_KEY in scro."
+      }
+    </script>
   </head>
   <body>
+    <div class="top-edge" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <header class="site-header">
       <div class="header-inner">
         <a class="brand" href="/">
-          <span>wait-for-git</span>
-          <span class="brand-badge">wfg</span>
+          <span translate="no">wait-for-git</span>
+          <span class="brand-badge" translate="no">wfg</span>
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="/docs/" aria-current="page">Docs</a>
@@ -26,7 +61,7 @@
       </div>
     </header>
 
-    <main>
+    <main id="main" tabindex="-1">
       <div class="meta-bar">
         <span>Setup Guide</span>
         <a href="/docs/setup.md">Markdown</a>
@@ -44,7 +79,7 @@
       <p class="lead">Get started with <code>wait-for-git</code> (<code>wfg</code>) in two commands.</p>
 
       <h2>1. Install the CLI</h2>
-      <pre><code>uv tool install wfg
+      <pre tabindex="0"><code>uv tool install wfg
 # or via npm:
 npm install -g wait-for-git</code></pre>
       <p>
@@ -54,7 +89,7 @@ npm install -g wait-for-git</code></pre>
       </p>
 
       <h2>2. Run <code>wfg setup</code></h2>
-      <pre><code>wfg setup</code></pre>
+      <pre tabindex="0"><code>wfg setup</code></pre>
       <p>
         <code>wfg setup</code> performs a one-time <strong>GitHub-only Device Flow</strong> exchange.
         There are no email addresses and no passwords.
@@ -88,7 +123,7 @@ npm install -g wait-for-git</code></pre>
       </p>
 
       <h2>4. Verify with a First Wait</h2>
-      <pre><code>wfg pr 42 ready
+      <pre tabindex="0"><code>wfg pr 42 ready
 wfg watch --repo owner/name --window 5m</code></pre>
 
       <h2>Self-Hosted Onboarding</h2>

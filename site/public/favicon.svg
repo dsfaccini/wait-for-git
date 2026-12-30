@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="wait-for-git">
+  <rect width="512" height="512" rx="112" fill="#9a4d06" />
+  <polyline
+    points="128,184 236,256 128,328"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="44"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <line
+    x1="276"
+    y1="328"
+    x2="348"
+    y2="328"
+    stroke="#ffffff"
+    stroke-width="44"
+    stroke-linecap="round"
+  />
+  <circle cx="384" cy="184" r="34" fill="#ffffff" />
+</svg>

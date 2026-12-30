@@ -2,23 +2,59 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0e11" />
     <meta name="robots" content="noindex" />
     <title>Console &amp; Setup Preview — wait-for-git (wfg)</title>
     <meta
       name="description"
       content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
     />
+    <meta property="og:site_name" content="wait-for-git" />
+    <meta property="og:title" content="Console &amp; Setup Preview — wait-for-git (wfg)" />
+    <meta
+      property="og:description"
+      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://waitforgit.dev/console/" />
+    <meta property="og:image" content="https://waitforgit.dev/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Console &amp; Setup Preview — wait-for-git (wfg)" />
+    <meta
+      name="twitter:description"
+      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+    />
+    <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="describedby" href="https://waitforgit.dev/llms.txt" />
     <link rel="canonical" href="https://waitforgit.dev/console/" />
     <link rel="stylesheet" href="/styles.css" />
     <script src="/console/console.js" defer></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "wait-for-git Console",
+        "applicationCategory": "DeveloperApplication",
+        "url": "https://waitforgit.dev/console/",
+        "description": "Interactive setup command builder and read-only Sovereign App GitHub Manifest generator for wait-for-git (wfg)."
+      }
+    </script>
   </head>
   <body>
+    <div class="top-edge" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <header class="site-header">
       <div class="header-inner">
         <a class="brand" href="/">
-          <span>wait-for-git</span>
-          <span class="brand-badge">wfg</span>
+          <span translate="no">wait-for-git</span>
+          <span class="brand-badge" translate="no">wfg</span>
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="/docs/">Docs</a>
@@ -27,7 +63,7 @@
       </div>
     </header>
 
-    <main>
+    <main id="main" tabindex="-1">
       <h1>Console &amp; Setup</h1>
       <p class="lead">
         Connect GitHub, pick repositories for push delivery, set default Digest Windows and Quiet
@@ -104,11 +140,11 @@
           <div class="code-block-actions">
             <span class="code-label">Generated commands</span>
             <div class="action-inline">
-              <span id="setup-copy-status" class="validation-note inline-status" aria-live="polite"></span>
               <button id="setup-copy-button" class="button" type="button">Copy Commands</button>
+              <span id="setup-copy-status" class="validation-note inline-status" aria-live="polite"></span>
             </div>
           </div>
-          <pre><code id="setup-command-output">uv tool install wfg
+          <pre tabindex="0"><code id="setup-command-output">uv tool install wfg
 wfg setup
 
 # Wait on a pull request via scro:
@@ -177,13 +213,13 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
           <div class="code-block-actions">
             <span class="code-label">Read-only GitHub App Manifest JSON</span>
             <div class="action-inline">
-              <span id="manifest-copy-status" class="validation-note inline-status" aria-live="polite"></span>
               <button id="manifest-copy-button" class="button" type="button" disabled>
                 Copy Manifest JSON
               </button>
+              <span id="manifest-copy-status" class="validation-note inline-status" aria-live="polite"></span>
             </div>
           </div>
-          <pre><code id="manifest-json-output">{
+          <pre tabindex="0"><code id="manifest-json-output">{
   "name": "wait-for-git Sovereign",
   "url": "https://api.example.com",
   "description": "Read-only webhook delivery for wait-for-git (wfg)",
@@ -262,9 +298,9 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
         </div>
         <ul class="checkbox-list" aria-label="Authorized repositories preview">
           <li>
-            <input id="repo-example" type="checkbox" disabled />
-            <label for="repo-example" class="checkbox-label">
-              Authorized repositories appear after GitHub App installation.
+            <label for="repo-example" class="checkbox-row">
+              <input id="repo-example" type="checkbox" disabled />
+              <span>Authorized repositories appear after GitHub App installation.</span>
             </label>
           </li>
         </ul>
@@ -316,7 +352,7 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
         (<code>wfg_...</code>) hashed with SHA-256 at rest. It carries zero GitHub code-read or
         mutation privileges. The rows below are illustrative examples.
       </p>
-      <div class="table-wrap">
+      <div class="table-wrap" tabindex="0">
         <table>
           <thead>
             <tr>

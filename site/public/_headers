@@ -4,3 +4,21 @@
   X-Frame-Options: DENY
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
   Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action https://github.com; base-uri 'self'; frame-ancestors 'none'
+
+/docs.md
+  Link: <https://waitforgit.dev/docs/>; rel="canonical"
+
+/docs/setup.md
+  Link: <https://waitforgit.dev/docs/setup/>; rel="canonical"
+
+/docs/cli.md
+  Link: <https://waitforgit.dev/docs/cli/>; rel="canonical"
+
+/docs/continuous-watch.md
+  Link: <https://waitforgit.dev/docs/continuous-watch/>; rel="canonical"
+
+/docs/self-hosting.md
+  Link: <https://waitforgit.dev/docs/self-hosting/>; rel="canonical"
+
+/docs/security.md
+  Link: <https://waitforgit.dev/docs/security/>; rel="canonical"
