@@ -1,21 +1,32 @@
+import { z } from "zod";
 import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
 import {
+  DEFAULT_GITHUB_OAUTH_BASE_URL,
   GitHubInstallationReposResponseSchema,
   GitHubInstallationsResponseSchema,
+  validateAndNormalizeGitHubBaseUrl,
   type GitHubAuthClient,
   type GitHubInstallationReposResponse,
   type GitHubInstallationsResponse,
 } from "./device-flow.js";
-import { isForbiddenHost } from "./manifest.js";
+
+export { DEFAULT_GITHUB_OAUTH_BASE_URL };
 
 export const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
 export const DEFAULT_GITHUB_REST_TIMEOUT_MS = 10_000;
 export const MAX_GITHUB_REST_TIMEOUT_MS = 60_000;
+const MAX_OAUTH_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
 const PER_PAGE = 100;
 const MAX_PAGES = PLATFORM_LIMITS.maxPagesPerGitHubList;
 const PRINTABLE_NON_WS_ASCII_REGEX = /^[\x21-\x7e]+$/;
 const LINK_NEXT_REL_REGEX = /;\s*rel="next"/i;
+
+const GitHubOAuthTokenResponseSchema = z.object({
+  access_token: z.string().min(10).max(512).optional(),
+  token_type: z.string().optional(),
+  error: z.string().optional(),
+});
 
 export interface GitHubRestAuthClientOptions {
   readonly apiBaseUrl?: string;
@@ -25,48 +36,164 @@ export interface GitHubRestAuthClientOptions {
   readonly maxPages?: number;
 }
 
-function isStrictLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === "127.0.0.1" || lower === "localhost" || lower === "[::1]";
+export interface ExchangeGitHubOAuthCodeInput {
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly code: string;
+  readonly codeVerifier: string;
+  readonly redirectUri: string;
+  readonly oauthBaseUrl?: string;
+  readonly allowLoopbackHttp?: boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
 }
 
-function validateAndNormalizeApiBaseUrl(
-  rawBaseUrl: string,
-  allowLoopbackHttp: boolean,
-): string {
-  let parsed: URL;
+export type ExchangeGitHubOAuthCodeResult =
+  | { readonly ok: true; readonly accessToken: string }
+  | { readonly ok: false; readonly error: string };
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string | null> {
+  const declared = response.headers.get("Content-Length");
+  if (declared !== null) {
+    const parsedLength = Number(declared);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (response.body === null) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    parsed = new URL(rawBaseUrl);
+    while (true) {
+      const next = await reader.read();
+      if (next.done) {
+        break;
+      }
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(next.value);
+    }
   } catch {
-    throw new Error("GitHub API base URL must be a valid URL");
+    return null;
   }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(merged);
+}
+
+export async function exchangeGitHubOAuthCode(
+  input: ExchangeGitHubOAuthCodeInput,
+): Promise<ExchangeGitHubOAuthCodeResult> {
+  const clientId = input.clientId.trim();
+  const clientSecret = input.clientSecret.trim();
+  const code = input.code.trim();
+  const codeVerifier = input.codeVerifier.trim();
+  const redirectUri = input.redirectUri.trim();
   if (
-    parsed.username.length > 0 ||
-    parsed.password.length > 0 ||
-    parsed.search.length > 0 ||
-    parsed.hash.length > 0
+    clientId.length === 0 ||
+    clientSecret.length === 0 ||
+    code.length === 0 ||
+    codeVerifier.length === 0 ||
+    redirectUri.length === 0
   ) {
-    throw new Error(
-      "GitHub API base URL must not include credentials, query parameters, or fragments",
+    return { ok: false, error: "invalid_oauth_exchange_input" };
+  }
+
+  let baseUrl: string;
+  try {
+    baseUrl = validateAndNormalizeGitHubBaseUrl(
+      input.oauthBaseUrl ?? DEFAULT_GITHUB_OAUTH_BASE_URL,
+      input.allowLoopbackHttp === true,
+      "GitHub OAuth base URL",
     );
+  } catch {
+    return { ok: false, error: "invalid_oauth_base_url" };
   }
-  if (isStrictLoopbackHost(parsed.hostname)) {
-    if (!allowLoopbackHttp) {
-      throw new Error("Loopback GitHub API base URL is disabled");
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("Loopback GitHub API base URL must use http:// or https://");
-    }
-  } else {
-    if (parsed.protocol !== "https:") {
-      throw new Error("GitHub API base URL must use HTTPS");
-    }
-    if (isForbiddenHost(parsed.hostname)) {
-      throw new Error("GitHub API base URL host is disallowed");
-    }
+
+  const timeoutMs = input.timeoutMs ?? DEFAULT_GITHUB_REST_TIMEOUT_MS;
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > MAX_GITHUB_REST_TIMEOUT_MS
+  ) {
+    return { ok: false, error: "invalid_oauth_timeout" };
   }
-  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
-  return `${parsed.origin}${trimmedPath}`;
+
+  const fetchFn = input.fetchImpl ?? fetch;
+  const form = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    code,
+    code_verifier: codeVerifier,
+    redirect_uri: redirectUri,
+  });
+
+  let response: Response;
+  try {
+    response = await fetchFn(`${baseUrl}/login/oauth/access_token`, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "wait-for-git",
+      },
+      body: form.toString(),
+    });
+  } catch {
+    return { ok: false, error: "oauth_exchange_network_error" };
+  }
+
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, error: "oauth_exchange_redirect_rejected" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    return { ok: false, error: "oauth_exchange_failed" };
+  }
+
+  const text = await readBoundedResponseText(response, MAX_OAUTH_TOKEN_RESPONSE_BYTES);
+  if (text === null) {
+    return { ok: false, error: "oauth_exchange_invalid_response" };
+  }
+
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "oauth_exchange_invalid_json" };
+  }
+
+  const parsed = GitHubOAuthTokenResponseSchema.safeParse(decoded);
+  if (!parsed.success) {
+    return { ok: false, error: "oauth_exchange_invalid_response" };
+  }
+  if (parsed.data.error !== undefined || parsed.data.access_token === undefined) {
+    return { ok: false, error: "oauth_code_rejected" };
+  }
+  if (!PRINTABLE_NON_WS_ASCII_REGEX.test(parsed.data.access_token)) {
+    return { ok: false, error: "oauth_exchange_invalid_token" };
+  }
+  return { ok: true, accessToken: parsed.data.access_token };
 }
 
 function assertValidToken(token: string): void {
@@ -80,7 +207,11 @@ export function createGitHubRestAuthClient(
 ): GitHubAuthClient {
   const rawBaseUrl = options.apiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL;
   const allowLoopbackHttp = options.allowLoopbackHttp === true;
-  const baseUrl = validateAndNormalizeApiBaseUrl(rawBaseUrl, allowLoopbackHttp);
+  const baseUrl = validateAndNormalizeGitHubBaseUrl(
+    rawBaseUrl,
+    allowLoopbackHttp,
+    "GitHub API base URL",
+  );
   const timeoutMs = options.timeoutMs ?? DEFAULT_GITHUB_REST_TIMEOUT_MS;
   if (
     !Number.isSafeInteger(timeoutMs) ||

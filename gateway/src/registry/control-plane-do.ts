@@ -28,17 +28,20 @@ import {
 import {
   PLATFORM_LIMITS,
   RateBudgetWindowKindSchema,
+  computeUtcWindow,
   type RateBudgetWindowKind,
 } from "../policies/platform-limits.js";
 import {
   CustodyViolationError,
   DEFAULT_MAX_ACTIVE_KEYS_PER_OWNER,
+  DEFAULT_MAX_ACTIVE_OAUTH_CHALLENGES,
   DEFAULT_MAX_GLOBAL_REGISTERED_OWNERS,
   DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE,
   GlobalOwnerLimitError,
   MachineKeyLimitError,
+  OAuthChallengeLimitError,
   RelayChallengeLimitError,
   RelayTargetBindingSchema,
   RelayTargetLimitError,
@@ -52,6 +55,7 @@ import {
   isCustodyViolationError,
   isGlobalOwnerLimitError,
   isMachineKeyLimitError,
+  isOAuthChallengeLimitError,
   isRelayChallengeLimitError,
   isRelayTargetLimitError,
   type RateBudgetResult,
@@ -466,6 +470,24 @@ const WebhookAdmitResponseSchema = z.union([
 ]);
 
 export type WebhookAdmitResult = z.infer<typeof WebhookAdmitResponseSchema>;
+
+export const DailyPlatformStatsSchema = z
+  .object({
+    utcDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    webhooksToday: z.number().int().nonnegative(),
+    authExchangesToday: z.number().int().nonnegative(),
+    relayDeliveriesToday: z.number().int().nonnegative(),
+    registeredOwners: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type DailyPlatformStats = z.infer<typeof DailyPlatformStatsSchema>;
+
+const StatsDailyRequestSchema = z
+  .object({
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
 
 async function parseJsonRequest(
   request: Request,
@@ -1093,6 +1115,34 @@ export class ControlPlaneDO implements DurableObject {
           return Response.json(outcome, { status: 200 });
         }
 
+        case "/internal/stats/daily": {
+          const parsed = StatsDailyRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const effectiveNowMs = parsed.data.nowMs ?? Date.now();
+          const stats: DailyPlatformStats = {
+            utcDay: computeUtcWindow("utc_day", effectiveNowMs).windowId,
+            webhooksToday: this.rateBudgets.readCount(
+              "global:webhooks",
+              "utc_day",
+              effectiveNowMs,
+            ),
+            authExchangesToday: this.rateBudgets.readCount(
+              "global:auth_exchanges",
+              "utc_day",
+              effectiveNowMs,
+            ),
+            relayDeliveriesToday: this.rateBudgets.readCount(
+              "global:relay_deliveries",
+              "utc_day",
+              effectiveNowMs,
+            ),
+            registeredOwners: this.keys.countActiveOwners(),
+          };
+          return Response.json(stats, { status: 200 });
+        }
+
         default: {
           return Response.json({ error: "not_found" }, { status: 404 });
         }
@@ -1112,6 +1162,12 @@ export class ControlPlaneDO implements DurableObject {
       }
       if (isMachineKeyLimitError(error)) {
         return Response.json({ error: "key_limit_exceeded" }, { status: 429 });
+      }
+      if (isOAuthChallengeLimitError(error)) {
+        return Response.json(
+          { error: "oauth_challenge_limit_exceeded" },
+          { status: 429 },
+        );
       }
       if (isRelayTargetLimitError(error)) {
         return Response.json(
@@ -1196,6 +1252,9 @@ export class RemoteControlPlaneClient
             ? DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE
             : DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
         );
+      }
+      if (path === "/internal/oauth/set") {
+        throw new OAuthChallengeLimitError(DEFAULT_MAX_ACTIVE_OAUTH_CHALLENGES);
       }
       if (path === "/internal/relay/challenge/set") {
         throw new RelayChallengeLimitError(DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER);
@@ -1747,6 +1806,16 @@ export class RemoteControlPlaneClient
         nowMs: input.nowMs,
       },
       WebhookAdmitResponseSchema,
+    );
+  }
+
+  public async getDailyStats(nowMs?: number): Promise<DailyPlatformStats> {
+    return this.postJson(
+      "/internal/stats/daily",
+      {
+        ...(nowMs !== undefined ? { nowMs } : {}),
+      },
+      DailyPlatformStatsSchema,
     );
   }
 }

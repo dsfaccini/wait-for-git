@@ -279,6 +279,11 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
     expect(adminBody).toMatch(/\blimits\s*=\s*\{\s*cpu_ms\s*=\s*50\s*\}/);
     expect(adminBody).toContain('name = "ACCESS_AUD"');
     expect(adminBody).toContain('name = "ACCESS_TEAM_DOMAIN"');
+    expect(adminBody).toMatch(/\bname\s*=\s*"CONTROL_PLANE"/);
+    expect(adminBody).toMatch(/\bclass_name\s*=\s*"ControlPlaneDO"/);
+    expect(adminBody).toMatch(
+      /\bscript_name\s*=\s*cloudflare_workers_script\.gateway\.script_name\b/,
+    );
   });
 
   it("enforces zone TLS hardening settings in infra/tls.tf", () => {

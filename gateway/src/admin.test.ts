@@ -346,7 +346,130 @@ describe("admin Worker fetch handler", () => {
       );
       expect(badEnvRes.status).toBe(503);
       expect(badEnvRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(badEnvRes.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+      expect(badEnvRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(badEnvRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
       expect(await badEnvRes.json()).toEqual({ error: "admin_access_not_configured" });
     }
+  });
+
+  it("protects GET / and GET /robots.txt behind Access JWT and renders security headers on denials", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+    for (const path of ["/", "/robots.txt"]) {
+      const response = await handler(
+        new Request(`https://admin.waitforgit.dev${path}`),
+        validEnv,
+      );
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+      expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    }
+
+    const token = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+    });
+    const robotsRes = await handler(
+      new Request("https://admin.waitforgit.dev/robots.txt", {
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      }),
+      validEnv,
+    );
+    expect(robotsRes.status).toBe(200);
+    expect(robotsRes.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(robotsRes.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+    expect(await robotsRes.text()).toBe("User-agent: *\nDisallow: /\n");
+
+    const robotsPost = await handler(
+      new Request("https://admin.waitforgit.dev/robots.txt", {
+        method: "POST",
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      }),
+      validEnv,
+    );
+    expect(robotsPost.status).toBe(405);
+
+    const rootPost = await handler(
+      new Request("https://admin.waitforgit.dev/", {
+        method: "POST",
+        headers: { [CF_ACCESS_JWT_HEADER]: token },
+      }),
+      validEnv,
+    );
+    expect(rootPost.status).toBe(405);
+  });
+
+  it("renders Signal Amber-Ink HTML status dashboard with and without CONTROL_PLANE binding and escapes claims", async () => {
+    const handler = createAdminFetch({ jwks, nowSec: () => NOW_SEC });
+    const xssToken = await signJwt(privateKey, kid, {
+      iss: TEST_ISSUER,
+      aud: TEST_AUDIENCE,
+      exp: NOW_SEC + 300,
+      email: '<script>alert("x")</script>@example.com',
+      sub: 'sub-<img src=x onerror=1>',
+    });
+
+    const withoutCp = await handler(
+      new Request("https://admin.waitforgit.dev/", {
+        headers: { [CF_ACCESS_JWT_HEADER]: xssToken },
+      }),
+      {
+        ...validEnv,
+        WFG_GLOBAL_INGEST_PAUSED: "true",
+      },
+    );
+    expect(withoutCp.status).toBe(200);
+    expect(withoutCp.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(withoutCp.headers.get("Cache-Control")).toBe("no-store");
+    expect(withoutCp.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+    expect(withoutCp.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(withoutCp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const csp = withoutCp.headers.get("Content-Security-Policy") ?? "";
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toMatch(/style-src 'nonce-[0-9a-f]{32}'/);
+    expect(csp).not.toContain("unsafe-inline");
+    expect(csp).not.toContain("script-src");
+
+    const htmlNoCp = await withoutCp.text();
+    expect(htmlNoCp).toContain("Paused");
+    expect(htmlNoCp).toContain("unavailable");
+    expect(htmlNoCp).not.toContain("<script>alert");
+    expect(htmlNoCp).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;@example.com");
+    expect(htmlNoCp).toContain("sub-&lt;img src=x onerror=1&gt;");
+    expect(htmlNoCp).not.toContain('style="');
+    expect(htmlNoCp).toContain("0123456789ab\u2026");
+
+    const withCp = await handler(
+      new Request("https://admin.waitforgit.dev/", {
+        headers: { [CF_ACCESS_JWT_HEADER]: xssToken },
+      }),
+      {
+        ...validEnv,
+        CONTROL_PLANE: {
+          getByName: () => ({
+            fetch: async () =>
+              Response.json({
+                utcDay: "2026-12-26",
+                webhooksToday: 1234,
+                authExchangesToday: 12,
+                relayDeliveriesToday: 45,
+                registeredOwners: 7,
+              }),
+          }),
+        },
+      },
+    );
+    expect(withCp.status).toBe(200);
+    const htmlWithCp = await withCp.text();
+    expect(htmlWithCp).toContain("Active");
+    expect(htmlWithCp).toContain("2026-12-26");
+    expect(htmlWithCp).toContain("1,234 / 250,000");
+    expect(htmlWithCp).toContain("12 / 1,000");
+    expect(htmlWithCp).toContain("45 / 25,000");
+    expect(htmlWithCp).toContain("7 / 5,000");
+    expect(htmlWithCp).toContain("<meter");
   });
 });

@@ -4,8 +4,10 @@ import {
   InMemoryMachineKeyStore,
   canSubscribeRepo,
   createGitHubRestAuthClient,
+  exchangeGitHubOAuthCode,
   normalizeRepoSlug,
   sha256Hex,
+  type ExchangeGitHubOAuthCodeResult,
   type GitHubAuthClient,
   type MachineKeyRecord,
   type MachineKeyStore,
@@ -40,6 +42,7 @@ import {
   type OAuthChallengeStore,
   type RelayChallengeStore,
   type RepoStateQueryResult,
+  type WebOAuthConfig,
   type WebhookDispatchResult,
 } from "./hub-runtime.js";
 import {
@@ -72,6 +75,10 @@ export interface Env {
   readonly CONTROL_PLANE?: RepoHubBinding;
   readonly GITHUB_WEBHOOK_SECRET?: string;
   readonly GITHUB_API_BASE_URL?: string;
+  readonly GITHUB_CLIENT_ID?: string;
+  readonly GITHUB_CLIENT_SECRET?: string;
+  readonly GITHUB_OAUTH_BASE_URL?: string;
+  readonly CONSOLE_ORIGIN?: string;
   readonly WFG_ALLOW_LOOPBACK_GITHUB?: string;
   readonly RELAY_SIGNING_SECRET?: string;
   readonly RELAY_DEFAULT_MONTHLY_LIMIT?: string;
@@ -88,10 +95,17 @@ export interface ExecutionContextLike {
 
 export interface WorkerFetchOptions {
   readonly github?: GitHubAuthClient;
+  readonly oauthCodeExchanger?: (input: {
+    readonly code: string;
+    readonly codeVerifier: string;
+    readonly redirectUri: string;
+  }) => Promise<ExchangeGitHubOAuthCodeResult>;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
   readonly nowMs?: () => number;
 }
+
+const DEFAULT_GITHUB_CLIENT_ID = "Iv23ligue05Cj4yzMH3I";
 
 const REVOKED_KEY_RETENTION_MS = 48 * 3600 * 1000;
 const MAX_SEEDED_REPO_INSTALLATIONS = 200;
@@ -988,7 +1002,10 @@ export function createWorkerFetch(
     let admittedRelayTargets: readonly RelayTargetBinding[] | undefined;
 
     let github: GitHubAuthClient | undefined = options.github;
-    if (github === undefined && reqPathname === "/v1/auth/exchange") {
+    if (
+      github === undefined &&
+      (reqPathname === "/v1/auth/exchange" || reqPathname === "/v1/auth/github/callback")
+    ) {
       try {
         github = createGitHubRestAuthClient({
           ...(env.GITHUB_API_BASE_URL !== undefined && env.GITHUB_API_BASE_URL.trim().length > 0
@@ -997,17 +1014,52 @@ export function createWorkerFetch(
           allowLoopbackHttp: env.WFG_ALLOW_LOOPBACK_GITHUB === "true",
         });
       } catch {
-        return Response.json(
-          { error: "github_auth_client_misconfigured" },
-          {
-            status: 503,
-            headers: {
-              "Cache-Control": "no-store",
-              Pragma: "no-cache",
+        if (reqPathname === "/v1/auth/exchange") {
+          return Response.json(
+            { error: "github_auth_client_misconfigured" },
+            {
+              status: 503,
+              headers: {
+                "Cache-Control": "no-store",
+                Pragma: "no-cache",
+              },
             },
-          },
-        );
+          );
+        }
       }
+    }
+
+    const clientIdRaw = env.GITHUB_CLIENT_ID?.trim() ?? "";
+    const effectiveClientId =
+      clientIdRaw.length > 0 ? clientIdRaw : DEFAULT_GITHUB_CLIENT_ID;
+    const clientSecret = env.GITHUB_CLIENT_SECRET?.trim() ?? "";
+    const oauthBaseUrlRaw = env.GITHUB_OAUTH_BASE_URL?.trim() ?? "";
+    const allowLoopbackHttp = env.WFG_ALLOW_LOOPBACK_GITHUB === "true";
+
+    let webOAuth: WebOAuthConfig | undefined;
+    if (options.oauthCodeExchanger !== undefined) {
+      webOAuth = {
+        clientId: effectiveClientId,
+        ...(oauthBaseUrlRaw.length > 0 ? { oauthBaseUrl: oauthBaseUrlRaw } : {}),
+        allowLoopbackHttp,
+        exchangeCode: options.oauthCodeExchanger,
+      };
+    } else if (clientSecret.length > 0) {
+      webOAuth = {
+        clientId: effectiveClientId,
+        ...(oauthBaseUrlRaw.length > 0 ? { oauthBaseUrl: oauthBaseUrlRaw } : {}),
+        allowLoopbackHttp,
+        exchangeCode: (input) =>
+          exchangeGitHubOAuthCode({
+            clientId: effectiveClientId,
+            clientSecret,
+            code: input.code,
+            codeVerifier: input.codeVerifier,
+            redirectUri: input.redirectUri,
+            ...(oauthBaseUrlRaw.length > 0 ? { oauthBaseUrl: oauthBaseUrlRaw } : {}),
+            allowLoopbackHttp,
+          }),
+      };
     }
 
     const resolveKnownRepoInstallations = async (
@@ -1055,6 +1107,8 @@ export function createWorkerFetch(
         ? { webhookSecret: env.GITHUB_WEBHOOK_SECRET }
         : {}),
       ...(github !== undefined ? { github } : {}),
+      ...(webOAuth !== undefined ? { webOAuth } : {}),
+      ...(env.CONSOLE_ORIGIN !== undefined ? { consoleOrigin: env.CONSOLE_ORIGIN } : {}),
       keyStore: controlPlane ?? sharedKeyStore,
       installationRegistry: sharedInstallationRegistry,
       ...(controlPlane !== undefined
@@ -1089,6 +1143,19 @@ export function createWorkerFetch(
         ? {
             isGlobalWebhookTripped: (nowMs) => getTrippedBudget("webhooks", nowMs),
             isGlobalAuthExchangeTripped: (nowMs) => getTrippedBudget("auth_exchanges", nowMs),
+            checkOAuthStartBudget: async (nowMs) => {
+              const result = await controlPlane.consumeBudget(
+                "global:oauth_starts",
+                "utc_day",
+                limits.maxGlobalAuthExchangesPerDay * 2,
+                nowMs,
+              );
+              return {
+                allowed: result.allowed,
+                retryAfterSeconds: result.retryAfterSeconds,
+                resetAt: result.resetAt,
+              };
+            },
             admitWebhook: async (input) => {
               const tripped = getTrippedBudget("webhooks", input.nowMs);
               if (tripped !== null) {

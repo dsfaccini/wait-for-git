@@ -129,7 +129,16 @@ function buildEdgePrecheckExpression(
     .map((route) => route.path);
   if (machineKeyPaths.length > 0) {
     clauses.push(
-      `(${formatPathMatch(machineKeyPaths)} and (not has_key(http.request.headers, "authorization") or not starts_with(lower(http.request.headers["authorization"][0]), "bearer wfg_")))`,
+      `(${formatPathMatch(machineKeyPaths)} and http.request.method ne "OPTIONS" and (not has_key(http.request.headers, "authorization") or not starts_with(lower(http.request.headers["authorization"][0]), "bearer wfg_")))`,
+    );
+  }
+
+  const corsPaths = routes
+    .filter((route) => route.allowCors === true)
+    .map((route) => route.path);
+  if (corsPaths.length > 0) {
+    clauses.push(
+      `(${formatPathMatch(corsPaths)} and http.request.method eq "OPTIONS" and not has_key(http.request.headers, "origin"))`,
     );
   }
 

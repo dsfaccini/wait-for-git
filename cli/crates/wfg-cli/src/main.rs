@@ -1052,7 +1052,7 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
 
     if args.self_hosted && args.own_app {
         eprintln!(
-            "Sovereign App mode:\n  1. Run `wfg setup --self-hosted --own-app --gateway-url {gateway_url} --print-manifest` to print the minimal read-only GitHub App Manifest JSON.\n  2. Create your private GitHub App via the 2-click manifest flow (hook_attributes.url: {gateway_url}/webhooks/github, redirect_url: {gateway_url}/v1/auth/github/callback).\n  3. Guide: https://waitforgit.dev/docs/self-hosting/"
+            "Sovereign App mode:\n  1. Open https://waitforgit.dev/console/#sovereign-manifest for the 2-click manifest flow (or run `wfg setup --self-hosted --own-app --gateway-url {gateway_url} --print-manifest`).\n  2. GitHub will register your private read-only App with hook_attributes.url: {gateway_url}/webhooks/github and redirect_url: {gateway_url}/v1/auth/github/callback.\n  3. Guide: https://waitforgit.dev/docs/self-hosting/"
         );
     } else if args.self_hosted {
         eprintln!(
@@ -1121,7 +1121,7 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
             &client_id,
             |code| {
                 eprintln!(
-                    "Open {} and enter code: {}",
+                    "Open {} and enter code: {}\nZero repository code (contents) access requested.",
                     code.verification_uri, code.user_code
                 );
             },
