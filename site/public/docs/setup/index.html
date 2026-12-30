@@ -35,6 +35,7 @@
     <link rel="canonical" href="https://waitforgit.dev/docs/setup/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs/setup.md" />
+    <script src="/site.js" defer></script>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -62,18 +63,18 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <div class="meta-bar">
-        <span>Setup Guide</span>
-        <a href="/docs/setup.md">Markdown</a>
+      <div class="doc-bar">
+        <nav class="doc-nav" aria-label="Documentation sections">
+          <a href="/docs/">Overview</a>
+          <a href="/docs/setup/" aria-current="page">Setup</a>
+          <a href="/docs/cli/">CLI</a>
+          <a href="/docs/continuous-watch/">Continuous Watch</a>
+          <a href="/docs/self-hosting/">Self-Hosting</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/docs/glossary/">Glossary</a>
+        </nav>
+        <a class="doc-md-link" href="/docs/setup.md">Markdown</a>
       </div>
-      <nav class="doc-nav" aria-label="Documentation sections">
-        <a href="/docs/">Overview</a>
-        <a href="/docs/setup/" aria-current="page">Setup</a>
-        <a href="/docs/cli/">CLI</a>
-        <a href="/docs/continuous-watch/">Continuous Watch</a>
-        <a href="/docs/self-hosting/">Self-Hosting</a>
-        <a href="/docs/security/">Security</a>
-      </nav>
 
       <h1>Setup Guide</h1>
       <p class="lead">Get started with <code>wait-for-git</code> (<code>wfg</code>) in two commands.</p>
@@ -98,13 +99,26 @@ npm install -g wait-for-git</code></pre>
         <li>Authenticate with GitHub in your browser using the Device Flow code.</li>
         <li>Choose the GitHub App installation and repositories you want to watch.</li>
         <li>
-          The Gateway verifies your authorized installations and repositories, exchanges the GitHub
-          OAuth token once, and discards the raw <code>ghu_...</code> token immediately.
+          The
+          <a
+            class="term"
+            href="/docs/glossary/#term-gateway"
+            data-term="A Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates wfg_ Machine Keys, enforces edge route policies, and routes traffic to the target RepoHub or stateless relay target."
+            >Gateway</a
+          >
+          verifies your authorized installations and repositories, exchanges the GitHub OAuth token
+          once, and discards the raw <code>ghu_...</code> token immediately.
         </li>
         <li>
-          A revocable, subscribe-only 256-bit <strong>Machine Key</strong> (<code>wfg_...</code>) is
-          minted and returned once. <code>ControlPlaneDO</code> (the Gateway control plane) stores
-          only its SHA-256 hash.
+          A revocable, subscribe-only 256-bit
+          <a
+            class="term"
+            href="/docs/glossary/#term-machine-key"
+            data-term="A revocable, subscribe-only 256-bit opaque bearer token (wfg_...) minted during wfg setup after a one-time GitHub OAuth Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or mutation privileges."
+            ><strong>Machine Key</strong></a
+          >
+          (<code>wfg_...</code>) is minted and returned once. <code>ControlPlaneDO</code> (the
+          Gateway control plane) stores only its SHA-256 hash.
         </li>
       </ol>
 
@@ -128,10 +142,22 @@ wfg watch --repo owner/name --window 5m</code></pre>
 
       <h2>Self-Hosted Onboarding</h2>
       <ul>
-        <li><strong>Official App Relay</strong>: <code>wfg setup --self-hosted</code></li>
         <li>
-          <strong>Sovereign App (2-click GitHub App Manifest)</strong>:
-          <code>wfg setup --self-hosted --own-app</code>
+          <a
+            class="term"
+            href="/docs/glossary/#term-official-app-relay"
+            data-term="A self-hosted mode in which the official wait-for-git GitHub App verifies incoming GitHub webhooks and statelessly forwards the signed payload to a domain-verified self-hosted Gateway up to its plan's monthly delivery allowance."
+            ><strong>Official App Relay</strong></a
+          >: <code>wfg setup --self-hosted</code>
+        </li>
+        <li>
+          <a
+            class="term"
+            href="/docs/glossary/#term-sovereign-app"
+            data-term="A self-hosted mode (wfg setup --self-hosted --own-app) that uses the 2-click GitHub App Manifest flow to create the operator's own private GitHub App delivering webhooks directly from GitHub to the operator's Gateway."
+            ><strong>Sovereign App</strong></a
+          >
+          (2-click GitHub App Manifest): <code>wfg setup --self-hosted --own-app</code>
         </li>
       </ul>
       <p>

@@ -31,6 +31,11 @@ export const DOC_PAGES: readonly DocPageEntry[] = [
     mdFile: "docs/security.md",
     alternateHref: "/docs/security.md",
   },
+  {
+    htmlFile: "docs/glossary/index.html",
+    mdFile: "docs/glossary.md",
+    alternateHref: "/docs/glossary.md",
+  },
 ];
 
 export const REQUIRED_PUBLIC_FILES: readonly string[] = [
@@ -38,6 +43,7 @@ export const REQUIRED_PUBLIC_FILES: readonly string[] = [
   "404.html",
   "_headers",
   "styles.css",
+  "site.js",
   "favicon.svg",
   "apple-touch-icon.png",
   "og-image.png",
@@ -56,7 +62,7 @@ const ALT_MARKDOWN_REGEX =
 const ALT_MARKDOWN_REVERSED_REGEX =
   /<link\b[^>]*type="text\/markdown"[^>]*rel="alternate"[^>]*href="([^"]+)"/i;
 const LLMS_MD_REGEX = /(?:https:\/\/waitforgit\.dev)?(\/docs(?:\/[a-z0-9-]+)*\.md)\b/g;
-const ANY_HTTPS_URL_REGEX = /https:\/\/[^\s)>\]"'`,\\]+/g;
+const ANY_HTTPS_URL_REGEX = /https:\/\/[^\s)>\]"'`,\\<]+/g;
 const MARKDOWN_LINK_REGEX = /\[[^\]]+\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
 const SITEMAP_LOC_REGEX = /<loc>([^<]+)<\/loc>/gi;
 const HEADING_TAG_REGEX = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;

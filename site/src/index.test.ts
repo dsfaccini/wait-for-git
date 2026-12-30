@@ -562,7 +562,7 @@ describe("@wfg/site verification", () => {
 
     const sitemapXml = readPublic("sitemap.xml");
     const urls = extractSitemapUrls(sitemapXml);
-    expect(urls.length).toBe(7);
+    expect(urls.length).toBe(8);
     for (const url of urls) {
       const parsed = new URL(url);
       expect(parsed.hostname).toBe(SITE_DOMAIN);
@@ -826,5 +826,29 @@ describe("@wfg/site verification", () => {
       }
     }
     expect(checkedCount).toBeGreaterThanOrEqual(14);
+  });
+
+  it("keeps docs/glossary HTML and Markdown in exact H2 and fragment parity with root GLOSSARY.md", () => {
+    const rootGlossary = readFileSync(join(REPO_ROOT, "GLOSSARY.md"), "utf8");
+    const rootTerms = extractMarkdownH2Headings(rootGlossary);
+    expect(rootTerms.length).toBe(13);
+
+    const glossaryMd = readPublic("docs/glossary.md");
+    const glossaryHtml = readPublic("docs/glossary/index.html");
+
+    const mdTerms = extractMarkdownH2Headings(glossaryMd);
+    const htmlTerms = extractHtmlHeadings(glossaryHtml)
+      .filter((heading) => heading.level === 2)
+      .map((heading) => heading.text);
+
+    expect(mdTerms).toEqual(rootTerms);
+    expect(htmlTerms).toEqual(rootTerms);
+
+    const htmlIds = extractElementIds(glossaryHtml);
+    for (const term of rootTerms) {
+      const slug = term.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      const id = `term-${slug}`;
+      expect(htmlIds.has(id), `docs/glossary/index.html missing #${id} for "${term}"`).toBe(true);
+    }
   });
 });

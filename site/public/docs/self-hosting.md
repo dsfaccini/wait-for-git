@@ -33,25 +33,33 @@ This uses GitHub's 2-click App Manifest flow to register a private **Sovereign A
 
 ## Gateway Secrets and Environment Variables
 
-Configure these secrets and environment variables on your self-hosted Workers deployment:
+Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Access JWT verification):
 
-- `GITHUB_WEBHOOK_SECRET` — HMAC-SHA256 webhook verification secret matching your GitHub App.
-- `RELAY_SIGNING_SECRET` — HMAC secret used to sign Official App Relay forwarded webhook deliveries.
-- `RELAY_DEFAULT_MONTHLY_LIMIT` — Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets (default `2,500`, clamped to `<= 2,500`).
-- `WFG_GLOBAL_INGEST_PAUSED` — Set to `"true"` to pause webhook ingestion and `/v1/auth/exchange` (`503 service_paused` with `Retry-After: 300`).
-- `WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY` — Optional global daily webhook budget (default `250,000`, clamped to `<= 250,000`).
-- `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY` — Optional per-owner daily webhook budget (default `10,000`, clamped to `<= 10,000`).
-- `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY` — Optional global daily `/v1/auth/exchange` budget (default `1,000`, clamped to `<= 1,000`).
-- `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY` — Optional global daily Official App Relay delivery budget (default `25,000`, clamped to `<= 25,000`).
-- `GITHUB_API_BASE_URL` — Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
-- `ACCESS_AUD` — Cloudflare Access application audience tag bound to `wfg-admin`.
-- `ACCESS_TEAM_DOMAIN` — Cloudflare Zero Trust team domain bound to `wfg-admin`.
-- `ACCESS_MIN_RSA_MODULUS_BITS` — Optional minimum RSA modulus bit length enforced by `wfg-admin` on Cloudflare Access JWKS keys (default `2048` to match Cloudflare Zero Trust's managed `/cdn-cgi/access/certs` `RS256` keys; set `"3072"` when using >= 3072-bit RSA signing keys).
+| Variable | Default / Bound | Purpose |
+| --- | --- | --- |
+| `GITHUB_WEBHOOK_SECRET` | Secret (required) | HMAC-SHA256 webhook verification secret matching your GitHub App. |
+| `GITHUB_CLIENT_ID` | `Iv23ligue05Cj4yzMH3I` | Optional GitHub App OAuth client ID for Web OAuth `/v1/auth/github/start` and `/v1/auth/github/callback`. |
+| `GITHUB_CLIENT_SECRET` | Secret (optional) | Enables Web OAuth code exchange on `/v1/auth/github/callback`. When unset, `/v1/auth/github/start` fails closed with `503 web_oauth_not_configured` while CLI Device Flow continues working. |
+| `CONSOLE_ORIGIN` | Optional HTTPS origin | Added to the strict CORS allowlist and OAuth `return_origin` allowlist alongside `https://waitforgit.dev`. |
+| `RELAY_SIGNING_SECRET` | Secret (relay) | HMAC secret used to sign Official App Relay forwarded webhook deliveries. |
+| `RELAY_DEFAULT_MONTHLY_LIMIT` | `2,500` (clamped `<= 2,500`) | Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets. |
+| `WFG_GLOBAL_INGEST_PAUSED` | `"true"` to pause | Pauses webhook ingestion and `/v1/auth/exchange` (`503 service_paused` with `Retry-After: 300`). |
+| `WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY` | `250,000` (clamped `<= 250,000`) | Optional global daily webhook budget. |
+| `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY` | `10,000` (clamped `<= 10,000`) | Optional per-owner daily webhook budget. |
+| `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY` | `1,000` (clamped `<= 1,000`) | Optional global daily `/v1/auth/exchange` budget. |
+| `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY` | `25,000` (clamped `<= 25,000`) | Optional global daily Official App Relay delivery budget. |
+| `GITHUB_API_BASE_URL` | `https://api.github.com` | Optional GitHub REST API base URL override. |
+| `GITHUB_OAUTH_BASE_URL` | `https://github.com` | Optional GitHub OAuth web base URL override for `/v1/auth/github/start` and `/v1/auth/github/callback`. |
+| `ACCESS_AUD` | Bound by `infra/main.tf` | Cloudflare Access application audience tag bound to `wfg-admin`. |
+| `ACCESS_TEAM_DOMAIN` | Bound by `infra/main.tf` | Cloudflare Zero Trust team domain bound to `wfg-admin`. |
+| `CONTROL_PLANE` | DO binding (`infra/main.tf`) | Cross-script Durable Object namespace binding to `ControlPlaneDO` on `wfg-gateway`, injected into `wfg-admin` so `GET /` can render aggregate daily budget gauges. |
+| `ACCESS_MIN_RSA_MODULUS_BITS` | `2048` (min `2048`) | Optional minimum RSA modulus bit length enforced by `wfg-admin` on Cloudflare Access JWKS keys (set `"3072"` when using >= 3072-bit RSA signing keys). |
 
 Set Gateway secrets using the workspace Wrangler dependency:
 
 ```bash
 pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_CLIENT_SECRET
 pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET
 ```
 

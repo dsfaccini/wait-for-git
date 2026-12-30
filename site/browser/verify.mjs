@@ -28,6 +28,7 @@ const ROUTES = [
   "/docs/continuous-watch/",
   "/docs/self-hosting/",
   "/docs/security/",
+  "/docs/glossary/",
   "/404.html",
 ];
 
@@ -39,8 +40,16 @@ const VIEWPORTS = [
 
 const SCHEMES = ["light", "dark"];
 
-const SCREENSHOT_ROUTES = new Set(["/", "/console/", "/docs/", "/docs/cli/", "/404.html"]);
-const SCREENSHOT_VIEWPORTS = new Set(["phone", "desktop"]);
+const SCREENSHOT_ROUTES = new Set([
+  "/",
+  "/console/",
+  "/docs/",
+  "/docs/cli/",
+  "/docs/self-hosting/",
+  "/docs/glossary/",
+  "/404.html",
+]);
+const SCREENSHOT_VIEWPORTS = new Set(["phone", "small-phone", "desktop"]);
 
 // WCAG 2.2 AA 2.5.8 inline exception: hyperlinks inside running prose paragraphs,
 // non-recovery list items, and table cells. Standalone nav/header/footer/doc-nav/
@@ -164,6 +173,7 @@ async function run() {
         const context = await browser.newContext({
           viewport: { width: viewport.width, height: viewport.height },
           colorScheme: scheme,
+          permissions: ["clipboard-read", "clipboard-write"],
         });
 
         try {
@@ -256,6 +266,138 @@ async function run() {
               const focusCheck = await checkActiveFocusNotObscured(page);
               if (!focusCheck.ok) {
                 failures.push(`${label} focus obscured: ${JSON.stringify(focusCheck)}`);
+              }
+
+              if (route === "/") {
+                const switcher = page.locator('.install-switcher[data-enhanced="true"]');
+                if ((await switcher.count()) !== 1) {
+                  failures.push(`${label} missing enhanced .install-switcher`);
+                } else {
+                  const uvTab = page.locator("#install-tab-uv");
+                  const npmTab = page.locator("#install-tab-npm");
+                  const uvPanel = page.locator("#install-panel-uv");
+                  const npmPanel = page.locator("#install-panel-npm");
+                  const installCopyBtn = page.locator("[data-install-copy]");
+
+                  await npmTab.click();
+                  const npmSelected = await npmTab.getAttribute("aria-selected");
+                  const npmHidden = await npmPanel.evaluate((el) => el.hidden);
+                  const uvHidden = await uvPanel.evaluate((el) => el.hidden);
+                  if (npmSelected !== "true" || npmHidden || !uvHidden) {
+                    failures.push(
+                      `${label} npm tab switch failed: selected=${npmSelected}, npmHidden=${npmHidden}, uvHidden=${uvHidden}`,
+                    );
+                  }
+
+                  await npmTab.press("ArrowLeft");
+                  const uvSelected = await uvTab.getAttribute("aria-selected");
+                  const uvHiddenAfter = await uvPanel.evaluate((el) => el.hidden);
+                  const npmHiddenAfter = await npmPanel.evaluate((el) => el.hidden);
+                  if (uvSelected !== "true" || uvHiddenAfter || !npmHiddenAfter) {
+                    failures.push(
+                      `${label} ArrowLeft tab switch failed: uvSelected=${uvSelected}, uvHidden=${uvHiddenAfter}, npmHidden=${npmHiddenAfter}`,
+                    );
+                  }
+
+                  const beforeBox = await installCopyBtn.boundingBox();
+                  await installCopyBtn.click();
+                  await page.waitForFunction(
+                    () => {
+                      const btn = document.querySelector("[data-install-copy]");
+                      return btn !== null && btn.textContent?.trim() === "Copied";
+                    },
+                    { timeout: 3000 },
+                  );
+                  const afterBox = await installCopyBtn.boundingBox();
+                  if (!beforeBox || !afterBox || Math.abs(afterBox.width - beforeBox.width) > 1) {
+                    failures.push(
+                      `${label} install copy button width shifted: before=${beforeBox?.width}, after=${afterBox?.width}`,
+                    );
+                  }
+                }
+
+                const stepper = page.locator('.timeline-stepper[data-enhanced="true"]');
+                if ((await stepper.count()) !== 1) {
+                  failures.push(`${label} missing enhanced .timeline-stepper`);
+                } else {
+                  const verifyTimelineStage = async (expectedStep) => {
+                    for (let s = 1; s <= 4; s += 1) {
+                      const tabSelected = await page
+                        .locator(`#timeline-tab-${s}`)
+                        .getAttribute("aria-selected");
+                      const panelHidden = await page
+                        .locator(`#timeline-panel-${s}`)
+                        .evaluate((el) => el.hidden);
+                      if (s === expectedStep) {
+                        if (tabSelected !== "true" || panelHidden) {
+                          failures.push(
+                            `${label} timeline step ${expectedStep} active check failed: tab${s}=${tabSelected}, panelHidden=${panelHidden}`,
+                          );
+                        }
+                      } else if (tabSelected === "true" || !panelHidden) {
+                        failures.push(
+                          `${label} timeline step ${expectedStep} inactive check failed: tab${s}=${tabSelected}, panelHidden=${panelHidden}`,
+                        );
+                      }
+                    }
+
+                    const stageOverflow = await checkNoHorizontalOverflow(page);
+                    if (!stageOverflow.ok) {
+                      failures.push(
+                        `${label} timeline step ${expectedStep} overflow: scrollWidth=${stageOverflow.scrollWidth} > innerWidth=${stageOverflow.innerWidth}`,
+                      );
+                    }
+
+                    const stageAxe = await new AxeBuilder({ page })
+                      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+                      .analyze();
+                    if (stageAxe.violations.length > 0) {
+                      const summary = stageAxe.violations
+                        .map(
+                          (v) =>
+                            `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).slice(0, 3).join(", ")}`,
+                        )
+                        .join("; ");
+                      failures.push(
+                        `${label} timeline step ${expectedStep} axe violations: ${summary}`,
+                      );
+                    }
+                  };
+
+                  await verifyTimelineStage(1);
+                  await page.locator("#timeline-tab-2").click();
+                  await verifyTimelineStage(2);
+                  await page.locator("#timeline-tab-2").press("ArrowRight");
+                  await verifyTimelineStage(3);
+                  await page.locator("[data-timeline-next]").click();
+                  await verifyTimelineStage(4);
+                }
+              }
+
+              if (
+                route === "/docs/cli/" &&
+                (viewport.name === "phone" || viewport.name === "desktop")
+              ) {
+                const copyBtn = page.locator(".code-frame .copy-btn").first();
+                if ((await copyBtn.count()) !== 1) {
+                  failures.push(`${label} missing .code-frame .copy-btn`);
+                } else {
+                  const beforeBox = await copyBtn.boundingBox();
+                  await copyBtn.click();
+                  await page.waitForFunction(
+                    () => {
+                      const btn = document.querySelector(".code-frame .copy-btn");
+                      return btn !== null && btn.textContent?.trim() === "Copied";
+                    },
+                    { timeout: 3000 },
+                  );
+                  const afterBox = await copyBtn.boundingBox();
+                  if (!beforeBox || !afterBox || Math.abs(afterBox.width - beforeBox.width) > 1) {
+                    failures.push(
+                      `${label} code-frame copy button width shifted: before=${beforeBox?.width}, after=${afterBox?.width}`,
+                    );
+                  }
+                }
               }
 
               if (

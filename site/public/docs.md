@@ -17,6 +17,7 @@ wfg setup
 - [Continuous Watch](/docs/continuous-watch.md): Stream ongoing repository activity with Digest Windows (`1m`, `5m`, `15m`, `30m`), Settle Window, Quiet Hours Morning Digest, `--urgent-on`, `--ignore-self`, and `--max-wakes-per-hour`.
 - [Self-Hosting](/docs/self-hosting.md): Compare hosted vs self-hosted modes, Official App Relay, and 2-click Sovereign App setup (`wfg setup --self-hosted --own-app`) on Cloudflare Workers, RepoHub SQLite Durable Objects, and OpenTofu WAF rules.
 - [Security](/docs/security.md): GitHub-only auth, zero raw `ghu_` token retention, 256-bit SHA-256-hashed `wfg_` Machine Keys, read-only Sovereign App permissions with zero `contents` access, Cloudflare Access origin JWT verification, and edge route-to-WAF parity.
+- [Glossary](/docs/glossary.md): Canonical definitions for all 13 `wait-for-git` domain terms.
 
 ## Core Architecture
 
