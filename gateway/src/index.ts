@@ -1004,6 +1004,7 @@ export function createWorkerFetch(
     let github: GitHubAuthClient | undefined = options.github;
     if (
       github === undefined &&
+      request.method !== "OPTIONS" &&
       (reqPathname === "/v1/auth/exchange" || reqPathname === "/v1/auth/github/callback")
     ) {
       try {

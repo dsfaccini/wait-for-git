@@ -401,6 +401,57 @@ describe("CORS allowlist, Web OAuth flow, manifest redirect, and daily stats", (
       );
       expect(replayRes.status).toBe(400);
       expect(replayRes.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+
+      // Oversized __Host-wfg_oauth cookie fails closed with 400 and clears cookie without hitting ControlPlaneDO.
+      let cpFetchCalls = 0;
+      const countedEnv: Env = {
+        ...configuredEnv,
+        CONTROL_PLANE: {
+          getByName: () => ({
+            fetch: (input, init) => {
+              cpFetchCalls += 1;
+              return env.CONTROL_PLANE?.getByName("global").fetch(input, init) ??
+                Promise.resolve(Response.json({ error: "missing" }, { status: 500 }));
+            },
+          }),
+        },
+      };
+      const oversizedCookie = `__Host-wfg_oauth=${"a".repeat(300)}`;
+      const oversizedJson = await workerFetch(
+        new Request(
+          `https://api.waitforgit.dev/v1/auth/github/callback?code=oauth_code_12345&state=${encodeURIComponent(state)}`,
+          {
+            headers: { Cookie: oversizedCookie },
+          },
+        ),
+        countedEnv,
+      );
+      expect(oversizedJson.status).toBe(400);
+      expect(oversizedJson.headers.get("Set-Cookie")).toContain("Max-Age=0");
+      expect(oversizedJson.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(await oversizedJson.json()).toEqual({ error: "invalid_state" });
+
+      const oversizedHtml = await workerFetch(
+        new Request(
+          `https://api.waitforgit.dev/v1/auth/github/callback?code=oauth_code_12345&state=${encodeURIComponent(state)}`,
+          {
+            headers: { Accept: "text/html", Cookie: oversizedCookie },
+          },
+        ),
+        countedEnv,
+      );
+      expect(oversizedHtml.status).toBe(400);
+      expect(oversizedHtml.headers.get("Set-Cookie")).toContain("Max-Age=0");
+
+      const oversizedErr = await workerFetch(
+        new Request("https://api.waitforgit.dev/v1/auth/github/callback?error=access_denied", {
+          headers: { Cookie: oversizedCookie },
+        }),
+        countedEnv,
+      );
+      expect(oversizedErr.status).toBe(400);
+      expect(oversizedErr.headers.get("Set-Cookie")).toContain("Max-Age=0");
+      expect(cpFetchCalls).toBe(0);
     } finally {
       db.close();
     }

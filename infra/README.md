@@ -46,6 +46,7 @@ Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Ac
 - `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY`: Optional global daily `/v1/auth/exchange` budget (default `1,000`, clamped to `<= 1,000`).
 - `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY`: Optional global daily Official App Relay delivery budget (default `25,000`, clamped to `<= 25,000`).
 - `GITHUB_API_BASE_URL`: Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
+- `GITHUB_OAUTH_BASE_URL`: Optional GitHub OAuth web base URL override for `/v1/auth/github/start` and `/v1/auth/github/callback` (defaults to `https://github.com`).
 - `ACCESS_AUD`: Cloudflare Access application audience tag bound to `wfg-admin` by `infra/main.tf`.
 - `ACCESS_TEAM_DOMAIN`: Cloudflare Zero Trust team domain bound to `wfg-admin` by `infra/main.tf`.
 - `CONTROL_PLANE`: Cross-script Durable Object namespace binding to `ControlPlaneDO` on `wfg-gateway`, injected into `wfg-admin` by `infra/main.tf` so `GET /` can render aggregate daily budget gauges.

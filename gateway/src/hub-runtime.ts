@@ -67,11 +67,13 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
 const OAUTH_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
+  "X-Content-Type-Options": "nosniff",
   "X-Robots-Tag": "noindex, nofollow",
   "Referrer-Policy": "no-referrer",
 };
 
 const MANIFEST_CODE_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
+const OAUTH_SESSION_ID_REGEX = /^[\x21-\x7e]{1,256}$/;
 
 export const DEFAULT_CONSOLE_ORIGIN = "https://waitforgit.dev";
 
@@ -354,7 +356,8 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
           typeof pem !== "string" ||
           pem.length === 0 ||
           !permissions ||
-          typeof permissions !== "object"
+          typeof permissions !== "object" ||
+          Array.isArray(permissions)
         ) {
           throw new Error("Converted App payload is missing required credentials.");
         }
@@ -1535,7 +1538,11 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
 
         const oauthError = url.searchParams.get("error");
         if (oauthError !== null) {
-          if (sessionId !== null && deps.oauthChallenges !== undefined) {
+          if (
+            sessionId !== null &&
+            OAUTH_SESSION_ID_REGEX.test(sessionId) &&
+            deps.oauthChallenges !== undefined
+          ) {
             await deps.oauthChallenges.delete(sessionId).catch(() => undefined);
           }
           const mapped = mapOAuthErrorCopy(oauthError);
@@ -1642,6 +1649,22 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             { error: "missing_oauth_session" },
             400,
             OAUTH_SECURITY_HEADERS,
+          );
+        }
+        if (!OAUTH_SESSION_ID_REGEX.test(sessionId)) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 400,
+              title: "Sign-in session expired",
+              message: "This sign-in session cookie is malformed. Start sign-in again from the console.",
+              consoleHref,
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "invalid_state" },
+            400,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
           );
         }
         const challenge =
