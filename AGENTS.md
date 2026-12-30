@@ -14,13 +14,24 @@ Use the terms defined in [GLOSSARY.md](GLOSSARY.md) across code, CLI flags, test
 - Never store repository source code or raw user OAuth tokens (`ghu_...`) in RepoHub SQLite or logs. Hash `wfg_` Machine Keys with SHA-256 before storage.
 - Keep CLI stdout quiet during waits: emit progress diagnostics only on stderr when requested, and write exactly one structured verdict or digest record to stdout on completion.
 
+## UI and text on screen
+
+- Load the `ui-change` skill through your harness's skill tool (`Skill` in Claude Code) before non-trivial edits to `site/public/`, `docs/design/tokens.json`, `gateway/src/html/`, `gateway/src/admin.ts`, or `renderSignalPage` screens in `gateway/src/hub-runtime.ts`.
+- Follow `docs/design/design-system.md` for routine UI bugfixes and copy edits.
+- Keep a sentence visible on screen only when the person needs that sentence to act right now, because extra copy pushes the primary action down on phones.
+- Place background explanations, term notes, and raw error codes inside `details.about`, `details.error-details`, or inline hints.
+- Keep the words required for an error, a decision, or a destructive action: what failed, the next step, and what the action changes or disconnects.
+- Keep the last rendered content visible when refreshing or switching views in `site/public/console/`, because blanking a view with a loading placeholder makes interaction feel slow.
+- Update console state in place when server data arrives instead of resetting the view or discarding unchanged form inputs.
+- Reserve space for status messages and inline row actions so sibling controls do not shift under a tap.
+
 ## Workspace checks
 
 Run the check suite of every directory your change touches before committing:
 
 - `protocol/`: `pnpm --filter @wfg/protocol run check`
 - `gateway/`: `pnpm --filter @wfg/gateway run check`
-- `site/`: `pnpm --filter @wfg/site run check`
+- `site/`: `pnpm --filter @wfg/site run check && pnpm --filter @wfg/site run browser`
 - `cli/`: `cargo fmt --manifest-path cli/Cargo.toml --all -- --check && cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets -- -D warnings && cargo test --manifest-path cli/Cargo.toml --workspace && python3 -I cli/packaging/test_packaging.py`
 - `infra/`: `tofu -chdir=infra fmt -check -recursive` (plus `tofu -chdir=infra validate` after `init -backend=false`)
 
