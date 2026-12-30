@@ -6,7 +6,7 @@
   "scripts": {
     "build": "node scripts/build-bundles.mjs",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "check": "tsc --noEmit && vitest run"
+    "check": "tsc --noEmit && vitest run && node ../scripts/check-ui-static.mjs"
   },
   "keywords": [],
   "author": "",

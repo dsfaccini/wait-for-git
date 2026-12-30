@@ -27,14 +27,14 @@ stateDiagram-v2
   relay --> sovereign: SELECT_MODE(sovereign)
   sovereign --> hosted: SELECT_MODE(hosted)
   sovereign --> relay: SELECT_MODE(relay)
-  hosted --> hosted: INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
-  relay --> relay: INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
-  sovereign --> sovereign: INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
+  hosted --> hosted: SELECT_MODE(hosted) / INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
+  relay --> relay: SELECT_MODE(relay) / INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
+  sovereign --> sovereign: SELECT_MODE(sovereign) / INPUT_GATEWAY / TOGGLE_STDIN / SUBMIT_VALIDATE
 ```
 
 | State | Shared Gateway Input Role | Live API Origin | Mode-Specific Panel |
 |---|---|---|---|
-| `hosted` | Optional HTTPS override (defaults to `https://api.waitforgit.dev`) | Override if valid HTTPS, else `https://api.waitforgit.dev` | None (Hosted onboarding + live keys) |
+| `hosted` | Optional origin override (defaults to `https://api.waitforgit.dev`; loopback/custom port is CLI-preview only) | Bare HTTPS override if entered, `https://api.waitforgit.dev` when blank (`null` for loopback or custom-port CLI previews) | None (Hosted onboarding + live keys) |
 | `relay` | Required self-hosted Gateway origin (target for Official App Relay; loopback allowed for CLI preview only) | `https://api.waitforgit.dev` (Official Gateway running `/v1/relay/verify`) | `#relay-verify` (2-phase domain verification) |
 | `sovereign` | Required bare HTTPS self-hosted Gateway origin (`--own-app`) | Entered bare HTTPS origin (when valid) | `#sovereign-manifest` (2-click GitHub App Manifest) |
 
@@ -71,7 +71,7 @@ stateDiagram-v2
 | `awaitingPopup` | Status notice naming target Gateway origin and waiting for popup completion | `Cancel` |
 | `verifyingManualKey` | Submit button disabled (`aria-busy="true"`), verifying key with `GET /v1/keys` | None (pending read) |
 | `connected` | Session bar (`@ownerLogin`, key prefix, connected Gateway origin) + live Machine Keys panel + Mint form + Relay Verify action | `Refresh Keys`, `Disconnect`, key & relay flows |
-| `error` | Inline danger notice with recovery action and optional error code under `Details` | `Sign in with GitHub`, manual key form, `Dismiss` |
+| `error` | Inline danger notice with recovery action and optional error code under `Error details` | `Sign in with GitHub`, manual key form, `Dismiss` |
 
 ---
 
@@ -106,7 +106,7 @@ stateDiagram-v2
 | `invalid` | Inline danger notice + field values preserved | Moves focus to first invalid field (`label`, `repos`, or `installationIds`) |
 | `submitting` | Mint button disabled (`aria-busy="true"`) | Sends `POST /v1/keys` with `Authorization: Bearer <in-memory key>` |
 | `revealed` | Signal Amber-Ink `.code-frame` with one-time raw `wfg_...` token, fixed-width `Copy`, `scro` vault note, `Done — hide key` | Clearing removes the raw token from DOM and state immediately |
-| `error` | Inline danger notice with server error code under `Details`; all form inputs preserved | Retry via `Mint Machine Key` |
+| `error` | Inline danger notice with server error code under `Error details`; all form inputs preserved | Retry via `Mint Machine Key` |
 
 ---
 
@@ -136,7 +136,7 @@ stateDiagram-v2
 | `idle` | Active status pill + `Revoke` button | None |
 | `pendingUndo` | Inline warning `"Revoking in Ns — active wfg waiters disconnect (1008 key_revoked)."` + `Undo` button | 1-second interval timer; `Undo` clears timer with zero network calls |
 | `revoking` | `"Revoking…"` status (`aria-busy="true"`) | Sends `DELETE /v1/keys` with `{ id }` |
-| `revoked` | Row transitions cleanly in place to `Revoked` status pill (honoring `prefers-reduced-motion`) | Triggers in-place `GET /v1/keys` confirmation; disconnects session if revoked key was active session key |
+| `revoked` | Row transitions cleanly in place to `Revoked` status pill (honoring `prefers-reduced-motion`); keys already revoked on the server render with `data-key-revoked="true"` while keeping `data-state="idle"` | Triggers in-place `GET /v1/keys` confirmation; disconnects session if revoked key was active session key |
 | `error` | Inline row error + `Retry` and `Dismiss` buttons | Preserves row without losing table context |
 
 ---
@@ -167,12 +167,12 @@ stateDiagram-v2
 
 | State | Screen | Behavior |
 |---|---|---|
-| `idle` | Target origin summary + optional `repo` / `installationId` scope fields + `1. Request Challenge Token` | Disabled or prompts sign-in when `authSessionFlow !== connected` |
+| `idle` | Target origin summary + optional `repo` / `installationId` scope fields + `1. Request Challenge Token` | Prompts sign-in (or hosted-session reconnect) on submit when `authSessionFlow !== connected` or connected to a non-hosted Gateway origin |
 | `requestingChallenge` | Step 1 button disabled (`aria-busy="true"`) | Sends `{ action: "challenge", targetUrl }` |
 | `challengeReady` | Authoritative `challengeUrl` (`/.well-known/wfg-challenge`) + copyable `challengeToken` `.code-frame` + expiry + `2. Verify Domain Ownership` | Lets operator publish token on self-hosted Gateway before Phase 2 |
 | `verifying` | Step 2 button disabled (`aria-busy="true"`) | Sends `{ action: "verify", targetUrl, repo?, installationId? }` |
 | `verified` | `ok` banner showing verified `host` and `checkedUrl` | Confirms Official App Relay forwarding is active |
-| `error` | Inline danger notice + `Details` code/detail; preserves active challenge when Phase 2 fails | Allows immediate `Retry Verification` or `Request New Challenge` |
+| `error` | Inline danger notice + `Error details` code/detail; preserves active challenge when Phase 2 fails | Allows immediate `Retry Verification` or `Request New Challenge` |
 
 ---
 
@@ -183,6 +183,7 @@ Builds the 9 read-only permission, 14 webhook event (`public: false`, zero `cont
 ```mermaid
 stateDiagram-v2
   [*] --> pristine
+  pristine --> pristine: VALIDATE (pristine & invalid)
   pristine --> ready: VALIDATE (valid)
   pristine --> invalid: VALIDATE (dirty & invalid) / SUBMIT_INVALID
   invalid --> ready: VALIDATE (valid)
