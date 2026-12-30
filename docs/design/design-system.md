@@ -31,6 +31,21 @@ Security invariants (`AGENTS.md`, `DECISIONS.md` C3, C6, C7, C8) and strict Cont
   - `min-height: 100dvh` (never `100vh`), explicit property transitions (never `transition: all`), `@media (prefers-reduced-motion: reduce)`, `touch-action: manipulation`, `font-variant-numeric: tabular-nums` on codes/tables/cursors, `text-wrap: balance` on headings, `overflow-wrap: break-word` on prose/inline code (with unbroken tokens inside horizontally scrollable `.table-wrap` containers) for `320px` overflow safety, `::selection`, `caret-color`, `scroll-padding-top`, and dark-calibrated `<option>` styling.
 - **The Pristine-Form Rule.** Interactive forms on `/console/` never display red `.validation-error` banners before user interaction. Submitting an invalid form moves focus to the first invalid control, and copy-status confirmations cancel prior timers without shifting sibling controls.
 
+## UI Primitives (`site/public/`)
+
+Progressive-enhancement primitives powered by `site/public/site.js` (strict CSP `'self'`, zero external dependencies, zero `.style.*` mutations):
+
+- **`.doc-bar`** — Compact documentation sub-navigation bar combining borderless `.doc-nav` section links (including `/docs/glossary/`) with a monospace `.doc-md-link` button targeting the page's `.md` twin.
+- **`.install-switcher`** — Tabbed `uv` / `npm` install switcher (`role="tablist"` / `role="tabpanel"`) with keyboard navigation (`ArrowLeft`, `ArrowRight`, `Home`, `End`) and a fixed-minimum-width 1-tap `Copy` button (`data-install-copy`). Without JS, both labeled install panels render stacked.
+- **`.code-frame`** — Automatic header frame injected around `main pre:not([data-no-auto-copy])` showing the language label (`data-lang`, default `Shell`) and a fixed-minimum-width `.copy-btn` (`min-width: max(5.25rem, 44px)`) that announces clipboard confirmations through an `.sr-only` `aria-live="polite"` region without layout shift.
+- **`.flow-compare`** — Side-by-side responsive comparison cards contrasting polling loops (`status-pill-danger`) against `wait-for-git` push + digest metrics (`status-pill`).
+- **`.timeline-stepper`** — 4-stage interactive timeline (`data-timeline-stepper`) illustrating `git push`, `Startup Gap Hold`, `Matrix Coalescing`, and `Verdict Emitted`, with arrow-key tab navigation, Previous/Next controls (`.timeline-nav-btn`), and live status readout (`Step N of 4`). Without JS, all 4 stage panels stack visibly.
+- **`.exit-code-list`** — Responsive exit-code rows (`0..6`) pairing semantic `.exit-code-num-*` badges with `.verdict-chips` covering every `VerdictSchema` value.
+- **`.mode-grid`** — Responsive 3-card deployment-mode grid (`Hosted`, `Official App Relay`, `Sovereign App`) with setup command blocks and zero horizontal overflow at `320px`.
+- **`.term` glossary links** — Dotted-underline first-use links to `/docs/glossary/#term-<slug>` carrying canonical first-sentence definitions in `data-term` (CSS hover/focus popover guarded by `site.js` right-edge alignment on hover-capable viewports `>= 48rem`) or `title` inside horizontally scrollable tables.
+- **`details.about`** — Quiet secondary disclosure folds for opt-in edge cases, manifest guarantees, and deep technical notes.
+- **`.perm-chips`** — Wrapped monospace permission chips summarizing the 9 read-only Sovereign App scopes.
+
 ## Brand Assets & Metadata
 
 - `site/public/favicon.svg` — Geometric Signal Amber-Ink rounded-square mark with a crisp push-signal pulse chevron and terminal node.

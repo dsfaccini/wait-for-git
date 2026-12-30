@@ -35,6 +35,7 @@
     <link rel="canonical" href="https://waitforgit.dev/docs/continuous-watch/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs/continuous-watch.md" />
+    <script src="/site.js" defer></script>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -62,28 +63,41 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <div class="meta-bar">
-        <span>Continuous Watch</span>
-        <a href="/docs/continuous-watch.md">Markdown</a>
+      <div class="doc-bar">
+        <nav class="doc-nav" aria-label="Documentation sections">
+          <a href="/docs/">Overview</a>
+          <a href="/docs/setup/">Setup</a>
+          <a href="/docs/cli/">CLI</a>
+          <a href="/docs/continuous-watch/" aria-current="page">Continuous Watch</a>
+          <a href="/docs/self-hosting/">Self-Hosting</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/docs/glossary/">Glossary</a>
+        </nav>
+        <a class="doc-md-link" href="/docs/continuous-watch.md">Markdown</a>
       </div>
-      <nav class="doc-nav" aria-label="Documentation sections">
-        <a href="/docs/">Overview</a>
-        <a href="/docs/setup/">Setup</a>
-        <a href="/docs/cli/">CLI</a>
-        <a href="/docs/continuous-watch/" aria-current="page">Continuous Watch</a>
-        <a href="/docs/self-hosting/">Self-Hosting</a>
-        <a href="/docs/security/">Security</a>
-      </nav>
 
       <h1>Continuous Watch</h1>
       <p class="lead">
-        <strong>Continuous Watch</strong> (<code>wfg watch</code>) delivers ongoing repository,
-        pull-request, and workflow activity while protecting AI coding agents from webhook burst
-        loops.
+        <a
+          class="term"
+          href="/docs/glossary/#term-continuous-watch"
+          data-term="A subscription (wfg watch ...) that delivers ongoing repository, pull-request, or workflow activity either in coalesced Digest Windows (--window 5m default) or in real-time bursts (--realtime)."
+          ><strong>Continuous Watch</strong></a
+        >
+        (<code>wfg watch</code>) delivers ongoing repository, pull-request, and workflow activity
+        while protecting AI coding agents from webhook burst loops.
       </p>
 
       <h2>Digest Windows</h2>
-      <p>By default, <code>wfg watch</code> coalesces events inside a 5-minute <strong>Digest Window</strong>:</p>
+      <p>
+        By default, <code>wfg watch</code> coalesces events inside a 5-minute
+        <a
+          class="term"
+          href="/docs/glossary/#term-digest-window"
+          data-term="A configurable time window (1m, 5m, 15m, 30m) during which RepoHub buffers and collapses intermediate transitions—such as matrix check-run completions, in-place bot comment edits, and superseded commits—into one net summary message, emitting nothing when idle."
+          ><strong>Digest Window</strong></a
+        >:
+      </p>
       <pre tabindex="0"><code>wfg watch --repo owner/name --window 5m</code></pre>
       <ul>
         <li><code>1m</code> — Near-real-time coalescing</li>
@@ -92,15 +106,27 @@
         <li><code>30m</code> — Periodic summary</li>
       </ul>
       <p>
-        Within each Digest Window, <strong>RepoHub</strong> buffers and collapses intermediate
-        transitions—such as matrix check-run completions, in-place bot comment edits, and superseded
-        commits—into one net summary message. When no relevant events occur, nothing is emitted.
+        Within each Digest Window,
+        <a
+          class="term"
+          href="/docs/glossary/#term-repohub"
+          data-term="A SQLite-backed Cloudflare Durable Object (RepoHubDO) scoped to a repository owner (owner:&lt;owner&gt;) that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces digest windows, and pushes matches over Hibernatable WebSockets."
+          ><strong>RepoHub</strong></a
+        >
+        buffers and collapses intermediate transitions—such as matrix check-run completions, in-place
+        bot comment edits, and superseded commits—into one net summary message. When no relevant
+        events occur, nothing is emitted.
       </p>
 
       <h2>Real-Time Mode and Settle Window</h2>
       <p>
         When lower latency matters more than batching, enable <code>--realtime</code> paired with a
-        <strong>Settle Window</strong>:
+        <a
+          class="term"
+          href="/docs/glossary/#term-settle-window"
+          data-term="A short quiet timer (--settle &lt;duration&gt;, for example --settle 15s) after the first matching event in real-time mode that collects trailing webhook bursts from the same GitHub action before waking the caller."
+          ><strong>Settle Window</strong></a
+        >:
       </p>
       <pre tabindex="0"><code>wfg watch --repo owner/name --realtime --settle 15s</code></pre>
       <p>
@@ -110,7 +136,16 @@
       </p>
 
       <h2>Quiet Hours and Morning Digest</h2>
-      <p>Configure <strong>Quiet Hours</strong> to suppress non-urgent notifications overnight:</p>
+      <p>
+        Configure
+        <a
+          class="term"
+          href="/docs/glossary/#term-quiet-hours"
+          data-term="A user- or CLI-configured schedule (--quiet-hours &quot;&lt;HH:MM&gt;-&lt;HH:MM&gt; &lt;TZ&gt;&quot;) during which RepoHub suppresses non-urgent notifications and delivers one deduplicated Morning Digest when active hours resume."
+          ><strong>Quiet Hours</strong></a
+        >
+        to suppress non-urgent notifications overnight:
+      </p>
       <pre tabindex="0"><code>wfg watch --repo owner/name --window 5m --quiet-hours "22:00-08:00 UTC"</code></pre>
       <p>
         During <strong>Quiet Hours</strong>, RepoHub suppresses non-urgent updates and delivers one
@@ -153,7 +188,16 @@
             </tr>
             <tr>
               <td><code>--since seq_&lt;n&gt;</code></td>
-              <td>Resumes cleanly from a previous <strong>Sequence Cursor</strong> with zero missed events.</td>
+              <td>
+                Resumes cleanly from a previous
+                <a
+                  class="term"
+                  href="/docs/glossary/#term-sequence-cursor"
+                  title="A monotonic integer identifier (seq_&lt;n&gt;) assigned by RepoHub to every stored event or digest batch so a caller re-arming with --since seq_&lt;n&gt; loses zero events between turns."
+                  ><strong>Sequence Cursor</strong></a
+                >
+                with zero missed events.
+              </td>
             </tr>
           </tbody>
         </table>

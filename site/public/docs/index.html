@@ -35,6 +35,7 @@
     <link rel="canonical" href="https://waitforgit.dev/docs/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs.md" />
+    <script src="/site.js" defer></script>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -62,25 +63,36 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <div class="meta-bar">
-        <span>Documentation</span>
-        <a href="/docs.md">Markdown</a>
+      <div class="doc-bar">
+        <nav class="doc-nav" aria-label="Documentation sections">
+          <a href="/docs/" aria-current="page">Overview</a>
+          <a href="/docs/setup/">Setup</a>
+          <a href="/docs/cli/">CLI</a>
+          <a href="/docs/continuous-watch/">Continuous Watch</a>
+          <a href="/docs/self-hosting/">Self-Hosting</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/docs/glossary/">Glossary</a>
+        </nav>
+        <a class="doc-md-link" href="/docs.md">Markdown</a>
       </div>
-      <nav class="doc-nav" aria-label="Documentation sections">
-        <a href="/docs/" aria-current="page">Overview</a>
-        <a href="/docs/setup/">Setup</a>
-        <a href="/docs/cli/">CLI</a>
-        <a href="/docs/continuous-watch/">Continuous Watch</a>
-        <a href="/docs/self-hosting/">Self-Hosting</a>
-        <a href="/docs/security/">Security</a>
-      </nav>
 
       <h1>wait-for-git (wfg) Documentation</h1>
       <p class="lead">
         <code>wait-for-git</code> (<code>wfg</code>) replaces GitHub API polling loops with
         webhook-driven push notifications, server-side GitHub state reconciliation inside
-        <strong>RepoHub</strong>, and inference-safe <strong>Digest Windows</strong> for AI coding
-        agents and developers.
+        <a
+          class="term"
+          href="/docs/glossary/#term-repohub"
+          data-term="A SQLite-backed Cloudflare Durable Object (RepoHubDO) scoped to a repository owner (owner:&lt;owner&gt;) that stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces digest windows, and pushes matches over Hibernatable WebSockets."
+          >RepoHub</a
+        >, and inference-safe
+        <a
+          class="term"
+          href="/docs/glossary/#term-digest-window"
+          data-term="A configurable time window (1m, 5m, 15m, 30m) during which RepoHub buffers and collapses intermediate transitions—such as matrix check-run completions, in-place bot comment edits, and superseded commits—into one net summary message, emitting nothing when idle."
+          >Digest Windows</a
+        >
+        for AI coding agents and developers.
       </p>
 
       <h2>Quickstart</h2>
@@ -121,14 +133,29 @@ wfg setup</code></pre>
           <p>GitHub-only auth, SHA-256 Machine Keys, read-only permissions, and Access JWT checks.</p>
           <p><a href="/docs/security.md">Markdown</a></p>
         </article>
+        <article class="card">
+          <h3><a href="/docs/glossary/">Glossary</a></h3>
+          <p>Canonical definitions for all 13 <code>wait-for-git</code> domain terms.</p>
+          <p><a href="/docs/glossary.md">Markdown</a></p>
+        </article>
       </div>
 
       <h2>Core Architecture</h2>
       <ul>
         <li>
-          <strong>Gateway</strong>: Cloudflare Worker entry point that verifies GitHub webhook
-          signatures, authenticates <code>wfg_</code> Machine Keys, enforces edge route policies,
-          and routes traffic to the target RepoHub or relay target.
+          <a
+            class="term"
+            href="/docs/glossary/#term-gateway"
+            data-term="A Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates wfg_ Machine Keys, enforces edge route policies, and routes traffic to the target RepoHub or stateless relay target."
+            ><strong>Gateway</strong></a
+          >: Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates
+          <code>wfg_</code>
+          <a
+            class="term"
+            href="/docs/glossary/#term-machine-key"
+            data-term="A revocable, subscribe-only 256-bit opaque bearer token (wfg_...) minted during wfg setup after a one-time GitHub OAuth Device Flow exchange, hashed with SHA-256 at rest, and carrying zero GitHub code-read or mutation privileges."
+            >Machine Keys</a
+          >, enforces edge route policies, and routes traffic to the target RepoHub or relay target.
         </li>
         <li>
           <strong>RepoHub</strong>: SQLite-backed Cloudflare Durable Object
@@ -143,10 +170,14 @@ wfg setup</code></pre>
           mutation privileges.
         </li>
         <li>
-          <strong>Sequence Cursor</strong>: Monotonic integer identifier
-          (<code>seq_&lt;n&gt;</code>) assigned by RepoHub to every stored event or digest batch so
-          a caller re-arming with <code>--since seq_&lt;n&gt;</code> loses zero events between
-          turns.
+          <a
+            class="term"
+            href="/docs/glossary/#term-sequence-cursor"
+            data-term="A monotonic integer identifier (seq_&lt;n&gt;) assigned by RepoHub to every stored event or digest batch so a caller re-arming with --since seq_&lt;n&gt; loses zero events between turns."
+            ><strong>Sequence Cursor</strong></a
+          >: Monotonic integer identifier (<code>seq_&lt;n&gt;</code>) assigned by RepoHub to every
+          stored event or digest batch so a caller re-arming with
+          <code>--since seq_&lt;n&gt;</code> loses zero events between turns.
         </li>
       </ul>
     </main>

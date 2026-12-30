@@ -35,6 +35,7 @@
     <link rel="canonical" href="https://waitforgit.dev/docs/self-hosting/" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="alternate" type="text/markdown" href="/docs/self-hosting.md" />
+    <script src="/site.js" defer></script>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -62,18 +63,18 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <div class="meta-bar">
-        <span>Self-Hosting</span>
-        <a href="/docs/self-hosting.md">Markdown</a>
+      <div class="doc-bar">
+        <nav class="doc-nav" aria-label="Documentation sections">
+          <a href="/docs/">Overview</a>
+          <a href="/docs/setup/">Setup</a>
+          <a href="/docs/cli/">CLI</a>
+          <a href="/docs/continuous-watch/">Continuous Watch</a>
+          <a href="/docs/self-hosting/" aria-current="page">Self-Hosting</a>
+          <a href="/docs/security/">Security</a>
+          <a href="/docs/glossary/">Glossary</a>
+        </nav>
+        <a class="doc-md-link" href="/docs/self-hosting.md">Markdown</a>
       </div>
-      <nav class="doc-nav" aria-label="Documentation sections">
-        <a href="/docs/">Overview</a>
-        <a href="/docs/setup/">Setup</a>
-        <a href="/docs/cli/">CLI</a>
-        <a href="/docs/continuous-watch/">Continuous Watch</a>
-        <a href="/docs/self-hosting/" aria-current="page">Self-Hosting</a>
-        <a href="/docs/security/">Security</a>
-      </nav>
 
       <h1>Self-Hosting</h1>
       <p class="lead">
@@ -117,11 +118,23 @@
 
       <h2>Official App Relay</h2>
       <p>
-        With <strong>Official App Relay</strong>, you avoid registering and maintaining your own
-        GitHub App. The official GitHub App verifies incoming GitHub webhook signatures and
-        statelessly forwards the signed payload to your domain-verified self-hosted Gateway up to
-        the configured monthly delivery allowance. Hostname validation blocks loopback, private,
-        link-local, and metadata addresses to guard against SSRF.
+        With
+        <a
+          class="term"
+          href="/docs/glossary/#term-official-app-relay"
+          data-term="A self-hosted mode in which the official wait-for-git GitHub App verifies incoming GitHub webhooks and statelessly forwards the signed payload to a domain-verified self-hosted Gateway up to its plan's monthly delivery allowance."
+          ><strong>Official App Relay</strong></a
+        >, you avoid registering and maintaining your own GitHub App. The official GitHub App
+        verifies incoming GitHub webhook signatures and statelessly forwards the signed payload to
+        your domain-verified self-hosted
+        <a
+          class="term"
+          href="/docs/glossary/#term-gateway"
+          data-term="A Cloudflare Worker entry point that verifies GitHub webhook signatures, authenticates wfg_ Machine Keys, enforces edge route policies, and routes traffic to the target RepoHub or stateless relay target."
+          >Gateway</a
+        >
+        up to the configured monthly delivery allowance. Hostname validation blocks loopback,
+        private, link-local, and metadata addresses to guard against SSRF.
       </p>
       <pre tabindex="0"><code>wfg setup --self-hosted --gateway-url https://api.&lt;domain&gt;</code></pre>
       <p>
@@ -138,9 +151,15 @@
 wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code></pre>
       <p>
         This uses GitHub's 2-click App Manifest flow to register a private
-        <strong>Sovereign App</strong> (<code>public: false</code>) pointing its webhook URL
-        directly to <code>https://&lt;your-gateway&gt;/webhooks/github</code> and its callback URL
-        to <code>https://&lt;your-gateway&gt;/v1/auth/github/callback</code>. The generated manifest
+        <a
+          class="term"
+          href="/docs/glossary/#term-sovereign-app"
+          data-term="A self-hosted mode (wfg setup --self-hosted --own-app) that uses the 2-click GitHub App Manifest flow to create the operator's own private GitHub App delivering webhooks directly from GitHub to the operator's Gateway."
+          ><strong>Sovereign App</strong></a
+        >
+        (<code>public: false</code>) pointing its webhook URL directly to
+        <code>https://&lt;your-gateway&gt;/webhooks/github</code> and its callback URL to
+        <code>https://&lt;your-gateway&gt;/v1/auth/github/callback</code>. The generated manifest
         requests 9 zero-code read-only permissions and 14 webhook events, explicitly excluding
         <code>contents</code> access, all write permissions, and the <code>release</code> event.
         Self-hosted Sovereign App operators who need <code>wfg release</code> can explicitly opt into
@@ -149,64 +168,107 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
       </p>
 
       <h2>Gateway Secrets and Environment Variables</h2>
-      <p>Configure these secrets and environment variables on your self-hosted Workers deployment:</p>
-      <ul>
-        <li>
-          <code>GITHUB_WEBHOOK_SECRET</code> — HMAC-SHA256 webhook verification secret matching your
-          GitHub App.
-        </li>
-        <li>
-          <code>RELAY_SIGNING_SECRET</code> — HMAC secret used to sign Official App Relay forwarded
-          webhook deliveries.
-        </li>
-        <li>
-          <code>RELAY_DEFAULT_MONTHLY_LIMIT</code> — Optional owner-scoped monthly delivery limit
-          across an owner's Official App Relay targets (default <code>2,500</code>, clamped to
-          <code>&lt;= 2,500</code>).
-        </li>
-        <li>
-          <code>WFG_GLOBAL_INGEST_PAUSED</code> — Set to <code>"true"</code> to pause webhook
-          ingestion and <code>/v1/auth/exchange</code> (<code>503 service_paused</code> with
-          <code>Retry-After: 300</code>).
-        </li>
-        <li>
-          <code>WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY</code> — Optional global daily webhook budget
-          (default <code>250,000</code>, clamped to <code>&lt;= 250,000</code>).
-        </li>
-        <li>
-          <code>WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY</code> — Optional per-owner daily webhook budget
-          (default <code>10,000</code>, clamped to <code>&lt;= 10,000</code>).
-        </li>
-        <li>
-          <code>WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY</code> — Optional global daily
-          <code>/v1/auth/exchange</code> budget (default <code>1,000</code>, clamped to
-          <code>&lt;= 1,000</code>).
-        </li>
-        <li>
-          <code>WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY</code> — Optional global daily Official App
-          Relay delivery budget (default <code>25,000</code>, clamped to <code>&lt;= 25,000</code>).
-        </li>
-        <li>
-          <code>GITHUB_API_BASE_URL</code> — Optional GitHub REST API base URL override (defaults to
-          <code>https://api.github.com</code>).
-        </li>
-        <li>
-          <code>ACCESS_AUD</code> — Cloudflare Access application audience tag bound to
-          <code>wfg-admin</code>.
-        </li>
-        <li>
-          <code>ACCESS_TEAM_DOMAIN</code> — Cloudflare Zero Trust team domain bound to
-          <code>wfg-admin</code>.
-        </li>
-        <li>
-          <code>ACCESS_MIN_RSA_MODULUS_BITS</code> — Optional minimum RSA modulus bit length
-          enforced by <code>wfg-admin</code> on Cloudflare Access JWKS keys (default
-          <code>2048</code> to match Cloudflare Zero Trust's managed
-          <code>/cdn-cgi/access/certs</code> <code>RS256</code> keys; set <code>"3072"</code> when
-          using &gt;= 3072-bit RSA signing keys).
-        </li>
-      </ul>
+      <p>Configure runtime secrets and variables on <code>wfg-gateway</code> (and <code>wfg-admin</code> for Access JWT verification):</p>
+      <div class="table-wrap" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Default / Bound</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>GITHUB_WEBHOOK_SECRET</code></td>
+              <td>Secret (required)</td>
+              <td>HMAC-SHA256 webhook verification secret matching your GitHub App.</td>
+            </tr>
+            <tr>
+              <td><code>GITHUB_CLIENT_ID</code></td>
+              <td><code>Iv23ligue05Cj4yzMH3I</code></td>
+              <td>Optional GitHub App OAuth client ID for Web OAuth <code>/v1/auth/github/start</code> and <code>/v1/auth/github/callback</code>.</td>
+            </tr>
+            <tr>
+              <td><code>GITHUB_CLIENT_SECRET</code></td>
+              <td>Secret (optional)</td>
+              <td>Enables Web OAuth code exchange on <code>/v1/auth/github/callback</code>. When unset, <code>/v1/auth/github/start</code> fails closed with <code>503 web_oauth_not_configured</code> while CLI Device Flow continues working.</td>
+            </tr>
+            <tr>
+              <td><code>CONSOLE_ORIGIN</code></td>
+              <td>Optional HTTPS origin</td>
+              <td>Added to the strict CORS allowlist and OAuth <code>return_origin</code> allowlist alongside <code>https://waitforgit.dev</code>.</td>
+            </tr>
+            <tr>
+              <td><code>RELAY_SIGNING_SECRET</code></td>
+              <td>Secret (relay)</td>
+              <td>HMAC secret used to sign Official App Relay forwarded webhook deliveries.</td>
+            </tr>
+            <tr>
+              <td><code>RELAY_DEFAULT_MONTHLY_LIMIT</code></td>
+              <td><code>2,500</code> (clamped <code>&lt;= 2,500</code>)</td>
+              <td>Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_GLOBAL_INGEST_PAUSED</code></td>
+              <td><code>"true"</code> to pause</td>
+              <td>Pauses webhook ingestion and <code>/v1/auth/exchange</code> (<code>503 service_paused</code> with <code>Retry-After: 300</code>).</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_GLOBAL_WEBHOOKS_PER_DAY</code></td>
+              <td><code>250,000</code> (clamped <code>&lt;= 250,000</code>)</td>
+              <td>Optional global daily webhook budget.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY</code></td>
+              <td><code>10,000</code> (clamped <code>&lt;= 10,000</code>)</td>
+              <td>Optional per-owner daily webhook budget.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY</code></td>
+              <td><code>1,000</code> (clamped <code>&lt;= 1,000</code>)</td>
+              <td>Optional global daily <code>/v1/auth/exchange</code> budget.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY</code></td>
+              <td><code>25,000</code> (clamped <code>&lt;= 25,000</code>)</td>
+              <td>Optional global daily Official App Relay delivery budget.</td>
+            </tr>
+            <tr>
+              <td><code>GITHUB_API_BASE_URL</code></td>
+              <td><code>https://api.github.com</code></td>
+              <td>Optional GitHub REST API base URL override.</td>
+            </tr>
+            <tr>
+              <td><code>GITHUB_OAUTH_BASE_URL</code></td>
+              <td><code>https://github.com</code></td>
+              <td>Optional GitHub OAuth web base URL override for <code>/v1/auth/github/start</code> and <code>/v1/auth/github/callback</code>.</td>
+            </tr>
+            <tr>
+              <td><code>ACCESS_AUD</code></td>
+              <td>Bound by <code>infra/main.tf</code></td>
+              <td>Cloudflare Access application audience tag bound to <code>wfg-admin</code>.</td>
+            </tr>
+            <tr>
+              <td><code>ACCESS_TEAM_DOMAIN</code></td>
+              <td>Bound by <code>infra/main.tf</code></td>
+              <td>Cloudflare Zero Trust team domain bound to <code>wfg-admin</code>.</td>
+            </tr>
+            <tr>
+              <td><code>CONTROL_PLANE</code></td>
+              <td>DO binding (<code>infra/main.tf</code>)</td>
+              <td>Cross-script Durable Object namespace binding to <code>ControlPlaneDO</code> on <code>wfg-gateway</code>, injected into <code>wfg-admin</code> so <code>GET /</code> can render aggregate daily budget gauges.</td>
+            </tr>
+            <tr>
+              <td><code>ACCESS_MIN_RSA_MODULUS_BITS</code></td>
+              <td><code>2048</code> (min <code>2048</code>)</td>
+              <td>Optional minimum RSA modulus bit length enforced by <code>wfg-admin</code> on Cloudflare Access JWKS keys (set <code>"3072"</code> when using &gt;= 3072-bit RSA signing keys).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <pre tabindex="0"><code>pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_CLIENT_SECRET
 pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code></pre>
       <p>
         On the client side, <code>WFG_GITHUB_CLIENT_ID</code> is an optional
