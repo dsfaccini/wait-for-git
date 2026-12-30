@@ -267,6 +267,11 @@ async function run() {
               if (!focusCheck.ok) {
                 failures.push(`${label} focus obscured: ${JSON.stringify(focusCheck)}`);
               }
+              await page.evaluate(() => {
+                if (document.activeElement instanceof HTMLElement) {
+                  document.activeElement.blur();
+                }
+              });
 
               if (route === "/") {
                 const switcher = page.locator('.install-switcher[data-enhanced="true"]');
@@ -411,31 +416,510 @@ async function run() {
                   );
                 }
 
-                const gatewayInput = page.locator("#manifest-gateway-url");
-                const submitButton = page.locator("#manifest-submit-button");
-                const statusEl = page.locator("#manifest-validation-status");
+                // 1. Unified 3-mode onboarding & invalid-submit focus recovery
+                const gatewayInput = page.locator("#console-gateway-url");
+                const manifestStatus = page.locator("#manifest-validation-status");
+                const manifestSubmit = page.locator("#manifest-submit-button");
+                const manifestCopy = page.locator("#manifest-copy-button");
 
-                await gatewayInput.fill("http://127.0.0.1:18787");
-                const hasBadClass = await statusEl.evaluate((el) =>
+                await page.locator('label[for="setup-mode-sovereign"]').click();
+                const modeStateSov = await page.locator("#mode-section").getAttribute("data-state");
+                if (modeStateSov !== "sovereign") {
+                  failures.push(`${label} expected mode=sovereign, got ${modeStateSov}`);
+                }
+                const pristineSovErrors = await page.locator(".validation-error").count();
+                if (pristineSovErrors !== 0) {
+                  failures.push(
+                    `${label} expected 0 .validation-error after switching to sovereign pristine, got ${pristineSovErrors}`,
+                  );
+                }
+
+                await manifestSubmit.click();
+                const focusedOnInvalid = await page.evaluate(() => document.activeElement?.id ?? "");
+                const hasInvalidErr = await manifestStatus.evaluate((el) =>
                   el.classList.contains("validation-error"),
                 );
-                const disabledOnBad = await submitButton.isDisabled();
-                if (!hasBadClass || !disabledOnBad) {
+                if (focusedOnInvalid !== "console-gateway-url" || !hasInvalidErr) {
                   failures.push(
-                    `${label} bad origin check failed: validation-error=${hasBadClass}, disabled=${disabledOnBad}`,
+                    `${label} invalid manifest submit failed: activeId=${focusedOnInvalid}, hasErr=${hasInvalidErr}`,
                   );
+                }
+
+                await gatewayInput.fill("http://127.0.0.1:18787");
+                const copyDisabledOnBad = await manifestCopy.isDisabled();
+                if (!copyDisabledOnBad) {
+                  failures.push(`${label} expected manifest copy disabled for loopback http origin`);
                 }
 
                 await gatewayInput.fill("https://api.example.com");
-                const hasOkClass = await statusEl.evaluate((el) =>
+                const hasOkClass = await manifestStatus.evaluate((el) =>
                   el.classList.contains("validation-ok"),
                 );
-                const enabledOnOk = await submitButton.isEnabled();
-                if (!hasOkClass || !enabledOnOk) {
+                const copyEnabledOnOk = await manifestCopy.isEnabled();
+                const setupCmdText = await page.locator("#setup-command-output").textContent();
+                if (
+                  !hasOkClass ||
+                  !copyEnabledOnOk ||
+                  !setupCmdText?.includes("--own-app --gateway-url https://api.example.com")
+                ) {
                   failures.push(
-                    `${label} valid origin check failed: validation-ok=${hasOkClass}, enabled=${enabledOnOk}`,
+                    `${label} valid shared origin check failed: ok=${hasOkClass}, copyEnabled=${copyEnabledOnOk}`,
                   );
                 }
+
+                await page.locator('label[for="setup-mode-hosted"]').click();
+                await gatewayInput.fill("");
+
+                // 2. Mocked Gateway API routes for live sign-in, Machine Keys, and Official App Relay
+                const mockKeys = [
+                  {
+                    id: "key_session_1",
+                    prefix: "wfg_sess01",
+                    ownerUserId: 4242,
+                    ownerLogin: "octo-dev",
+                    allowedInstallations: [9001],
+                    allowedRepos: ["octo-org/demo-repo"],
+                    label: "Web Console",
+                    createdAt: "2026-12-30T15:00:00.000Z",
+                    lastUsedAt: "2026-12-30T16:00:00.000Z",
+                    revoked: false,
+                    revokedAt: null,
+                  },
+                  {
+                    id: "key_old_revoked",
+                    prefix: "wfg_old999",
+                    ownerUserId: 4242,
+                    ownerLogin: "octo-dev",
+                    allowedInstallations: [9001],
+                    allowedRepos: ["octo-org/demo-repo"],
+                    label: "retired-runner",
+                    createdAt: "2026-12-20T10:00:00.000Z",
+                    lastUsedAt: "2026-12-25T11:30:00.000Z",
+                    revoked: true,
+                    revokedAt: "2026-12-28T09:00:00.000Z",
+                  },
+                ];
+                let deleteCount = 0;
+                let lastMintBody = null;
+                let lastRelayBodies = [];
+
+                await page.route("https://api.waitforgit.dev/**", async (routeReq) => {
+                  const req = routeReq.request();
+                  const reqUrl = new URL(req.url());
+                  const method = req.method();
+                  const authHeader = req.headers()["authorization"] ?? "";
+                  const corsHeaders = {
+                    "Access-Control-Allow-Origin": baseUrl,
+                    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                    "Content-Type": "application/json",
+                  };
+
+                  if (method === "OPTIONS") {
+                    await routeReq.fulfill({ status: 204, headers: corsHeaders });
+                    return;
+                  }
+
+                  if (!authHeader.startsWith("Bearer wfg_")) {
+                    await routeReq.fulfill({
+                      status: 401,
+                      headers: corsHeaders,
+                      body: JSON.stringify({ error: "invalid_token" }),
+                    });
+                    return;
+                  }
+
+                  if (reqUrl.pathname === "/v1/keys" && method === "GET") {
+                    await routeReq.fulfill({
+                      status: 200,
+                      headers: corsHeaders,
+                      body: JSON.stringify({ keys: mockKeys }),
+                    });
+                    return;
+                  }
+
+                  if (reqUrl.pathname === "/v1/keys" && method === "POST") {
+                    const body = JSON.parse(req.postData() ?? "{}");
+                    lastMintBody = body;
+                    const created = {
+                      id: "key_minted_2",
+                      prefix: "wfg_mint02",
+                      ownerUserId: 4242,
+                      ownerLogin: "octo-dev",
+                      allowedInstallations: body.installationIds ?? [9001],
+                      allowedRepos: body.repos ?? ["octo-org/demo-repo"],
+                      label: body.label ?? "ci-runner",
+                      createdAt: "2026-12-30T16:15:00.000Z",
+                      lastUsedAt: null,
+                      revoked: false,
+                      revokedAt: null,
+                    };
+                    mockKeys.unshift(created);
+                    await routeReq.fulfill({
+                      status: 201,
+                      headers: corsHeaders,
+                      body: JSON.stringify({
+                        token: "wfg_mint02_SecretOneTimeTokenValue987654",
+                        key: created,
+                      }),
+                    });
+                    return;
+                  }
+
+                  if (reqUrl.pathname === "/v1/keys" && method === "DELETE") {
+                    deleteCount += 1;
+                    const body = JSON.parse(req.postData() ?? "{}");
+                    const idx = mockKeys.findIndex((k) => k.id === body.id);
+                    if (idx === -1) {
+                      await routeReq.fulfill({
+                        status: 404,
+                        headers: corsHeaders,
+                        body: JSON.stringify({ error: "key_not_found" }),
+                      });
+                      return;
+                    }
+                    mockKeys[idx] = {
+                      ...mockKeys[idx],
+                      revoked: true,
+                      revokedAt: "2026-12-30T16:20:00.000Z",
+                    };
+                    await routeReq.fulfill({
+                      status: 200,
+                      headers: corsHeaders,
+                      body: JSON.stringify({ revoked: true, key: mockKeys[idx] }),
+                    });
+                    return;
+                  }
+
+                  if (reqUrl.pathname === "/v1/relay/verify" && method === "POST") {
+                    const body = JSON.parse(req.postData() ?? "{}");
+                    lastRelayBodies.push(body);
+                    if (body.action === "challenge") {
+                      await routeReq.fulfill({
+                        status: 201,
+                        headers: corsHeaders,
+                        body: JSON.stringify({
+                          challengeToken: "wfg-challenge-demoTokenValue1234567890",
+                          challengeUrl: "https://relay.example.com/.well-known/wfg-challenge",
+                          host: "relay.example.com",
+                          expiresAtMs: Date.parse("2026-12-30T16:40:00.000Z"),
+                        }),
+                      });
+                      return;
+                    }
+                    await routeReq.fulfill({
+                      status: 200,
+                      headers: corsHeaders,
+                      body: JSON.stringify({
+                        verified: true,
+                        host: "relay.example.com",
+                        checkedUrl: "https://relay.example.com/.well-known/wfg-challenge",
+                      }),
+                    });
+                    return;
+                  }
+
+                  await routeReq.fulfill({
+                    status: 404,
+                    headers: corsHeaders,
+                    body: JSON.stringify({ error: "not_found" }),
+                  });
+                });
+
+                // Stub popup open so we stay in-tab and test strict origin pinning
+                await page.evaluate(() => {
+                  window.open = () => ({ closed: false, close() { this.closed = true; } });
+                });
+
+                await page.locator("#oauth-signin-button").click();
+                const awaitingState = await page.locator("#auth-section").getAttribute("data-state");
+                if (awaitingState !== "awaitingPopup") {
+                  failures.push(`${label} expected awaitingPopup, got ${awaitingState}`);
+                }
+
+                // Untrusted origin message MUST be rejected
+                await page.evaluate(() => {
+                  window.dispatchEvent(
+                    new MessageEvent("message", {
+                      origin: "https://evil.example",
+                      data: {
+                        type: "wfg:oauth-complete",
+                        machineKey: "wfg_evil_123456789012",
+                        keyId: "evil",
+                        keyPrefix: "wfg_evil",
+                        ownerLogin: "evil",
+                        installations: [1],
+                        repos: ["evil/repo"],
+                      },
+                    }),
+                  );
+                });
+                const stillAwaiting = await page.locator("#auth-section").getAttribute("data-state");
+                if (stillAwaiting !== "awaitingPopup") {
+                  failures.push(`${label} untrusted postMessage origin was accepted!`);
+                }
+
+                // Valid origin message signs in and loads live Machine Keys
+                await page.evaluate(() => {
+                  window.dispatchEvent(
+                    new MessageEvent("message", {
+                      origin: "https://api.waitforgit.dev",
+                      data: {
+                        type: "wfg:oauth-complete",
+                        machineKey: "wfg_sess01_InMemoryOnlyTokenValue123456",
+                        keyId: "key_session_1",
+                        keyPrefix: "wfg_sess01",
+                        ownerLogin: "octo-dev",
+                        installations: [9001],
+                        repos: ["octo-org/demo-repo"],
+                      },
+                    }),
+                  );
+                });
+
+                await page.waitForSelector('.key-row[data-key-id="key_session_1"]', {
+                  timeout: 3000,
+                });
+                const connectedState = await page.locator("#auth-section").getAttribute("data-state");
+                const storageCounts = await page.evaluate(() => ({
+                  ls: window.localStorage.length,
+                  ss: window.sessionStorage.length,
+                }));
+                if (connectedState !== "connected" || storageCounts.ls !== 0 || storageCounts.ss !== 0) {
+                  failures.push(
+                    `${label} connected/storage invariant failed: state=${connectedState}, storage=${JSON.stringify(storageCounts)}`,
+                  );
+                }
+
+                // 3. Mint narrowed Machine Key (invalid submit focus + valid mint + copy width)
+                await page.locator("#mint-key-submit").click();
+                const mintInvalidFocus = await page.evaluate(() => document.activeElement?.id ?? "");
+                if (mintInvalidFocus !== "mint-key-label") {
+                  failures.push(
+                    `${label} invalid mint submit did not focus #mint-key-label (got ${mintInvalidFocus})`,
+                  );
+                }
+
+                await page.locator("#mint-key-label").fill("ci-runner");
+                await page.locator("#mint-key-repos").fill("octo-org/demo-repo");
+                await page.locator("#mint-key-submit").click();
+                await page.waitForSelector('#key-mint-panel[data-state="revealed"]', {
+                  timeout: 3000,
+                });
+                await page.waitForSelector('.key-row[data-key-id="key_minted_2"]', {
+                  timeout: 3000,
+                });
+
+                if (
+                  !lastMintBody ||
+                  lastMintBody.label !== "ci-runner" ||
+                  !Array.isArray(lastMintBody.repos) ||
+                  lastMintBody.repos[0] !== "octo-org/demo-repo" ||
+                  Object.prototype.hasOwnProperty.call(lastMintBody, "installationIds")
+                ) {
+                  failures.push(
+                    `${label} unexpected POST /v1/keys payload: ${JSON.stringify(lastMintBody)}`,
+                  );
+                }
+
+                const mintCopyBtn = page.locator("#mint-reveal-copy");
+                const mintBeforeBox = await mintCopyBtn.boundingBox();
+                await mintCopyBtn.click();
+                await page.waitForFunction(
+                  () => document.querySelector("#mint-reveal-copy")?.textContent?.trim() === "Copied",
+                  { timeout: 3000 },
+                );
+                const mintAfterBox = await mintCopyBtn.boundingBox();
+                if (
+                  !mintBeforeBox ||
+                  !mintAfterBox ||
+                  Math.abs(mintAfterBox.width - mintBeforeBox.width) > 1
+                ) {
+                  failures.push(
+                    `${label} mint copy button width shifted: before=${mintBeforeBox?.width}, after=${mintAfterBox?.width}`,
+                  );
+                }
+
+                // Connected + Minted state a11y, overflow, touch targets & screenshot
+                const connectedOverflow = await checkNoHorizontalOverflow(page);
+                if (!connectedOverflow.ok) {
+                  failures.push(
+                    `${label} connected overflow: scrollWidth=${connectedOverflow.scrollWidth} > innerWidth=${connectedOverflow.innerWidth}`,
+                  );
+                }
+                const connectedAxe = await new AxeBuilder({ page })
+                  .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+                  .analyze();
+                if (connectedAxe.violations.length > 0) {
+                  const summary = connectedAxe.violations
+                    .map(
+                      (v) =>
+                        `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).slice(0, 3).join(", ")}`,
+                    )
+                    .join("; ");
+                  failures.push(`${label} connected axe violations: ${summary}`);
+                }
+                if (viewport.name === "phone") {
+                  const connTouch = await checkTouchTargets(page, {
+                    minSize: 43.5,
+                    waivers: INLINE_PROSE_WAIVERS,
+                  });
+                  if (connTouch.failures.length > 0) {
+                    failures.push(
+                      `${label} connected touch target failures: ${JSON.stringify(connTouch.failures)}`,
+                    );
+                  }
+                }
+                if (screenshotDir) {
+                  await page.screenshot({
+                    path: path.join(
+                      screenshotDir,
+                      `console-connected-${viewport.name}-${scheme}.png`,
+                    ),
+                    fullPage: true,
+                  });
+                }
+
+                await page.locator("#mint-reveal-dismiss").click();
+                const clearedToken = await page.locator("#mint-reveal-token").textContent();
+                if ((clearedToken ?? "").length !== 0) {
+                  failures.push(`${label} minted token not cleared on dismiss`);
+                }
+
+                // 4. 5-second inline Undo cancellation + actual commit revocation
+                const siblingRow = page.locator('.key-row[data-key-id="key_session_1"]');
+                const siblingTopBefore = (await siblingRow.boundingBox())?.top ?? 0;
+
+                await page.locator('[data-revoke-key="key_minted_2"]').click();
+                await page.waitForSelector('[data-undo-revoke="key_minted_2"]', {
+                  timeout: 2000,
+                });
+                const pendingRowState = await page
+                  .locator('.key-row[data-key-id="key_minted_2"]')
+                  .getAttribute("data-state");
+                if (pendingRowState !== "pendingUndo") {
+                  failures.push(`${label} expected pendingUndo row state, got ${pendingRowState}`);
+                }
+
+                // Focus Undo and confirm a 1-second countdown tick updates in place without losing focus
+                await page.locator('[data-undo-revoke="key_minted_2"]').focus();
+                await page.waitForFunction(
+                  () =>
+                    document
+                      .querySelector('.key-row[data-key-id="key_minted_2"] [data-undo-countdown]')
+                      ?.textContent?.includes("Revoking in 4s") ?? false,
+                  { timeout: 2500 },
+                );
+                const undoStillFocused = await page.evaluate(
+                  () => document.activeElement?.getAttribute("data-undo-revoke") === "key_minted_2",
+                );
+                if (!undoStillFocused) {
+                  failures.push(`${label} Undo button lost keyboard focus during 1s countdown tick`);
+                }
+
+                await page.locator('[data-undo-revoke="key_minted_2"]').click();
+                await page.waitForSelector('[data-revoke-key="key_minted_2"]', {
+                  timeout: 2000,
+                });
+                if (deleteCount !== 0) {
+                  failures.push(`${label} Undo did not cancel DELETE /v1/keys (deleteCount=${deleteCount})`);
+                }
+
+                // Commit revocation (run full 5s timer on desktop+light & phone+dark to keep suite fast while covering both layouts)
+                if (
+                  (viewport.name === "desktop" && scheme === "light") ||
+                  (viewport.name === "phone" && scheme === "dark")
+                ) {
+                  await page.locator('[data-revoke-key="key_minted_2"]').click();
+                  await page.waitForSelector(
+                    '.key-row[data-key-id="key_minted_2"][data-key-revoked="true"]',
+                    { timeout: 8000 },
+                  );
+                  if (deleteCount !== 1) {
+                    failures.push(
+                      `${label} expected 1 DELETE /v1/keys after 5s countdown, got ${deleteCount}`,
+                    );
+                  }
+                } else {
+                  const siblingTopAfterUndo = (await siblingRow.boundingBox())?.top ?? 0;
+                  if (Math.abs(siblingTopAfterUndo - siblingTopBefore) > 2) {
+                    failures.push(
+                      `${label} sibling key row shifted vertically: before=${siblingTopBefore}, after=${siblingTopAfterUndo}`,
+                    );
+                  }
+                }
+
+                // 5. Official App Relay 2-phase Challenge -> Verify
+                await page.locator('label[for="setup-mode-relay"]').click();
+                await gatewayInput.fill("https://relay.example.com");
+                await page.locator("#relay-challenge-button").click();
+                await page.waitForSelector('#relay-verify[data-state="challengeReady"]', {
+                  timeout: 3000,
+                });
+
+                const challengeUrlText = await page.locator("#relay-challenge-url").textContent();
+                if (challengeUrlText !== "https://relay.example.com/.well-known/wfg-challenge") {
+                  failures.push(`${label} unexpected challenge URL: ${challengeUrlText}`);
+                }
+
+                const relayOverflow = await checkNoHorizontalOverflow(page);
+                if (!relayOverflow.ok) {
+                  failures.push(
+                    `${label} relay challenge overflow: scrollWidth=${relayOverflow.scrollWidth} > innerWidth=${relayOverflow.innerWidth}`,
+                  );
+                }
+                const relayAxe = await new AxeBuilder({ page })
+                  .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+                  .analyze();
+                if (relayAxe.violations.length > 0) {
+                  const summary = relayAxe.violations
+                    .map(
+                      (v) =>
+                        `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).slice(0, 3).join(", ")}`,
+                    )
+                    .join("; ");
+                  failures.push(`${label} relay challenge axe violations: ${summary}`);
+                }
+                if (screenshotDir) {
+                  await page.screenshot({
+                    path: path.join(screenshotDir, `console-relay-${viewport.name}-${scheme}.png`),
+                    fullPage: true,
+                  });
+                }
+
+                await page.locator("#relay-verify-button").click();
+                await page.waitForSelector('#relay-verify[data-state="verified"]', {
+                  timeout: 3000,
+                });
+                if (
+                  lastRelayBodies.length < 2 ||
+                  lastRelayBodies[0]?.action !== "challenge" ||
+                  lastRelayBodies[1]?.action !== "verify"
+                ) {
+                  failures.push(
+                    `${label} unexpected relay verify calls: ${JSON.stringify(lastRelayBodies)}`,
+                  );
+                }
+
+                // 6. Disconnect clears in-memory session & manual key password input meets 16px floor
+                await page.locator("#auth-disconnect-button").click();
+                const signedOutAgain = await page.locator("#auth-section").getAttribute("data-state");
+                if (signedOutAgain !== "signedOut") {
+                  failures.push(`${label} Disconnect failed: state=${signedOutAgain}`);
+                }
+
+                await page.locator("#manual-key-disclosure summary").click();
+                const manualSmallInputs = await checkInputFontSizes(page, 16);
+                if (manualSmallInputs.length > 0) {
+                  failures.push(
+                    `${label} manual key input font-size < 16px: ${JSON.stringify(manualSmallInputs)}`,
+                  );
+                }
+                await page.locator("#manual-key-input").fill("wfg_sess01_ManualTestKey123456");
+                await page.locator("#manual-key-submit").click();
+                await page.waitForSelector('#auth-section[data-state="connected"]', {
+                  timeout: 3000,
+                });
               }
             } finally {
               await page.close();

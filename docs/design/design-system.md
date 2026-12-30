@@ -46,6 +46,14 @@ Progressive-enhancement primitives powered by `site/public/site.js` (strict CSP 
 - **`details.about`** — Quiet secondary disclosure folds for opt-in edge cases, manifest guarantees, and deep technical notes.
 - **`.perm-chips`** — Wrapped monospace permission chips summarizing the 9 read-only Sovereign App scopes.
 
+Live console primitives (`site/public/console/ui-flows.js` + `site/public/console/console.js`, state machines specified in `docs/design/ui-states.md`):
+
+- **`.console-mode-group` / `.mode-option`** — Unified 3-option deployment-mode radio cards (`Hosted`, `Official App Relay`, `Sovereign App`) sharing one `#console-gateway-url` origin input (`>= 44px` phone target height, `--accent-subtle` + `1px solid var(--accent)` active border).
+- **`.session-bar`** — Compact connected session bar displaying `@ownerLogin`, key prefix, connected Gateway origin, `Refresh Keys`, and `Disconnect` actions.
+- **`.keys-list` / `.key-row`** — Responsive Machine Key rows with monospace prefix, label, scope summary, timestamps, semantic status pill, and inline 5-second delayed-commit `Revoke` / `Undo` warning (`.key-row-undo`) that updates in place without shifting sibling rows.
+- **`.code-frame-signal`** — Signal Amber-Ink accented `.code-frame` (`1px solid var(--accent)` border and `--accent-subtle` header bar) for one-time reveal of newly minted `wfg_` Machine Keys, paired with `scro` vault guidance and explicit dismissal.
+- **`.relay-challenge-box`** — Two-phase Official App Relay verification panel showing the authoritative `/.well-known/wfg-challenge` URL, copyable challenge token frame, expiry timestamp, and retryable verification controls.
+
 ## Brand Assets & Metadata
 
 - `site/public/favicon.svg` — Geometric Signal Amber-Ink rounded-square mark with a crisp push-signal pulse chevron and terminal node.
@@ -60,5 +68,5 @@ Progressive-enhancement primitives powered by `site/public/site.js` (strict CSP 
 | Gate | Command | Enforces |
 |---|---|---|
 | Static UI & token parity | `node scripts/check-ui-static.mjs` (also in `pnpm --filter @wfg/site run check`) | `tokens.json` parity, single light/dark `:root`, zero raw colors outside `:root`, no colored card edges, no `transition: all`, no `100vh`, no backdrop blur, no zoom lock, zero inline styles/handlers/scripts, meta & landmark hygiene |
-| Site unit & link tests | `pnpm --filter @wfg/site run check` | Internal link/fragment resolution, HTML↔`.md` H2 parity, `llms.txt`/`sitemap.xml`/`_headers` parity, protocol `EXIT_CODE`/`VerdictSchema` parity, zero currency pricing, `scro` recommendation, `console.js` manifest parity |
+| Site unit & link tests | `pnpm --filter @wfg/site run check` | Internal link/fragment resolution, HTML↔`.md` H2 parity, `llms.txt`/`sitemap.xml`/`_headers` parity (including `connect-src 'self' https:`), protocol `EXIT_CODE`/`VerdictSchema` parity, zero currency pricing, `scro` recommendation, `ui-flows.js` state-machine & `postMessage` origin tests, `console.js` unified gateway & manifest parity |
 | Headless Chromium + axe | `pnpm --filter @wfg/site run browser` | Every HTML page at `390×844`, `320×568`, and `1280×800` in light & dark: WCAG 2.2 AA (`0` axe violations), zero horizontal overflow, `>= 44×44px` phone touch targets, `>= 16px` inputs, zero nested interactive controls, `theme-color`/`.top-edge` match, focus-not-obscured, pristine console load |

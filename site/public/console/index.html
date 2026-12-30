@@ -7,16 +7,16 @@
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f3" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0e11" />
     <meta name="robots" content="noindex" />
-    <title>Console &amp; Setup Preview — wait-for-git (wfg)</title>
+    <title>Console &amp; Setup — wait-for-git (wfg)</title>
     <meta
       name="description"
-      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+      content="Live web console for wait-for-git: GitHub sign-in, in-memory Machine Key management, Official App Relay domain verification, Sovereign App manifest generation, and CLI setup commands."
     />
     <meta property="og:site_name" content="wait-for-git" />
-    <meta property="og:title" content="Console &amp; Setup Preview — wait-for-git (wfg)" />
+    <meta property="og:title" content="Console &amp; Setup — wait-for-git (wfg)" />
     <meta
       property="og:description"
-      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+      content="Live web console for wait-for-git: GitHub sign-in, in-memory Machine Key management, Official App Relay domain verification, Sovereign App manifest generation, and CLI setup commands."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://waitforgit.dev/console/" />
@@ -24,10 +24,10 @@
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Console &amp; Setup Preview — wait-for-git (wfg)" />
+    <meta name="twitter:title" content="Console &amp; Setup — wait-for-git (wfg)" />
     <meta
       name="twitter:description"
-      content="Static preview of the wait-for-git Console for GitHub-only sign-in, repository selection, Digest Window defaults, and Machine Keys."
+      content="Live web console for wait-for-git: GitHub sign-in, in-memory Machine Key management, Official App Relay domain verification, Sovereign App manifest generation, and CLI setup commands."
     />
     <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -35,6 +35,7 @@
     <link rel="describedby" href="https://waitforgit.dev/llms.txt" />
     <link rel="canonical" href="https://waitforgit.dev/console/" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/console/ui-flows.js" defer></script>
     <script src="/console/console.js" defer></script>
     <script type="application/ld+json">
       {
@@ -43,7 +44,7 @@
         "name": "wait-for-git Console",
         "applicationCategory": "DeveloperApplication",
         "url": "https://waitforgit.dev/console/",
-        "description": "Interactive setup command builder and read-only Sovereign App GitHub Manifest generator for wait-for-git (wfg)."
+        "description": "Live web console for GitHub sign-in, Machine Keys, Official App Relay domain verification, Sovereign App manifest generation, and CLI setup."
       }
     </script>
   </head>
@@ -64,115 +65,385 @@
     </header>
 
     <main id="main" tabindex="-1">
+      <div id="console-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       <h1>Console &amp; Setup</h1>
-      <p class="lead">
-        Connect GitHub, pick repositories for push delivery, set default Digest Windows and Quiet
-        Hours, and manage subscribe-only <strong>Machine Keys</strong>.
-      </p>
 
-      <div class="callout callout-preview">
-        <p>
-          <strong>Static preview:</strong> This hosted Console page is a read-only preview of the
-          upcoming web UI. Authentication, repository scoping, and Machine Key minting currently run
-          through the CLI via <code>wfg setup</code>.
-        </p>
-      </div>
-
-      <section class="card" aria-labelledby="signin-heading">
-        <h2 id="signin-heading" class="card-heading">GitHub-Only Sign-In</h2>
-        <p>
-          <code>wait-for-git</code> uses GitHub authentication exclusively. There are no email
-          accounts and no passwords. During sign-in, your OAuth token is exchanged once and never
-          stored in RepoHub SQLite or logs.
-        </p>
-        <div class="hero-actions actions-flush">
-          <a class="button button-primary" href="/docs/setup/">Setup via CLI (wfg setup)</a>
-          <a class="button" href="/docs/security/">Review Security Model</a>
-        </div>
-      </section>
-
-      <section id="setup-builder" aria-labelledby="setup-builder-heading">
-        <h2 id="setup-builder-heading">Interactive <code>wfg setup</code> &amp; <code>scro</code> Command Builder</h2>
+      <section id="mode-section" data-flow="mode" data-state="hosted" aria-labelledby="mode-heading">
+        <h2 id="mode-heading">Deployment Mode &amp; Gateway</h2>
         <div class="card">
-          <p>
-            Choose your deployment mode to generate ready-to-run installation,
-            <code>wfg setup</code>, and <code>scro</code> wait commands. All validation runs
-            locally in your browser.
-          </p>
-          <fieldset class="fieldset-clean">
+          <fieldset class="fieldset-clean fieldset-flush">
             <legend class="field-legend">Deployment mode</legend>
-            <div class="radio-group">
-              <label class="radio-option" for="setup-mode-hosted">
+            <div class="console-mode-group">
+              <label class="mode-option is-selected" for="setup-mode-hosted">
                 <input id="setup-mode-hosted" type="radio" name="setup-mode" value="hosted" checked />
                 <span>Hosted (waitforgit.dev)</span>
               </label>
-              <label class="radio-option" for="setup-mode-relay">
+              <label class="mode-option" for="setup-mode-relay">
                 <input id="setup-mode-relay" type="radio" name="setup-mode" value="relay" />
                 <span>Self-Hosted (Official App Relay)</span>
               </label>
-              <label class="radio-option" for="setup-mode-sovereign">
+              <label class="mode-option" for="setup-mode-sovereign">
                 <input id="setup-mode-sovereign" type="radio" name="setup-mode" value="sovereign" />
-                <span>Self-Hosted (Sovereign App <code>--own-app</code>)</span>
+                <span>Self-Hosted (Sovereign App)</span>
               </label>
             </div>
           </fieldset>
+
           <div class="form-grid">
             <div>
-              <label for="setup-gateway-url">Gateway origin</label>
+              <label id="console-gateway-label" for="console-gateway-url">Gateway origin</label>
               <input
-                id="setup-gateway-url"
+                id="console-gateway-url"
                 type="url"
                 placeholder="https://api.waitforgit.dev"
                 autocomplete="off"
                 spellcheck="false"
               />
             </div>
-            <div class="checkbox-field">
-              <label class="checkbox-row" for="setup-api-key-stdin">
-                <input id="setup-api-key-stdin" type="checkbox" />
-                <span>Pipe existing <code>wfg_</code> Machine Key via <code>--api-key-stdin</code></span>
-              </label>
-            </div>
           </div>
-          <p id="setup-validation-status" class="validation-note" aria-live="polite">
+
+          <p id="mode-validation-status" class="validation-note" aria-live="polite">
             Using hosted Gateway https://api.waitforgit.dev.
           </p>
-          <div class="code-block-actions">
-            <span class="code-label">Generated commands</span>
-            <div class="action-inline">
-              <button id="setup-copy-button" class="button" type="button">Copy Commands</button>
-              <span id="setup-copy-status" class="validation-note inline-status" aria-live="polite"></span>
-            </div>
-          </div>
-          <pre tabindex="0"><code id="setup-command-output">uv tool install wfg
-wfg setup
 
-# Wait on a pull request via scro:
-scro run -- wfg pr 42 ready --repo owner/name</code></pre>
+          <details class="about">
+            <summary>How deployment modes route API calls and webhooks</summary>
+            <p>
+              <strong>Hosted</strong> connects directly to <code>https://api.waitforgit.dev</code> (or
+              an optional HTTPS override) for GitHub sign-in and Machine Keys.
+            </p>
+            <p>
+              <strong>Official App Relay</strong> authenticates against
+              <code>https://api.waitforgit.dev</code> and verifies domain ownership for your
+              self-hosted Gateway target URL.
+            </p>
+            <p>
+              <strong>Sovereign App (<code>--own-app</code>)</strong> points both live API calls and
+              the 2-click read-only GitHub App Manifest at your bare HTTPS self-hosted Gateway origin.
+            </p>
+          </details>
         </div>
       </section>
 
-      <section id="sovereign-manifest" aria-labelledby="sovereign-manifest-heading">
-        <h2 id="sovereign-manifest-heading">2-Click Sovereign App (<code>--own-app</code>) Manifest Generator</h2>
+      <section
+        id="auth-section"
+        data-flow="auth-session"
+        data-state="signedOut"
+        aria-labelledby="auth-heading"
+      >
+        <h2 id="auth-heading">GitHub Sign-In &amp; Session</h2>
         <div class="card">
-          <p>
-            Generate the exact minimal read-only GitHub App Manifest JSON for a private
-            <strong>Sovereign App</strong> (<code>public: false</code>) with 9 read-only
-            permissions (zero <code>contents</code> access) and 14 webhook events, then create the
-            app directly on GitHub in two clicks.
-          </p>
-          <div class="form-grid">
-            <div>
-              <label for="manifest-gateway-url">Self-hosted Gateway HTTPS origin</label>
-              <input
-                id="manifest-gateway-url"
-                type="url"
-                placeholder="https://api.example.com"
-                autocomplete="off"
-                spellcheck="false"
-                required
-              />
+          <div id="auth-signed-out">
+            <div class="hero-actions actions-flush">
+              <button id="oauth-signin-button" class="button button-primary" type="button">
+                Sign in with GitHub
+              </button>
             </div>
+
+            <details class="about" id="manual-key-disclosure">
+              <summary><span>Connect existing <code>wfg_</code> Machine Key</span></summary>
+              <form id="manual-key-form" novalidate>
+                <div class="form-grid">
+                  <div>
+                    <label for="manual-key-input">Existing Machine Key (in-memory only)</label>
+                    <input
+                      id="manual-key-input"
+                      type="password"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="wfg_..."
+                    />
+                  </div>
+                  <div class="form-submit-cell">
+                    <button id="manual-key-submit" class="button" type="submit">Connect Key</button>
+                  </div>
+                </div>
+                <p id="manual-key-status" class="validation-note" aria-live="polite"></p>
+              </form>
+            </details>
+          </div>
+
+          <div id="auth-awaiting-popup" hidden>
+            <div class="session-pending">
+              <p id="auth-popup-status" class="session-pending-text" role="status" aria-live="polite">
+                Waiting for GitHub sign-in popup…
+              </p>
+              <button id="oauth-cancel-button" class="button" type="button">Cancel</button>
+            </div>
+          </div>
+
+          <div id="auth-connected" class="session-bar" hidden>
+            <div class="session-meta">
+              <span class="status-pill">Connected</span>
+              <span id="session-owner" class="session-item"></span>
+              <code id="session-key-prefix" class="session-prefix"></code>
+              <code id="session-api-origin" class="session-origin"></code>
+            </div>
+            <div class="session-actions">
+              <button id="keys-refresh-button" class="button" type="button">Refresh Keys</button>
+              <button id="auth-disconnect-button" class="button" type="button">Disconnect</button>
+            </div>
+          </div>
+
+          <div id="auth-feedback" class="callout" role="status" aria-live="polite" hidden>
+            <p id="auth-feedback-message"></p>
+            <details class="error-details" id="auth-error-details" hidden>
+              <summary>Error details</summary>
+              <code id="auth-error-code"></code>
+            </details>
+            <div class="feedback-actions">
+              <button id="auth-feedback-dismiss" class="button" type="button" hidden>Dismiss</button>
+            </div>
+          </div>
+
+          <details class="about">
+            <summary>Browser storage &amp; session security</summary>
+            <p>
+              Raw <code>wfg_</code> Machine Keys live strictly in JavaScript closure memory. Nothing
+              is written to <code>localStorage</code>, <code>sessionStorage</code>, cookies, DOM
+              <code>data-*</code> attributes, or the URL. Closing this tab or clicking
+              <strong>Disconnect</strong> clears the key immediately.
+            </p>
+            <p>
+              Popup OAuth messages are accepted only from the exact Gateway origin you initiated
+              sign-in against.
+            </p>
+          </details>
+        </div>
+      </section>
+
+      <section id="machine-keys" aria-labelledby="machine-keys-heading">
+        <h2 id="machine-keys-heading">Machine Keys (<code>wfg_...</code>)</h2>
+        <div class="callout callout-quiet">
+          <p>
+            <strong>Recommended storage:</strong> We recommend storing WFG_API_KEY in
+            <a href="https://scro.dev">scro</a> so coding agents can wait on GitHub events without
+            holding raw credentials.
+          </p>
+        </div>
+
+        <div class="card">
+          <p id="keys-signed-out-empty" class="card-note note-flush">
+            Sign in with GitHub or connect an existing <code>wfg_</code> Machine Key above to list,
+            mint, and revoke keys.
+          </p>
+
+          <div id="keys-live-panel" hidden>
+            <p id="keys-list-status" class="validation-note keys-list-status" aria-live="polite"></p>
+            <div
+              id="keys-list"
+              class="keys-list"
+              role="region"
+              aria-label="Machine Keys list"
+            ></div>
+
+            <div
+              id="key-mint-panel"
+              class="mint-panel"
+              data-flow="key-mint"
+              data-state="idle"
+            >
+              <h3>Mint Narrowed Machine Key</h3>
+              <form id="mint-key-form" novalidate>
+                <div class="form-grid">
+                  <div>
+                    <label for="mint-key-label">Label</label>
+                    <input
+                      id="mint-key-label"
+                      type="text"
+                      maxlength="100"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="e.g. ci-runner"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="mint-key-repos">Repositories (optional)</label>
+                    <input
+                      id="mint-key-repos"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="owner/repo, owner/other"
+                    />
+                  </div>
+                  <div>
+                    <label for="mint-key-installations">Installation IDs (optional)</label>
+                    <input
+                      id="mint-key-installations"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="e.g. 9001"
+                    />
+                  </div>
+                </div>
+                <div class="hero-actions actions-compact">
+                  <button id="mint-key-submit" class="button button-primary" type="submit">
+                    Mint Machine Key
+                  </button>
+                </div>
+                <p id="mint-key-status" class="validation-note" aria-live="polite"></p>
+                <details class="error-details" id="mint-key-error-details" hidden>
+                  <summary>Error details</summary>
+                  <code id="mint-key-error-code"></code>
+                </details>
+              </form>
+
+              <div id="mint-key-reveal" class="code-frame code-frame-signal" hidden>
+                <div class="code-frame-bar">
+                  <span class="code-frame-lang">One-Time Machine Key (save now)</span>
+                  <button
+                    id="mint-reveal-copy"
+                    class="copy-btn"
+                    type="button"
+                    aria-label="Copy newly minted Machine Key"
+                  >
+                    Copy
+                  </button>
+                </div>
+                <pre class="token-pre" tabindex="0"><code id="mint-reveal-token"></code></pre>
+                <div class="code-frame-signal-foot">
+                  <p class="card-note note-flush">
+                    Store in <code>scro</code> and run:
+                    <code>scro run -- wfg pr 42 ready --repo owner/name</code>
+                  </p>
+                  <button id="mint-reveal-dismiss" class="button" type="button">
+                    Done — hide key
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <details class="about">
+            <summary>Machine Key permissions &amp; revocation behavior</summary>
+            <p>
+              Each Machine Key is a revocable, subscribe-only opaque bearer token hashed with
+              SHA-256 at rest. It cannot read repository contents or mutate GitHub resources.
+            </p>
+            <p>
+              Minting a sub-key can only narrow your current session's repositories or installation
+              IDs; leaving those fields blank inherits the current session scope. Revoking a key
+              starts a 5-second inline Undo window before disconnecting active <code>wfg</code>
+              waiters with WebSocket close code <code>1008 key_revoked</code>.
+            </p>
+          </details>
+        </div>
+      </section>
+
+      <section
+        id="relay-verify"
+        data-flow="relay-verify"
+        data-state="idle"
+        aria-labelledby="relay-verify-heading"
+        hidden
+      >
+        <h2 id="relay-verify-heading">Official App Relay Domain Verification</h2>
+        <div class="card">
+          <p id="relay-target-summary" class="relay-target-summary">
+            Enter a bare HTTPS Gateway origin above to request a domain verification challenge.
+          </p>
+
+          <form id="relay-verify-form" class="relay-steps" novalidate>
+            <div class="form-grid">
+              <div>
+                <label for="relay-scope-repo">Repository scope (optional)</label>
+                <input
+                  id="relay-scope-repo"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="owner/repo (optional)"
+                />
+              </div>
+              <div>
+                <label for="relay-scope-installation">Installation ID scope (optional)</label>
+                <input
+                  id="relay-scope-installation"
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Installation ID (optional)"
+                />
+              </div>
+            </div>
+            <div class="hero-actions actions-compact">
+              <button id="relay-challenge-button" class="button button-primary" type="submit">
+                1. Request Challenge Token
+              </button>
+            </div>
+          </form>
+
+          <div id="relay-challenge-panel" class="relay-challenge-box" hidden>
+            <p class="note-flush">
+              Publish this challenge token at <code id="relay-challenge-url"></code> before
+              continuing:
+            </p>
+            <div class="code-frame">
+              <div class="code-frame-bar">
+                <span class="code-frame-lang">Challenge token</span>
+                <button
+                  id="relay-challenge-copy"
+                  class="copy-btn"
+                  type="button"
+                  aria-label="Copy relay challenge token"
+                >
+                  Copy
+                </button>
+              </div>
+              <pre class="token-pre" tabindex="0"><code id="relay-challenge-token"></code></pre>
+            </div>
+            <p id="relay-challenge-expiry" class="card-note note-flush"></p>
+            <div class="relay-actions">
+              <button id="relay-verify-button" class="button button-primary" type="button">
+                2. Verify Domain Ownership
+              </button>
+              <button id="relay-reset-button" class="button" type="button">Reset</button>
+            </div>
+          </div>
+
+          <div id="relay-verified-panel" class="callout callout-ok" hidden>
+            <p id="relay-verified-summary"></p>
+            <div class="feedback-actions">
+              <button id="relay-again-button" class="button" type="button">
+                Verify Another Target
+              </button>
+            </div>
+          </div>
+
+          <p id="relay-verify-status" class="validation-note" aria-live="polite"></p>
+          <details class="error-details" id="relay-verify-error-details" hidden>
+            <summary>Error details</summary>
+            <code id="relay-verify-error-code"></code>
+          </details>
+        </div>
+      </section>
+
+      <section
+        id="sovereign-manifest"
+        data-flow="manifest"
+        data-state="pristine"
+        aria-labelledby="sovereign-manifest-heading"
+        hidden
+      >
+        <h2 id="sovereign-manifest-heading">
+          2-Click Sovereign App (<code>--own-app</code>) Manifest Generator
+        </h2>
+        <div class="card">
+          <div class="manifest-origin-bar">
+            <p id="manifest-origin-summary" class="note-flush">
+              Using shared Gateway origin from Deployment Mode &amp; Gateway above.
+            </p>
+            <button id="manifest-jump-gateway" class="button" type="button">
+              Edit Gateway origin
+            </button>
+          </div>
+
+          <div class="form-grid">
             <div>
               <label for="manifest-app-name">GitHub App display name</label>
               <input
@@ -198,9 +469,11 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
               />
             </div>
           </div>
+
           <p id="manifest-validation-status" class="validation-note" aria-live="polite">
             Enter a bare HTTPS Gateway origin (e.g., https://api.example.com).
           </p>
+
           <noscript>
             <div class="callout callout-preview">
               <p>
@@ -210,16 +483,20 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
               </p>
             </div>
           </noscript>
-          <div class="code-block-actions">
-            <span class="code-label">Read-only GitHub App Manifest JSON</span>
-            <div class="action-inline">
-              <button id="manifest-copy-button" class="button" type="button" disabled>
+
+          <div class="code-frame">
+            <div class="code-frame-bar">
+              <span class="code-frame-lang">Read-only GitHub App Manifest JSON</span>
+              <button
+                id="manifest-copy-button"
+                class="copy-btn copy-btn-wide"
+                type="button"
+                disabled
+              >
                 Copy Manifest JSON
               </button>
-              <span id="manifest-copy-status" class="validation-note inline-status" aria-live="polite"></span>
             </div>
-          </div>
-          <pre tabindex="0"><code id="manifest-json-output">{
+            <pre tabindex="0"><code id="manifest-json-output">{
   "name": "wait-for-git Sovereign",
   "url": "https://api.example.com",
   "description": "Read-only webhook delivery for wait-for-git (wfg)",
@@ -257,134 +534,58 @@ scro run -- wfg pr 42 ready --repo owner/name</code></pre>
     "repository_advisory"
   ]
 }</code></pre>
+          </div>
+
           <form
             id="sovereign-manifest-form"
             method="post"
             action="https://github.com/settings/apps/new"
+            novalidate
           >
             <input id="manifest-hidden-input" type="hidden" name="manifest" value="" />
             <div class="hero-actions actions-flush">
-              <button id="manifest-submit-button" class="button button-primary" type="submit" disabled>
+              <button id="manifest-submit-button" class="button button-primary" type="submit">
                 Create Sovereign App on GitHub
               </button>
             </div>
           </form>
+
+          <details class="about">
+            <summary>Permissions &amp; webhook events included in this manifest</summary>
+            <p>
+              This manifest creates a private GitHub App (<code>public: false</code>) with
+              <strong>9 read-only</strong> permissions (zero <code>contents</code> access) and
+              <strong>14 webhook events</strong>.
+            </p>
+          </details>
         </div>
       </section>
 
-      <h2>Repository &amp; GitHub App Installation Selector</h2>
-      <div class="card">
-        <p>
-          Preview of the installation and repository scope selector used when minting a Machine
-          Key. Requests outside the authorized installation or repository subset fail closed.
-        </p>
-        <div class="form-grid">
-          <div>
-            <label for="installation-select">GitHub App installation (preview)</label>
-            <select id="installation-select" name="installation" disabled>
-              <option value="org">Sign in via wfg setup to load installations</option>
-            </select>
-          </div>
-          <div>
-            <label for="repo-filter">Filter repositories (preview)</label>
-            <input
-              id="repo-filter"
-              type="text"
-              placeholder="owner/repository"
-              autocomplete="off"
-              disabled
-            />
-          </div>
-        </div>
-        <ul class="checkbox-list" aria-label="Authorized repositories preview">
-          <li>
-            <label for="repo-example" class="checkbox-row">
-              <input id="repo-example" type="checkbox" disabled />
-              <span>Authorized repositories appear after GitHub App installation.</span>
+      <section id="setup-builder" aria-labelledby="setup-builder-heading">
+        <h2 id="setup-builder-heading">CLI Setup &amp; <code>scro</code> Commands</h2>
+        <div class="card">
+          <div class="checkbox-field">
+            <label class="checkbox-row" for="setup-api-key-stdin">
+              <input id="setup-api-key-stdin" type="checkbox" />
+              <span>Pipe existing <code>wfg_</code> Machine Key via <code>--api-key-stdin</code></span>
             </label>
-          </li>
-        </ul>
-      </div>
-
-      <h2>Quiet Hours &amp; Digest Window Defaults</h2>
-      <div class="card">
-        <p>
-          Preview of default settings applied to new Continuous Watch subscriptions unless
-          overridden on the CLI with <code>--window</code> or <code>--quiet-hours</code>.
-        </p>
-        <div class="form-grid">
-          <div>
-            <label for="digest-window">Default Digest Window (preview)</label>
-            <select id="digest-window" name="digest_window" disabled>
-              <option value="1m">1m — Near-real-time coalescing</option>
-              <option value="5m" selected>5m — Default balanced coalescing</option>
-              <option value="15m">15m — Low-chatter summary</option>
-              <option value="30m">30m — Periodic rollup</option>
-            </select>
           </div>
-          <div>
-            <label for="quiet-hours">Quiet Hours schedule (preview)</label>
-            <input
-              id="quiet-hours"
-              type="text"
-              placeholder="22:00-08:00 UTC"
-              autocomplete="off"
-              disabled
-            />
+
+          <div class="code-frame code-frame-spaced">
+            <div class="code-frame-bar">
+              <span class="code-frame-lang">Generated commands</span>
+              <button id="setup-copy-button" class="copy-btn copy-btn-wide" type="button">
+                Copy Commands
+              </button>
+            </div>
+            <pre tabindex="0"><code id="setup-command-output">uv tool install wfg
+wfg setup
+
+# Wait on a pull request via scro:
+scro run -- wfg pr 42 ready --repo owner/name</code></pre>
           </div>
         </div>
-        <p class="card-note">
-          Non-urgent updates during Quiet Hours are held and delivered as one deduplicated Morning
-          Digest when active hours resume.
-        </p>
-      </div>
-
-      <h2>Machine Keys (<code>wfg_...</code>)</h2>
-      <div class="callout">
-        <p>
-          <strong>Recommended storage:</strong> We recommend storing WFG_API_KEY in
-          <a href="https://scro.dev">scro</a> so coding agents can wait on GitHub events without
-          holding raw credentials.
-        </p>
-      </div>
-      <p>
-        Each Machine Key is a revocable, subscribe-only 256-bit opaque bearer token
-        (<code>wfg_...</code>) hashed with SHA-256 at rest. It carries zero GitHub code-read or
-        mutation privileges. The rows below are illustrative examples.
-      </p>
-      <div class="table-wrap" tabindex="0">
-        <table>
-          <thead>
-            <tr>
-              <th>Prefix</th>
-              <th>Label (Example)</th>
-              <th>Scope</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><code>wfg_a1b2c3</code></td>
-              <td>dev-workstation (example)</td>
-              <td>Repository-scoped (subscribe-only)</td>
-              <td><span class="status-pill">Active (SHA-256 hashed)</span></td>
-              <td>Revoke via <code>DELETE /v1/keys</code></td>
-            </tr>
-            <tr>
-              <td><code>wfg_x9y8z7</code></td>
-              <td>previous-agent-box (example)</td>
-              <td>Installation-scoped (subscribe-only)</td>
-              <td><span class="status-pill status-pill-warn">Revoked</span></td>
-              <td>Rejected by Gateway</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p>
-        Mint keys from the terminal with <code>wfg setup</code> or read the
-        <a href="/docs/setup/">Setup guide</a> for full onboarding steps.
-      </p>
+      </section>
     </main>
 
     <footer class="site-footer">
