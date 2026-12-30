@@ -48,6 +48,7 @@ export const REQUIRED_PUBLIC_FILES: readonly string[] = [
   "apple-touch-icon.png",
   "og-image.png",
   "console/index.html",
+  "console/ui-flows.js",
   "console/console.js",
   "llms.txt",
   "robots.txt",

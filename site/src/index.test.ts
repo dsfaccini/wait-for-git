@@ -121,10 +121,18 @@ interface StubElement {
   value: string;
   checked: boolean;
   disabled: boolean;
+  hidden: boolean;
   placeholder: string;
   action: string;
   textContent: string;
+  focused: boolean;
+  parentNode: StubElement | null;
+  attributes: Map<string, string>;
   classList: StubClassList;
+  setAttribute(name: string, value: string): void;
+  getAttribute(name: string): string | null;
+  removeAttribute(name: string): void;
+  focus(): void;
   addEventListener(type: string, listener: (event: { preventDefault(): void }) => void): void;
   dispatchEvent(type: string): { readonly defaultPrevented: boolean };
 }
@@ -132,14 +140,19 @@ interface StubElement {
 function createStubElement(id: string, initialValue = "", checked = false): StubElement {
   const classes = new Set<string>();
   const listeners = new Map<string, ((event: { preventDefault(): void }) => void)[]>();
-  return {
+  const attributes = new Map<string, string>();
+  const el: StubElement = {
     id,
     value: initialValue,
     checked,
     disabled: false,
+    hidden: false,
     placeholder: "",
     action: "",
     textContent: "",
+    focused: false,
+    parentNode: null,
+    attributes,
     classList: {
       add(...tokens: string[]): void {
         for (const token of tokens) {
@@ -154,6 +167,18 @@ function createStubElement(id: string, initialValue = "", checked = false): Stub
       contains(token: string): boolean {
         return classes.has(token);
       },
+    },
+    setAttribute(name: string, value: string): void {
+      attributes.set(name, value);
+    },
+    getAttribute(name: string): string | null {
+      return attributes.get(name) ?? null;
+    },
+    removeAttribute(name: string): void {
+      attributes.delete(name);
+    },
+    focus(): void {
+      el.focused = true;
     },
     addEventListener(type: string, listener: (event: { preventDefault(): void }) => void): void {
       const existing = listeners.get(type) ?? [];
@@ -173,9 +198,83 @@ function createStubElement(id: string, initialValue = "", checked = false): Stub
       return { defaultPrevented };
     },
   };
+  return el;
 }
 
-function runConsoleJsHarness(consoleJs: string): {
+interface UiFlowValidationResult {
+  readonly ok: boolean;
+  readonly field?: string;
+  readonly error?: string;
+  readonly origin?: string;
+  readonly payload?: Record<string, unknown>;
+  readonly scope?: Record<string, unknown>;
+}
+
+interface UiFlowState {
+  readonly state: string;
+  readonly secondsLeft?: number;
+  readonly invalidField?: string | null;
+  readonly errorMessage?: string | null;
+  readonly errorCode?: string | null;
+  readonly challengeToken?: string | null;
+  readonly host?: string | null;
+  readonly checkedUrl?: string | null;
+  readonly manifest?: Record<string, unknown> | null;
+  readonly action?: string;
+  readonly apiOrigin?: string | null;
+}
+
+interface UiFlowsApi {
+  readonly REVOKE_UNDO_SECONDS: number;
+  readonly GITHUB_PERSONAL_APPS_NEW: string;
+  initialModeState(initialMode?: string): UiFlowState;
+  nextMode(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  resolveModeContext(modeState: UiFlowState): Record<string, unknown>;
+  initialAuthSessionState(): UiFlowState;
+  nextAuthSession(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  initialKeyMintState(): UiFlowState;
+  nextKeyMint(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  initialKeyRevokeState(): UiFlowState;
+  nextKeyRevoke(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  initialRelayVerifyState(): UiFlowState;
+  nextRelayVerify(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  initialManifestState(): UiFlowState;
+  nextManifest(current: UiFlowState, event: Record<string, unknown>): UiFlowState | null;
+  validateMintKeyInput(input: Record<string, string>): UiFlowValidationResult;
+  validateRelayScopeInput(input: Record<string, string>): UiFlowValidationResult;
+  isValidOAuthCompleteMessage(
+    eventOrigin: string,
+    expectedOrigin: string,
+    data: unknown,
+  ): Record<string, unknown> | null;
+}
+
+function loadUiFlowsVm(uiFlowsJs: string): UiFlowsApi {
+  const windowObj: { WfgUiFlows?: UiFlowsApi } = {};
+  const globalObj: Record<string, unknown> = {};
+  const context = {
+    URL,
+    Object,
+    Array,
+    JSON,
+    Number,
+    Boolean,
+    String,
+    RegExp,
+    Set,
+    encodeURIComponent,
+    window: windowObj,
+    globalThis: globalObj,
+  };
+  vm.runInNewContext(uiFlowsJs, context, { filename: "ui-flows.js" });
+  const flows = windowObj.WfgUiFlows;
+  if (flows === undefined) {
+    throw new Error("ui-flows.js did not export window.WfgUiFlows");
+  }
+  return flows;
+}
+
+function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   readonly elements: ReadonlyMap<string, StubElement>;
   readonly radios: readonly StubElement[];
 } {
@@ -191,26 +290,58 @@ function runConsoleJsHarness(consoleJs: string): {
   const sovereignRadio = register("setup-mode-sovereign", "sovereign", false);
   const radios = [hostedRadio, relayRadio, sovereignRadio];
 
-  register("setup-gateway-url", "");
+  register("mode-section");
+  register("console-gateway-url", "");
+  register("console-gateway-label", "");
+  register("mode-validation-status");
   register("setup-api-key-stdin", "", false);
-  register("setup-validation-status");
   register("setup-command-output");
   register("setup-copy-button");
-  register("setup-copy-status");
 
+  register("auth-section");
+  register("auth-signed-out");
+  register("auth-awaiting-popup");
+  register("auth-connected");
+  register("oauth-signin-button");
+  register("manual-key-form");
+  register("manual-key-input", "");
+  register("manual-key-submit");
+  register("manual-key-status");
+
+  register("relay-verify");
+  register("relay-target-summary");
+  register("relay-verify-form");
+  register("relay-scope-repo", "");
+  register("relay-scope-installation", "");
+  register("relay-challenge-button");
+  register("relay-challenge-panel");
+  register("relay-verify-button");
+  register("relay-verified-panel");
+  register("relay-verify-status");
+  register("relay-verify-error-details");
+
+  register("sovereign-manifest");
+  register("manifest-origin-summary");
+  register("manifest-jump-gateway");
   const form = register("sovereign-manifest-form");
   form.action = "https://github.com/settings/apps/new";
-  register("manifest-gateway-url", "");
   register("manifest-app-name", "wait-for-git Sovereign");
   register("manifest-org-slug", "");
   register("manifest-hidden-input", "");
   register("manifest-json-output");
   register("manifest-validation-status");
   register("manifest-copy-button");
-  register("manifest-copy-status");
   register("manifest-submit-button");
 
   const docListeners = new Map<string, (() => void)[]>();
+  const winObj: Record<string, unknown> = {
+    location: { hash: "", origin: "https://waitforgit.dev" },
+    setTimeout: () => 0,
+    clearTimeout: () => undefined,
+    setInterval: () => 0,
+    clearInterval: () => undefined,
+    addEventListener: () => undefined,
+  };
   const context = {
     URL,
     Object,
@@ -220,11 +351,14 @@ function runConsoleJsHarness(consoleJs: string): {
     Boolean,
     String,
     RegExp,
+    Set,
+    Map,
+    Date,
+    Promise,
     encodeURIComponent,
     navigator: {},
-    window: {
-      setTimeout: () => 0,
-    },
+    window: winObj,
+    globalThis: {},
     document: {
       getElementById(id: string): StubElement | null {
         return elements.get(id) ?? null;
@@ -243,6 +377,7 @@ function runConsoleJsHarness(consoleJs: string): {
     },
   };
 
+  vm.runInNewContext(uiFlowsJs, context, { filename: "ui-flows.js" });
   vm.runInNewContext(consoleJs, context, { filename: "console.js" });
   for (const listener of docListeners.get("DOMContentLoaded") ?? []) {
     listener();
@@ -578,6 +713,7 @@ describe("@wfg/site verification", () => {
     expect(headers).toContain("X-Content-Type-Options: nosniff");
     expect(headers).toContain("X-Frame-Options: DENY");
     expect(headers).toContain("Content-Security-Policy:");
+    expect(headers).toContain("connect-src 'self' https:;");
     for (const page of DOC_PAGES) {
       const canonicalPath = page.htmlFile.replace(/index\.html$/, "");
       const expectedBlock = `/${page.mdFile}\n  Link: <https://${SITE_DOMAIN}/${canonicalPath}>; rel="canonical"`;
@@ -651,11 +787,14 @@ describe("@wfg/site verification", () => {
     }
   });
 
-  it("executes console.js in vm with DOM stub and verifies exact Sovereign App manifest parity", () => {
+  it("executes ui-flows.js and console.js in vm with unified gateway origin and exact manifest parity", () => {
     const consoleHtml = readPublic("console/index.html");
+    expect(consoleHtml).toContain('<script src="/console/ui-flows.js" defer></script>');
     expect(consoleHtml).toContain('<script src="/console/console.js" defer></script>');
     expect(consoleHtml).toContain('id="setup-builder"');
     expect(consoleHtml).toContain('id="sovereign-manifest"');
+    expect(consoleHtml).toContain('id="console-gateway-url"');
+    expect(consoleHtml).not.toContain('id="manifest-gateway-url"');
     expect(consoleHtml).toContain("<noscript>");
     expect(consoleHtml).toContain("Create Sovereign App on GitHub");
     expect(consoleHtml).toContain('value="wait-for-git Sovereign"');
@@ -663,6 +802,7 @@ describe("@wfg/site verification", () => {
       /<form\b[^>]*id="sovereign-manifest-form"[^>]*action="https:\/\/github\.com\/settings\/apps\/new"/i,
     );
 
+    const uiFlowsJs = readPublic("console/ui-flows.js");
     const consoleJs = readPublic("console/console.js");
     const gatewayManifestSource = readFileSync(GATEWAY_MANIFEST_PATH, "utf8");
     const gatewaySpec = parseManifestSpec(gatewayManifestSource);
@@ -672,7 +812,7 @@ describe("@wfg/site verification", () => {
     expect(gatewaySpec.defaultDescription).toBe("Read-only webhook delivery for wait-for-git (wfg)");
     expect(gatewaySpec.redirectPath).toBe("/v1/auth/github/callback");
 
-    const { elements, radios } = runConsoleJsHarness(consoleJs);
+    const { elements, radios } = runConsoleJsHarness(uiFlowsJs, consoleJs);
     const getEl = (id: string): StubElement => {
       const el = elements.get(id);
       if (el === undefined) {
@@ -682,21 +822,49 @@ describe("@wfg/site verification", () => {
     };
 
     const form = getEl("sovereign-manifest-form");
-    const originInput = getEl("manifest-gateway-url");
+    const sharedOrigin = getEl("console-gateway-url");
     const orgInput = getEl("manifest-org-slug");
     const hiddenInput = getEl("manifest-hidden-input");
     const jsonOutput = getEl("manifest-json-output");
+    const copyBtn = getEl("manifest-copy-button");
     const submitBtn = getEl("manifest-submit-button");
+    const modeStatus = getEl("mode-validation-status");
     const manifestStatus = getEl("manifest-validation-status");
+    const setupOutput = getEl("setup-command-output");
+    const setupCopyBtn = getEl("setup-copy-button");
+    const hostedRadio = radios[0];
+    const relayRadio = radios[1];
+    const sovereignRadio = radios[2];
+    if (hostedRadio === undefined || relayRadio === undefined || sovereignRadio === undefined) {
+      throw new Error("Missing setup mode radios");
+    }
 
-    expect(submitBtn.disabled).toBe(true);
+    // Pristine cold load: zero red validation errors; submit clickable to guide focus.
+    expect(modeStatus.classList.contains("validation-error")).toBe(false);
     expect(manifestStatus.classList.contains("validation-error")).toBe(false);
-    originInput.value = "https://api.example.com";
-    originInput.dispatchEvent("input");
-
+    expect(copyBtn.disabled).toBe(true);
     expect(submitBtn.disabled).toBe(false);
+
+    // Switch to sovereign mode and submit empty: prevents default and focuses shared gateway input.
+    hostedRadio.checked = false;
+    relayRadio.checked = false;
+    sovereignRadio.checked = true;
+    sovereignRadio.dispatchEvent("change");
+    sharedOrigin.focused = false;
+    expect(form.dispatchEvent("submit").defaultPrevented).toBe(true);
+    expect(manifestStatus.classList.contains("validation-error")).toBe(true);
+    expect(sharedOrigin.getAttribute("aria-invalid")).toBe("true");
+    expect(sharedOrigin.focused).toBe(true);
+
+    // Entering one valid shared HTTPS origin drives both CLI commands and Sovereign manifest.
+    sharedOrigin.value = "https://api.example.com";
+    sharedOrigin.dispatchEvent("input");
+
+    expect(copyBtn.disabled).toBe(false);
     expect(manifestStatus.classList.contains("validation-ok")).toBe(true);
+    expect(sharedOrigin.getAttribute("aria-invalid")).toBeNull();
     expect(form.action).toBe("https://github.com/settings/apps/new");
+    expect(setupOutput.textContent).toContain("--own-app --gateway-url https://api.example.com");
 
     const expectedManifest = {
       name: gatewaySpec.defaultAppName,
@@ -743,43 +911,231 @@ describe("@wfg/site verification", () => {
     expect(form.action).toBe("https://github.com/organizations/acme-org/settings/apps/new");
 
     for (const badOrigin of ["http://127.0.0.1:18787", "https://@api.example.com?#"]) {
-      originInput.value = badOrigin;
-      originInput.dispatchEvent("input");
-      expect(submitBtn.disabled, `expected submit disabled for ${badOrigin}`).toBe(true);
+      sharedOrigin.value = badOrigin;
+      sharedOrigin.dispatchEvent("input");
+      sharedOrigin.focused = false;
+      expect(copyBtn.disabled, `expected copy disabled for ${badOrigin}`).toBe(true);
       expect(manifestStatus.classList.contains("validation-error"), `expected validation-error for ${badOrigin}`).toBe(true);
       expect(form.action).toBe("https://github.com/settings/apps/new");
       expect(form.dispatchEvent("submit").defaultPrevented).toBe(true);
+      expect(sharedOrigin.focused).toBe(true);
+      expect(setupCopyBtn.disabled).toBe(true);
+      expect(setupOutput.textContent).not.toContain("--print-manifest");
     }
-
-    const hostedRadio = radios[0];
-    const relayRadio = radios[1];
-    const sovereignRadio = radios[2];
-    const setupOrigin = getEl("setup-gateway-url");
-    const setupOutput = getEl("setup-command-output");
-    const setupCopyBtn = getEl("setup-copy-button");
-    if (hostedRadio === undefined || relayRadio === undefined || sovereignRadio === undefined) {
-      throw new Error("Missing setup mode radios");
-    }
-
-    hostedRadio.checked = false;
-    relayRadio.checked = false;
-    sovereignRadio.checked = true;
-    sovereignRadio.dispatchEvent("change");
-    setupOrigin.value = "http://127.0.0.1:18787";
-    setupOrigin.dispatchEvent("input");
-    expect(setupCopyBtn.disabled).toBe(true);
-    expect(setupOutput.textContent).not.toContain("--print-manifest");
 
     sovereignRadio.checked = false;
     relayRadio.checked = true;
     relayRadio.dispatchEvent("change");
-    setupOrigin.value = "http://127.0.0.1:18787";
-    setupOrigin.dispatchEvent("input");
+    sharedOrigin.value = "http://127.0.0.1:18787";
+    sharedOrigin.dispatchEvent("input");
     expect(setupCopyBtn.disabled).toBe(false);
+    expect(sharedOrigin.getAttribute("aria-invalid")).toBeNull();
     expect(setupOutput.textContent).not.toContain("/v1/relay/verify");
 
     expect(readPublic("docs/self-hosting.md")).toContain("/console/#sovereign-manifest");
     expect(readPublic("docs/self-hosting/index.html")).toContain("/console/#sovereign-manifest");
+  });
+
+  it("verifies all six ui-flows.js state machines, illegal transition rejections, and strict postMessage origin checks", () => {
+    const flows = loadUiFlowsVm(readPublic("console/ui-flows.js"));
+
+    // 1. modeFlow
+    const m0 = flows.initialModeState("hosted");
+    expect(m0.state).toBe("hosted");
+    const m1 = flows.nextMode(m0, { type: "SELECT_MODE", mode: "relay" });
+    expect(m1?.state).toBe("relay");
+    expect(flows.nextMode(m0, { type: "SELECT_MODE", mode: "unknown" })).toBeNull();
+    expect(flows.nextMode(m0, { type: "BOGUS_EVENT" })).toBeNull();
+    const m2 = flows.nextMode(m1 ?? m0, { type: "INPUT_GATEWAY", value: "https://api.self.example" });
+    const relayCtx = flows.resolveModeContext(m2 ?? m0);
+    expect(relayCtx.liveApiOrigin).toBe("https://api.waitforgit.dev");
+    expect(relayCtx.relayTargetUrl).toBe("https://api.self.example");
+
+    // 2. authSessionFlow
+    const a0 = flows.initialAuthSessionState();
+    expect(a0.state).toBe("signedOut");
+    expect(flows.nextAuthSession(a0, { type: "OAUTH_COMPLETE" })).toBeNull();
+    expect(flows.nextAuthSession(a0, { type: "DISCONNECT" })).toBeNull();
+    const a1 = flows.nextAuthSession(a0, { type: "START_OAUTH", apiOrigin: "https://api.waitforgit.dev" });
+    expect(a1?.state).toBe("awaitingPopup");
+    const a2 = flows.nextAuthSession(a1 ?? a0, {
+      type: "OAUTH_COMPLETE",
+      ownerLogin: "octocat",
+      keyPrefix: "wfg_abc123",
+    });
+    expect(a2?.state).toBe("connected");
+    expect(flows.nextAuthSession(a2 ?? a0, { type: "CANCEL_OAUTH" })).toBeNull();
+    const a3 = flows.nextAuthSession(a2 ?? a0, { type: "DISCONNECT" });
+    expect(a3?.state).toBe("signedOut");
+    const aErr1 = flows.nextAuthSession(a0, {
+      type: "AUTH_FAILED",
+      message: "First failure",
+      code: "first",
+    });
+    expect(aErr1?.state).toBe("error");
+    const aErr2 = flows.nextAuthSession(aErr1 ?? a0, {
+      type: "AUTH_FAILED",
+      message: "Popup blocked",
+      code: "popup_blocked",
+    });
+    expect(aErr2?.state).toBe("error");
+    expect(aErr2?.errorCode).toBe("popup_blocked");
+
+    // 3. keyMintFlow + validator
+    expect(flows.validateMintKeyInput({ label: "", reposText: "", installationsText: "" }).ok).toBe(false);
+    expect(
+      flows.validateMintKeyInput({ label: "ci", reposText: "owner/..", installationsText: "" }).field,
+    ).toBe("repos");
+    expect(
+      flows.validateMintKeyInput({ label: "ci", reposText: "not-a-repo", installationsText: "" }).field,
+    ).toBe("repos");
+    expect(
+      flows.validateMintKeyInput({ label: "ci", reposText: "", installationsText: "0" }).field,
+    ).toBe("installations");
+    const validMint = flows.validateMintKeyInput({
+      label: "ci-runner",
+      reposText: "Org/Repo, org/repo",
+      installationsText: "",
+    });
+    expect(validMint.ok).toBe(true);
+    expect(validMint.payload).toEqual({ label: "ci-runner", repos: ["org/repo"] });
+
+    const km0 = flows.initialKeyMintState();
+    expect(flows.nextKeyMint(km0, { type: "MINT_SUCCEEDED" })).toBeNull();
+    const km1 = flows.nextKeyMint(km0, { type: "VALIDATION_FAILED", field: "label", message: "Required" });
+    expect(km1?.state).toBe("invalid");
+    const km2 = flows.nextKeyMint(km1 ?? km0, { type: "SUBMIT" });
+    expect(km2?.state).toBe("submitting");
+    const km3 = flows.nextKeyMint(km2 ?? km0, { type: "MINT_SUCCEEDED", prefix: "wfg_new1", label: "ci" });
+    expect(km3?.state).toBe("revealed");
+    const km4 = flows.nextKeyMint(km3 ?? km0, { type: "DISMISS_REVEAL" });
+    expect(km4?.state).toBe("idle");
+
+    // 4. keyRevokeFlow (5-second countdown, Undo cancellation, full commit)
+    const kr0 = flows.initialKeyRevokeState();
+    expect(flows.nextKeyRevoke(kr0, { type: "TICK" })).toBeNull();
+    const krUndoStart = flows.nextKeyRevoke(kr0, { type: "REQUEST_REVOKE" });
+    expect(krUndoStart?.state).toBe("pendingUndo");
+    expect(krUndoStart?.secondsLeft).toBe(flows.REVOKE_UNDO_SECONDS);
+    expect(flows.nextKeyRevoke(krUndoStart ?? kr0, { type: "UNDO" })?.state).toBe("idle");
+
+    let kr = flows.nextKeyRevoke(kr0, { type: "REQUEST_REVOKE" }) ?? kr0;
+    for (let step = 4; step >= 1; step -= 1) {
+      const ticked = flows.nextKeyRevoke(kr, { type: "TICK" });
+      expect(ticked?.state).toBe("pendingUndo");
+      expect(ticked?.secondsLeft).toBe(step);
+      kr = ticked ?? kr;
+    }
+    const krCommit = flows.nextKeyRevoke(kr, { type: "TICK" });
+    expect(krCommit?.state).toBe("revoking");
+    expect(flows.nextKeyRevoke(krCommit ?? kr, { type: "UNDO" })).toBeNull();
+    const krDone = flows.nextKeyRevoke(krCommit ?? kr, { type: "REVOKE_SUCCEEDED" });
+    expect(krDone?.state).toBe("revoked");
+
+    // 5. relayVerifyFlow (2-phase challenge/verify + Phase 2 retry)
+    expect(flows.validateRelayScopeInput({ repo: "bad", installationId: "" }).field).toBe("repo");
+    expect(flows.validateRelayScopeInput({ repo: "", installationId: "-5" }).field).toBe("installationId");
+    const rv0 = flows.initialRelayVerifyState();
+    expect(flows.nextRelayVerify(rv0, { type: "START_VERIFY" })).toBeNull();
+    const rv1 = flows.nextRelayVerify(rv0, {
+      type: "REQUEST_CHALLENGE",
+      targetUrl: "https://api.self.example",
+    });
+    expect(rv1?.state).toBe("requestingChallenge");
+    expect(flows.nextRelayVerify(rv1 ?? rv0, { type: "RESET" })?.state).toBe("idle");
+    const rv2 = flows.nextRelayVerify(rv1 ?? rv0, {
+      type: "CHALLENGE_ISSUED",
+      challengeToken: "tok_123",
+      challengeUrl: "https://api.self.example/.well-known/wfg-challenge",
+      host: "api.self.example",
+      expiresAtMs: 1700000000000,
+    });
+    expect(rv2?.state).toBe("challengeReady");
+    const rv3 = flows.nextRelayVerify(rv2 ?? rv0, { type: "START_VERIFY" });
+    expect(rv3?.state).toBe("verifying");
+    expect(flows.nextRelayVerify(rv3 ?? rv0, { type: "RESET" })?.state).toBe("idle");
+    const rvFail = flows.nextRelayVerify(rv3 ?? rv0, {
+      type: "FAILED",
+      message: "Token mismatch",
+      code: "token_mismatch",
+    });
+    expect(rvFail?.state).toBe("error");
+    expect(rvFail?.challengeToken).toBe("tok_123");
+    const rvRetry = flows.nextRelayVerify(rvFail ?? rv0, { type: "START_VERIFY" });
+    expect(rvRetry?.state).toBe("verifying");
+    const rvOk = flows.nextRelayVerify(rvRetry ?? rv0, {
+      type: "VERIFIED",
+      host: "api.self.example",
+      checkedUrl: "https://api.self.example/.well-known/wfg-challenge",
+    });
+    expect(rvOk?.state).toBe("verified");
+
+    // 6. manifestFlow (pristine -> invalid -> ready)
+    const mf0 = flows.initialManifestState();
+    expect(mf0.state).toBe("pristine");
+    const mfInvalid = flows.nextManifest(mf0, {
+      type: "SUBMIT_INVALID",
+      gatewayUrl: "",
+      appName: "wait-for-git Sovereign",
+      orgSlug: "",
+    });
+    expect(mfInvalid?.state).toBe("invalid");
+    expect(mfInvalid?.invalidField).toBe("gatewayUrl");
+    const mfReady = flows.nextManifest(mfInvalid ?? mf0, {
+      type: "VALIDATE",
+      gatewayUrl: "https://api.self.example",
+      appName: "wait-for-git Sovereign",
+      orgSlug: "acme",
+    });
+    expect(mfReady?.state).toBe("ready");
+    expect(mfReady?.action).toBe("https://github.com/organizations/acme/settings/apps/new");
+    expect(mfReady?.manifest).not.toBeNull();
+
+    // Strict postMessage origin pinning
+    const samplePayload = {
+      type: "wfg:oauth-complete",
+      machineKey: "wfg_valid_token_123456",
+      keyId: "key_1",
+      keyPrefix: "wfg_valid",
+      ownerLogin: "octocat",
+      installations: [9001, -1, "bad"],
+      repos: ["acme/demo", ""],
+    };
+    expect(
+      flows.isValidOAuthCompleteMessage(
+        "https://evil.example",
+        "https://api.waitforgit.dev",
+        samplePayload,
+      ),
+    ).toBeNull();
+    expect(
+      flows.isValidOAuthCompleteMessage(
+        "https://api.waitforgit.dev",
+        "https://api.waitforgit.dev",
+        { ...samplePayload, type: "other:type" },
+      ),
+    ).toBeNull();
+    expect(
+      flows.isValidOAuthCompleteMessage(
+        "https://api.waitforgit.dev",
+        "https://api.waitforgit.dev",
+        { ...samplePayload, machineKey: "ghp_invalid" },
+      ),
+    ).toBeNull();
+    expect(
+      flows.isValidOAuthCompleteMessage(
+        "https://api.waitforgit.dev",
+        "https://api.waitforgit.dev",
+        samplePayload,
+      ),
+    ).toEqual({
+      machineKey: "wfg_valid_token_123456",
+      keyId: "key_1",
+      keyPrefix: "wfg_valid",
+      ownerLogin: "octocat",
+      installations: [9001],
+      repos: ["acme/demo"],
+    });
   });
 
   it("resolves every https://waitforgit.dev URL and fragment across CLI docs, docs.rs, SKILL.md, README.md, and site/public", () => {
