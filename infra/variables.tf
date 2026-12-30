@@ -108,7 +108,7 @@ variable "admin_bundle_path" {
 }
 
 variable "site_assets_directory" {
-  description = "Path to the static docs assets directory deployed by the site Worker."
+  description = "Path to the static docs assets directory deployed by the site Worker (must include a _headers file attached via assets.config.headers)."
   type        = string
   default     = "../site/public"
 }
