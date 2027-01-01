@@ -1,21 +1,31 @@
-import { PredicateEvaluationSchema, WaitTargetSchema, WfgEventSchema } from "@wfg/protocol";
+import {
+  PredicateEvaluationSchema,
+  WaitTargetSchema,
+  WfgEventSchema,
+  type WaitTarget,
+} from "@wfg/protocol";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
   canSubscribeRepo,
+  createGitHubAppInstallationClient,
   createGitHubRestAuthClient,
+  createGitHubSnapshotFetcher,
   exchangeGitHubOAuthCode,
   normalizeRepoSlug,
   sha256Hex,
   type ExchangeGitHubOAuthCodeResult,
   type GitHubAuthClient,
+  type GitHubSnapshotFetcher,
   type MachineKeyRecord,
   type MachineKeyStore,
+  type SnapshotTargetHints,
 } from "./auth/index.js";
 import {
   RepoHubCore,
   parseSocketAttachment,
   type HibernatableSocketLike,
+  type Interest,
   type SocketAttachment,
   type SqlParam,
   type SqlRow,
@@ -26,7 +36,9 @@ import {
   applyWebhookEvent,
   compactRepoStateForStorage,
   createRepoState,
+  dictGet,
   evaluatePredicate,
+  mergeRepoSnapshot,
   parseRepoState,
   type RecordedEventEntry,
   type RepoState,
@@ -74,6 +86,8 @@ export interface Env {
   readonly REPO_HUB: RepoHubBinding;
   readonly CONTROL_PLANE?: RepoHubBinding;
   readonly GITHUB_WEBHOOK_SECRET?: string;
+  readonly GITHUB_APP_ID?: string;
+  readonly GITHUB_APP_PRIVATE_KEY?: string;
   readonly GITHUB_API_BASE_URL?: string;
   readonly GITHUB_CLIENT_ID?: string;
   readonly GITHUB_CLIENT_SECRET?: string;
@@ -95,6 +109,7 @@ export interface ExecutionContextLike {
 
 export interface WorkerFetchOptions {
   readonly github?: GitHubAuthClient;
+  readonly snapshotFetcher?: GitHubSnapshotFetcher;
   readonly oauthCodeExchanger?: (input: {
     readonly code: string;
     readonly codeVerifier: string;
@@ -105,11 +120,177 @@ export interface WorkerFetchOptions {
   readonly nowMs?: () => number;
 }
 
+export interface RepoHubDOOptions {
+  readonly snapshotFetcher?: GitHubSnapshotFetcher;
+  readonly fetchImpl?: typeof fetch;
+  readonly nowMs?: () => number;
+}
+
 const DEFAULT_GITHUB_CLIENT_ID = "Iv23ligue05Cj4yzMH3I";
 
 const REVOKED_KEY_RETENTION_MS = 48 * 3600 * 1000;
 const MAX_SEEDED_REPO_INSTALLATIONS = 200;
+const MAX_SEED_CACHE_ENTRIES = 256;
+const SEED_CACHE_TTL_MS = 15_000;
 const OWNER_SEGMENT_REGEX = /^[a-z0-9_.-]+$/;
+
+function dedupeSortedNumbers(values: readonly number[]): number[] {
+  return Array.from(new Set(values)).sort((a, b) => a - b);
+}
+
+function dedupeSortedStrings(values: readonly string[]): string[] {
+  return Array.from(new Set(values.map((v) => v.trim()).filter((v) => v.length > 0))).sort();
+}
+
+export function extractSnapshotHints(target: WaitTarget): SnapshotTargetHints {
+  switch (target.kind) {
+    case "pr_ready":
+    case "pr_ci":
+      return {
+        prNumbers: dedupeSortedNumbers([target.prNumber, ...(target.prNumbers ?? [])]),
+        headShas: target.headSha !== undefined ? dedupeSortedStrings([target.headSha]) : [],
+      };
+    case "pr_review":
+    case "pr_comment":
+    case "pr_label":
+    case "pr_queue":
+    case "pr_closed":
+      return {
+        prNumbers: [target.prNumber],
+      };
+    case "run":
+      return {
+        runIds: target.runId !== undefined ? [target.runId] : [],
+        headShas: target.headSha !== undefined ? dedupeSortedStrings([target.headSha]) : [],
+      };
+    case "status":
+      return {
+        headShas: dedupeSortedStrings([target.headSha ?? target.ref]),
+      };
+    case "issue":
+      return {
+        issueNumbers: [target.issueNumber],
+      };
+    case "deploy":
+      return {
+        prNumbers: target.prNumber !== undefined ? [target.prNumber] : [],
+        headShas: target.headSha !== undefined ? dedupeSortedStrings([target.headSha]) : [],
+      };
+    case "event":
+      return {
+        prNumbers: target.prNumber !== undefined ? [target.prNumber] : [],
+      };
+    case "release":
+      return {};
+  }
+}
+
+function buildSnapshotScopeKey(hints: SnapshotTargetHints): string {
+  const prs = dedupeSortedNumbers(hints.prNumbers ?? []);
+  const shas = dedupeSortedStrings(hints.headShas ?? []);
+  const runs = dedupeSortedNumbers(hints.runIds ?? []);
+  const issues = dedupeSortedNumbers(hints.issueNumbers ?? []);
+  if (prs.length === 0 && shas.length === 0 && runs.length === 0 && issues.length === 0) {
+    return "";
+  }
+  return `pr:${prs.join(",")}|sha:${shas.join(",")}|run:${runs.join(",")}|iss:${issues.join(",")}`;
+}
+
+function hasAnySignalForSha(state: RepoState, headSha: string): boolean {
+  for (const check of Object.values(state.checkRuns)) {
+    if (check.headSha === headSha) {
+      return true;
+    }
+  }
+  for (const run of Object.values(state.workflowRuns)) {
+    if (run.headSha === headSha) {
+      return true;
+    }
+  }
+  for (const status of Object.values(state.commitStatuses)) {
+    if (status.headSha === headSha) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): boolean {
+  switch (target.kind) {
+    case "pr_ready":
+    case "pr_ci": {
+      const prNumbers = dedupeSortedNumbers([target.prNumber, ...(target.prNumbers ?? [])]);
+      for (const prNumber of prNumbers) {
+        const pr = dictGet(state.pullRequests, String(prNumber));
+        if (pr === undefined || pr.isPlaceholder === true || pr.headSha.length === 0) {
+          return true;
+        }
+        if (pr.state === "OPEN" && !pr.merged) {
+          if (!hasAnySignalForSha(state, pr.headSha)) {
+            return true;
+          }
+          if (target.kind === "pr_ready") {
+            if (
+              target.allowThreads !== true &&
+              pr.unresolvedThreadsCount === undefined &&
+              Object.keys(pr.threads).length === 0
+            ) {
+              return true;
+            }
+            if (target.requireMergeable !== false && pr.mergeable === "UNKNOWN") {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+    case "pr_review": {
+      const pr = dictGet(state.pullRequests, String(target.prNumber));
+      return pr === undefined || pr.isPlaceholder === true || Object.keys(pr.reviews).length === 0;
+    }
+    case "pr_comment":
+    case "pr_label":
+    case "pr_queue":
+    case "pr_closed": {
+      const pr = dictGet(state.pullRequests, String(target.prNumber));
+      return pr === undefined || pr.isPlaceholder === true;
+    }
+    case "run": {
+      if (target.runId !== undefined && dictGet(state.workflowRuns, String(target.runId)) === undefined) {
+        return true;
+      }
+      if (target.headSha !== undefined) {
+        const hasRun = Object.values(state.workflowRuns).some((r) => r.headSha === target.headSha);
+        const hasCheck = Object.values(state.checkRuns).some((c) => c.headSha === target.headSha);
+        if (!hasRun && !hasCheck) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case "status": {
+      const sha = target.headSha ?? target.ref;
+      return !Object.values(state.commitStatuses).some(
+        (st) => st.headSha === sha && st.context === target.context,
+      );
+    }
+    case "issue": {
+      const issue = dictGet(state.issues, String(target.issueNumber));
+      return issue === undefined || issue.isPlaceholder === true;
+    }
+    case "deploy":
+    case "event": {
+      if (target.prNumber !== undefined) {
+        const pr = dictGet(state.pullRequests, String(target.prNumber));
+        return pr === undefined || pr.isPlaceholder === true;
+      }
+      return false;
+    }
+    case "release":
+      return false;
+  }
+}
 
 function limitsFromEnv(env: Env): ResolvedPlatformLimits {
   return resolvePlatformLimits({
@@ -266,6 +447,7 @@ export interface RepoHubContextLike {
   readonly storage: RepoHubStorageLike;
   getWebSockets(): readonly WebSocket[];
   acceptWebSocket(ws: WebSocket): void;
+  waitUntil?(promise: Promise<unknown>): void;
 }
 
 function adaptRepoHubSql(
@@ -295,10 +477,20 @@ export class RepoHubDO implements DurableObject {
     }
   >();
   private readonly installationRegistry = new RepoInstallationRegistry();
+  private readonly nowMs: () => number;
+  private readonly injectedSnapshotFetcher: GitHubSnapshotFetcher | undefined;
+  private readonly fetchImpl: typeof fetch | undefined;
+  private cachedSnapshotFetcher: GitHubSnapshotFetcher | null | undefined = undefined;
+  private readonly seedInFlight = new Map<string, Promise<void>>();
+  private readonly seedCompletedAtMs = new Map<string, number>();
+  private readonly seedGenerations = new Map<string, number>();
 
-  public constructor(ctx: RepoHubContextLike, env: Env) {
+  public constructor(ctx: RepoHubContextLike, env: Env, options: RepoHubDOOptions = {}) {
     this.ctx = ctx;
     this.env = env;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.injectedSnapshotFetcher = options.snapshotFetcher;
+    this.fetchImpl = options.fetchImpl;
     const sql = adaptRepoHubSql(this.ctx.storage.sql, (fn) =>
       this.ctx.storage.transactionSync(fn),
     );
@@ -345,8 +537,12 @@ export class RepoHubDO implements DurableObject {
         },
       },
       {
+        nowMs: this.nowMs,
         onSocketDetached: (socketId) => {
           this.deleteSocketScope(socketId);
+        },
+        onInterestArmed: (socketId, _armedIds, interests) => {
+          this.scheduleSeedingForArmedInterests(socketId, interests);
         },
         authorizeRepo: (repo, context) => {
           let scope = this.loadSocketScope(context.socketId);
@@ -397,6 +593,135 @@ export class RepoHubDO implements DurableObject {
         },
       },
     );
+  }
+
+  private getSnapshotFetcher(): GitHubSnapshotFetcher | null {
+    if (this.injectedSnapshotFetcher !== undefined) {
+      return this.injectedSnapshotFetcher;
+    }
+    if (this.cachedSnapshotFetcher !== undefined) {
+      return this.cachedSnapshotFetcher;
+    }
+    const privateKeyPem = this.env.GITHUB_APP_PRIVATE_KEY?.trim() ?? "";
+    if (privateKeyPem.length === 0) {
+      this.cachedSnapshotFetcher = null;
+      return null;
+    }
+    const appIdRaw = this.env.GITHUB_APP_ID?.trim() ?? "";
+    const clientIdRaw = this.env.GITHUB_CLIENT_ID?.trim() ?? "";
+    const appId =
+      appIdRaw.length > 0
+        ? appIdRaw
+        : clientIdRaw.length > 0
+          ? clientIdRaw
+          : DEFAULT_GITHUB_CLIENT_ID;
+    const apiBaseUrl = this.env.GITHUB_API_BASE_URL?.trim() ?? "";
+    const allowLoopbackHttp = this.env.WFG_ALLOW_LOOPBACK_GITHUB === "true";
+    try {
+      const installationClient = createGitHubAppInstallationClient({
+        appId,
+        privateKeyPem,
+        ...(apiBaseUrl.length > 0 ? { apiBaseUrl } : {}),
+        allowLoopbackHttp,
+        ...(this.fetchImpl !== undefined ? { fetchImpl: this.fetchImpl } : {}),
+        nowMs: this.nowMs,
+      });
+      this.cachedSnapshotFetcher = createGitHubSnapshotFetcher({
+        installationClient,
+        ...(apiBaseUrl.length > 0 ? { apiBaseUrl } : {}),
+        allowLoopbackHttp,
+        ...(this.fetchImpl !== undefined ? { fetchImpl: this.fetchImpl } : {}),
+        nowMs: this.nowMs,
+      });
+    } catch {
+      this.cachedSnapshotFetcher = null;
+    }
+    return this.cachedSnapshotFetcher;
+  }
+
+  private recordSeedCompleted(cacheKey: string, completedAtMs: number): void {
+    if (this.seedCompletedAtMs.has(cacheKey)) {
+      this.seedCompletedAtMs.delete(cacheKey);
+    } else {
+      while (this.seedCompletedAtMs.size >= MAX_SEED_CACHE_ENTRIES) {
+        const oldestKey = this.seedCompletedAtMs.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.seedCompletedAtMs.delete(oldestKey);
+      }
+    }
+    this.seedCompletedAtMs.set(cacheKey, completedAtMs);
+  }
+
+  private invalidateSeedCacheForRepo(repoKey: string): void {
+    this.seedGenerations.set(repoKey, (this.seedGenerations.get(repoKey) ?? 0) + 1);
+    const prefix = `${repoKey}::`;
+    for (const cacheKey of Array.from(this.seedCompletedAtMs.keys())) {
+      if (cacheKey.startsWith(prefix)) {
+        this.seedCompletedAtMs.delete(cacheKey);
+      }
+    }
+    this.core.invalidateSnapshot(repoKey);
+  }
+
+  private scheduleSeedingForArmedInterests(
+    socketId: string,
+    interests: readonly Interest[],
+  ): void {
+    const fetcher = this.getSnapshotFetcher();
+    if (fetcher === null) {
+      return;
+    }
+    const now = this.nowMs();
+    for (const interest of interests) {
+      if (interest.waitTarget === undefined) {
+        continue;
+      }
+      if (!this.core.hasActiveInterest(socketId, interest.id)) {
+        continue;
+      }
+      const repoKey = interest.repo.toLowerCase();
+      const currentState = this.getOrCreateState(repoKey);
+      if (!needsSnapshotSeeding(currentState, interest.waitTarget)) {
+        continue;
+      }
+      const hints = extractSnapshotHints(interest.waitTarget);
+      const scopeKey = buildSnapshotScopeKey(hints);
+      if (scopeKey.length === 0) {
+        continue;
+      }
+      const cacheKey = `${repoKey}::${scopeKey}`;
+      if (this.seedInFlight.has(cacheKey)) {
+        continue;
+      }
+      const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
+      if (lastCompleted !== undefined && now - lastCompleted < SEED_CACHE_TTL_MS) {
+        continue;
+      }
+      const generation = this.seedGenerations.get(repoKey) ?? 0;
+      const installationId = this.installationRegistry.get(repoKey);
+      const fetchHints: SnapshotTargetHints =
+        installationId !== undefined ? { ...hints, installationId } : hints;
+      const seedPromise = (async (): Promise<void> => {
+        const snapshot = await fetcher.fetchSnapshot(repoKey, fetchHints);
+        const merged = mergeRepoSnapshot(this.getOrCreateState(repoKey), snapshot);
+        const doneNowMs = this.nowMs();
+        this.persistState(merged, doneNowMs);
+        if ((this.seedGenerations.get(repoKey) ?? 0) === generation) {
+          this.recordSeedCompleted(cacheKey, doneNowMs);
+        }
+        await this.core.reevaluateRepo(repoKey, doneNowMs);
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.seedInFlight.get(cacheKey) === seedPromise) {
+            this.seedInFlight.delete(cacheKey);
+          }
+        });
+      this.seedInFlight.set(cacheKey, seedPromise);
+      this.ctx.waitUntil?.(seedPromise);
+    }
   }
 
   private persistSocketScope(
@@ -734,6 +1059,7 @@ export class RepoHubDO implements DurableObject {
         }
       }
       const key = parsed.data.repo.toLowerCase();
+      this.invalidateSeedCacheForRepo(key);
       if (parsed.data.installationId !== undefined) {
         this.persistInstallation(key, parsed.data.installationId);
       }
@@ -789,7 +1115,7 @@ export class RepoHubDO implements DurableObject {
       if (!parsed.success) {
         return Response.json({ error: "invalid_revoke_key" }, { status: 400 });
       }
-      const nowMs = parsed.data.nowMs ?? Date.now();
+      const nowMs = parsed.data.nowMs ?? this.nowMs();
       const cutoffMs = Math.max(0, nowMs - REVOKED_KEY_RETENTION_MS);
       this.ctx.storage.sql.exec(
         "DELETE FROM repo_hub_revoked_keys WHERE revoked_at_ms < ?",
@@ -842,7 +1168,7 @@ export class RepoHubDO implements DurableObject {
       if (!parsedTarget.success) {
         return Response.json({ error: "invalid_target" }, { status: 400 });
       }
-      const evaluation = evaluatePredicate(state, parsedTarget.data, Date.now());
+      const evaluation = evaluatePredicate(state, parsedTarget.data, this.nowMs());
       const payload: RepoStateQueryResult = { repo: key, seq, cursor, stateSummary, evaluation };
       return Response.json(payload, { status: 200 });
     }
@@ -865,7 +1191,7 @@ export class RepoHubDO implements DurableObject {
       if (this.isKeyRevoked(parsedMeta.data.keyId)) {
         return jsonNoStore({ error: "key_revoked" }, 403);
       }
-      const capacity = this.core.checkSocketCapacity(parsedMeta.data.keyId, Date.now());
+      const capacity = this.core.checkSocketCapacity(parsedMeta.data.keyId, this.nowMs());
       if (!capacity.allowed) {
         return jsonNoStore(
           { error: "socket_limit_exceeded", scope: capacity.scope },
@@ -911,7 +1237,7 @@ export class RepoHubDO implements DurableObject {
       typeof message === "string"
         ? message
         : new TextDecoder("utf-8").decode(new Uint8Array(message));
-    await this.core.handleClientMessage(wrapCfWebSocket(ws), raw, Date.now());
+    await this.core.handleClientMessage(wrapCfWebSocket(ws), raw, this.nowMs());
   }
 
   public async webSocketClose(ws: WebSocket): Promise<void> {
@@ -931,7 +1257,7 @@ export class RepoHubDO implements DurableObject {
   }
 
   public async alarm(): Promise<void> {
-    await this.core.onAlarm(Date.now());
+    await this.core.onAlarm(this.nowMs());
   }
 }
 
