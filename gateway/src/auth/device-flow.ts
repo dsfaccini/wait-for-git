@@ -24,6 +24,9 @@ const PRINTABLE_NON_WS_TOKEN_REGEX = /^[\x21-\x7e]{10,512}$/;
 const NO_STORE_HEADERS: Record<string, string> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Robots-Tag": "noindex, nofollow",
 };
 
 function isStrictLoopbackHost(hostname: string): boolean {
@@ -71,6 +74,10 @@ export function validateAndNormalizeGitHubBaseUrl(
   return `${parsed.origin}${trimmedPath}`;
 }
 
+export const OAuthLoginModeSchema = z.enum(["popup", "redirect"]);
+
+export type OAuthLoginMode = z.infer<typeof OAuthLoginModeSchema>;
+
 export const OAuthLoginChallengeSchema = z
   .object({
     state: z.string().regex(BASE64URL_43_REGEX),
@@ -79,6 +86,7 @@ export const OAuthLoginChallengeSchema = z
     createdAtMs: z.number().int().nonnegative(),
     expiresAtMs: z.number().int().positive(),
     returnOrigin: z.string().min(1).max(255).optional(),
+    mode: OAuthLoginModeSchema.default("popup"),
   })
   .strict();
 
@@ -96,6 +104,7 @@ export interface CreateOAuthChallengeOptions {
   readonly nowMs?: number;
   readonly ttlMs?: number;
   readonly returnOrigin?: string;
+  readonly mode?: OAuthLoginMode;
 }
 
 export async function createOAuthLoginChallenge(
@@ -123,6 +132,7 @@ export async function createOAuthLoginChallenge(
     createdAtMs: nowMs,
     expiresAtMs: nowMs + ttlMs,
     ...(validatedReturnOrigin !== undefined ? { returnOrigin: validatedReturnOrigin } : {}),
+    mode: options.mode ?? "popup",
   });
 }
 

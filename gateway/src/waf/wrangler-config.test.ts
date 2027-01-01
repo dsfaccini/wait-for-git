@@ -296,7 +296,7 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
       tls_1_3: "on",
     };
 
-    expect(settings.size).toBe(Object.keys(expected).length);
+    expect(settings.size).toBe(Object.keys(expected).length + 1);
     for (const [settingId, expectedValue] of Object.entries(expected)) {
       const body = settings.get(settingId);
       expect(body, `missing cloudflare_zone_setting.${settingId}`).toBeDefined();
@@ -304,6 +304,17 @@ describe("Wrangler and OpenTofu Worker invariants", () => {
       expect(body).toMatch(new RegExp(`\\bsetting_id\\s*=\\s*"${settingId}"`));
       expect(body).toMatch(new RegExp(`\\bvalue\\s*=\\s*"${expectedValue}"`));
     }
+
+    const hstsBody = settings.get("security_header");
+    expect(hstsBody, "missing cloudflare_zone_setting.security_header").toBeDefined();
+    expect(hstsBody).toMatch(/\bzone_id\s*=\s*var\.cloudflare_zone_id\b/);
+    expect(hstsBody).toMatch(/\bsetting_id\s*=\s*"security_header"/);
+    expect(hstsBody).toMatch(/\bstrict_transport_security\s*=/);
+    expect(hstsBody).toMatch(/\benabled\s*=\s*true\b/);
+    expect(hstsBody).toMatch(/\bmax_age\s*=\s*31536000\b/);
+    expect(hstsBody).toMatch(/\binclude_subdomains\s*=\s*true\b/);
+    expect(hstsBody).toMatch(/\bpreload\s*=\s*false\b/);
+    expect(hstsBody).toMatch(/\bnosniff\s*=\s*true\b/);
   });
 
   it("inlines the admin allow policy on cloudflare_zero_trust_access_application in infra/access.tf", () => {

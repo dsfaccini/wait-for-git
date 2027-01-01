@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   DEFAULT_OAUTH_CHALLENGE_TTL_MS,
   GitHubInstallationReposResponseSchema,
+  SOVEREIGN_APP_PERMISSIONS,
   buildGitHubAuthorizeUrl,
   canSubscribeRepo,
   constantTimeEqual,
@@ -24,6 +25,7 @@ import {
   type MachineKeyRecord,
   type MachineKeyStore,
   type OAuthLoginChallenge,
+  type OAuthLoginMode,
 } from "./auth/index.js";
 import { escapeHtml, renderSignalPage } from "./html/signal-page.js";
 import {
@@ -62,6 +64,9 @@ import {
 const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Robots-Tag": "noindex, nofollow",
 };
 
 const OAUTH_SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -80,24 +85,51 @@ export const DEFAULT_CONSOLE_ORIGIN = "https://waitforgit.dev";
 export interface ConsoleOriginConfig {
   readonly primaryConsoleOrigin: string;
   readonly allowedConsoleOrigins: ReadonlySet<string>;
+  readonly configuredValid: boolean;
 }
 
 export function resolveConsoleOriginConfig(rawConsoleOrigin?: string): ConsoleOriginConfig {
-  const allowed = new Set<string>([DEFAULT_CONSOLE_ORIGIN]);
-  let primary = DEFAULT_CONSOLE_ORIGIN;
   const trimmed = rawConsoleOrigin?.trim() ?? "";
-  if (trimmed.length > 0) {
-    try {
-      const validated = validateGatewayOrigin(trimmed);
-      allowed.add(validated);
-      primary = validated;
-    } catch {
-      // Fail closed to default console origin when CONSOLE_ORIGIN is invalid.
+  if (trimmed.length === 0) {
+    return {
+      primaryConsoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+      allowedConsoleOrigins: new Set<string>([DEFAULT_CONSOLE_ORIGIN]),
+      configuredValid: true,
+    };
+  }
+  const parts = trimmed.split(",");
+  const validatedOrigins: string[] = [];
+  for (const part of parts) {
+    const candidate = part.trim();
+    if (candidate.length === 0) {
+      return {
+        primaryConsoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+        allowedConsoleOrigins: new Set<string>(),
+        configuredValid: false,
+      };
     }
+    try {
+      validatedOrigins.push(validateGatewayOrigin(candidate));
+    } catch {
+      return {
+        primaryConsoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+        allowedConsoleOrigins: new Set<string>(),
+        configuredValid: false,
+      };
+    }
+  }
+  const primary = validatedOrigins[0];
+  if (primary === undefined) {
+    return {
+      primaryConsoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+      allowedConsoleOrigins: new Set<string>(),
+      configuredValid: false,
+    };
   }
   return {
     primaryConsoleOrigin: primary,
-    allowedConsoleOrigins: allowed,
+    allowedConsoleOrigins: new Set<string>(validatedOrigins),
+    configuredValid: true,
   };
 }
 
@@ -181,6 +213,10 @@ function mapOAuthErrorCopy(rawError: string): { readonly reason: string; readonl
   }
 }
 
+const ALLOWED_SOVEREIGN_PERMISSION_KEYS_JSON = JSON.stringify(
+  Object.keys(SOVEREIGN_APP_PERMISSIONS),
+);
+
 const OAUTH_COMPLETE_SCRIPT = `(function () {
   var dataNode = document.getElementById("wfg-oauth-result");
   var banner = document.getElementById("wfg-popup-banner");
@@ -189,11 +225,25 @@ const OAUTH_COMPLETE_SCRIPT = `(function () {
   var copyStatus = document.getElementById("wfg-copy-status");
   var keyNode = document.getElementById("wfg-machine-key");
 
+  try {
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", "/v1/auth/github/callback");
+    }
+  } catch (err) {
+    // Ignore history scrub failures.
+  }
+
   if (dataNode) {
+    var rawData = dataNode.textContent || "{}";
+    if (dataNode.parentNode) {
+      dataNode.parentNode.removeChild(dataNode);
+    }
+    var data = null;
     try {
-      var data = JSON.parse(dataNode.textContent || "{}");
+      data = JSON.parse(rawData);
       if (
         data &&
+        data.mode === "popup" &&
         typeof data.targetOrigin === "string" &&
         data.payload &&
         window.opener &&
@@ -208,8 +258,17 @@ const OAUTH_COMPLETE_SCRIPT = `(function () {
       if (copyStatus) {
         copyStatus.textContent = "Copy the Machine Key below manually.";
       }
+    } finally {
+      data = null;
+      rawData = "";
     }
   }
+
+  window.addEventListener("pagehide", function () {
+    if (keyNode) {
+      keyNode.textContent = "";
+    }
+  });
 
   if (closeBtn) {
     closeBtn.addEventListener("click", function () {
@@ -243,12 +302,18 @@ const OAUTH_COMPLETE_SCRIPT = `(function () {
 })();`;
 
 const MANIFEST_CONVERSION_SCRIPT = `(function () {
+  var allowedPerms = ${ALLOWED_SOVEREIGN_PERMISSION_KEYS_JSON};
   var dataNode = document.getElementById("wfg-manifest-data");
   var convertBtn = document.getElementById("wfg-convert-btn");
   var statusEl = document.getElementById("wfg-manifest-status");
   var resultCard = document.getElementById("wfg-manifest-result");
+  var readyEl = document.getElementById("wfg-manifest-ready");
   var fieldsEl = document.getElementById("wfg-manifest-fields");
   var commandsEl = document.getElementById("wfg-manifest-commands");
+  var clearBtn = document.getElementById("wfg-manifest-clear-btn");
+  var clearedEl = document.getElementById("wfg-manifest-cleared");
+  var hasRendered = false;
+  var cleared = false;
 
   function setStatus(message, tone) {
     if (!statusEl) {
@@ -307,25 +372,77 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
     return;
   }
 
-  var data;
+  var rawManifestData = dataNode.textContent || "{}";
+  if (dataNode.parentNode) {
+    dataNode.parentNode.removeChild(dataNode);
+  }
   try {
-    data = JSON.parse(dataNode.textContent || "{}");
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", "/v1/auth/github/callback");
+    }
   } catch (err) {
+    // Ignore history scrub failures.
+  }
+
+  var data = null;
+  try {
+    data = JSON.parse(rawManifestData);
+  } catch (err) {
+    rawManifestData = "";
     setStatus("Manifest conversion payload is invalid.", "danger");
     convertBtn.disabled = true;
     return;
   }
+  rawManifestData = "";
 
   if (!data || typeof data.code !== "string" || typeof data.gatewayOrigin !== "string") {
+    data = null;
     setStatus("Manifest conversion payload is missing required fields.", "danger");
     convertBtn.disabled = true;
     return;
   }
 
+  function clearCredentials(fromButton) {
+    cleared = true;
+    fieldsEl.textContent = "";
+    commandsEl.textContent = "";
+    data = null;
+    convertBtn.disabled = true;
+    if (readyEl) {
+      readyEl.classList.add("hidden");
+    }
+    if (clearedEl && (hasRendered || fromButton === true)) {
+      clearedEl.textContent = "Credentials cleared from this page.";
+      clearedEl.classList.remove("hidden");
+      if (statusEl) {
+        statusEl.textContent = "";
+        statusEl.classList.add("hidden");
+      }
+      if (fromButton === true && typeof clearedEl.focus === "function") {
+        clearedEl.focus();
+      }
+    }
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", function () {
+      clearCredentials(true);
+    });
+  }
+
+  window.addEventListener("pagehide", function () {
+    clearCredentials(false);
+  });
+
   convertBtn.addEventListener("click", function () {
+    if (!data || typeof data.code !== "string" || typeof data.gatewayOrigin !== "string") {
+      return;
+    }
+    var conversionCode = data.code;
+    var gatewayOrigin = data.gatewayOrigin;
     convertBtn.disabled = true;
     setStatus("Converting manifest directly with GitHub...", "warn");
-    var endpoint = "https://api.github.com/app-manifests/" + encodeURIComponent(data.code) + "/conversions";
+    var endpoint = "https://api.github.com/app-manifests/" + encodeURIComponent(conversionCode) + "/conversions";
     fetch(endpoint, {
       method: "POST",
       headers: {
@@ -341,6 +458,9 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
       }
     ).then(
       function (payload) {
+        if (cleared) {
+          return;
+        }
         if (!payload || typeof payload !== "object") {
           throw new Error("Unexpected response from GitHub.");
         }
@@ -370,6 +490,9 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
         }
         for (var i = 0; i < permKeys.length; i += 1) {
           var key = permKeys[i];
+          if (allowedPerms.indexOf(key) === -1) {
+            throw new Error("Rejected: converted App includes unexpected permission " + key + ".");
+          }
           if (permissions[key] !== "read") {
             throw new Error("Rejected: converted App includes non-read permission " + key + ".");
           }
@@ -378,12 +501,8 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
           throw new Error("Rejected: converted App client_id format is invalid.");
         }
 
-        while (fieldsEl.firstChild) {
-          fieldsEl.removeChild(fieldsEl.firstChild);
-        }
-        while (commandsEl.firstChild) {
-          commandsEl.removeChild(commandsEl.firstChild);
-        }
+        fieldsEl.textContent = "";
+        commandsEl.textContent = "";
 
         appendCopyField(fieldsEl, "client_id", clientId);
         appendCopyField(fieldsEl, "webhook_secret", webhookSecret);
@@ -397,17 +516,30 @@ const MANIFEST_CONVERSION_SCRIPT = `(function () {
         appendCopyField(
           commandsEl,
           "2. Configure CLI against your Sovereign App",
-          "WFG_GITHUB_CLIENT_ID=" + clientId + " wfg setup --self-hosted --own-app --gateway-url " + data.gatewayOrigin
+          "WFG_GITHUB_CLIENT_ID=" + clientId + " wfg setup --self-hosted --own-app --gateway-url " + gatewayOrigin
         );
 
+        data = null;
+        hasRendered = true;
+        if (readyEl) {
+          readyEl.classList.remove("hidden");
+        }
+        if (clearedEl) {
+          clearedEl.classList.add("hidden");
+        }
         resultCard.classList.remove("hidden");
         setStatus("App credentials retrieved directly in your browser. They never touched Gateway memory.", "ok");
       }
     ).catch(
       function (err) {
+        if (cleared) {
+          return;
+        }
         var msg = err && typeof err.message === "string" ? err.message : "Manifest conversion failed.";
         setStatus(msg, "danger");
-        convertBtn.disabled = false;
+        if (data !== null) {
+          convertBtn.disabled = false;
+        }
       }
     );
   });
@@ -1163,7 +1295,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
 
     switch (url.pathname) {
       case "/healthz": {
-        return Response.json({ status: "ok" });
+        return jsonNoStore({ status: "ok" }, 200);
       }
 
       case "/webhooks/github": {
@@ -1221,9 +1353,9 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
         });
         if (!normalized.ok) {
           if (normalized.code === "UNSUPPORTED_EVENT") {
-            return Response.json(
+            return jsonNoStore(
               { accepted: true, ignored: true, reason: "unsupported_event" },
-              { status: 202 },
+              202,
             );
           }
           return jsonNoStore(
@@ -1317,7 +1449,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           }
         }
 
-        return Response.json(
+        return jsonNoStore(
           {
             accepted: true,
             seq: dispatched.seq,
@@ -1325,7 +1457,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             deliveryId: verified.deliveryId,
             deduplicated: dispatched.deduplicated,
           },
-          { status: 202 },
+          202,
         );
       }
 
@@ -1391,6 +1523,23 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           );
         }
 
+        if (!consoleConfig.configuredValid) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Web sign-in misconfigured",
+              message: "Gateway console origin configuration is invalid. Use wfg setup from your terminal instead.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+            });
+          }
+          return jsonNoStore(
+            { error: "web_oauth_misconfigured" },
+            503,
+            OAUTH_SECURITY_HEADERS,
+          );
+        }
+
         const mode = url.searchParams.get("mode");
         if (mode !== null && mode !== "popup" && mode !== "redirect") {
           if (isHtml) {
@@ -1407,6 +1556,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             OAUTH_SECURITY_HEADERS,
           );
         }
+        const oauthMode: OAuthLoginMode = mode === "redirect" ? "redirect" : "popup";
 
         const rawReturnOrigin = url.searchParams.get("return_origin");
         let validatedReturnOrigin: string | undefined;
@@ -1456,6 +1606,7 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           nowMs,
           ttlMs: DEFAULT_OAUTH_CHALLENGE_TTL_MS,
           ...(validatedReturnOrigin !== undefined ? { returnOrigin: validatedReturnOrigin } : {}),
+          mode: oauthMode,
         });
         try {
           await deps.oauthChallenges.set(sessionId, challenge, nowMs);
@@ -1595,10 +1746,16 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
 <p id="wfg-manifest-status" class="notice hidden" role="status" aria-live="polite"></p>
 </section>
 <section id="wfg-manifest-result" class="card hidden">
+<div id="wfg-manifest-ready" class="stack">
 <h2 class="section-title">Sovereign App Credentials</h2>
 <div id="wfg-manifest-fields" class="stack"></div>
 <h2 class="section-title">Next Steps</h2>
 <div id="wfg-manifest-commands" class="stack"></div>
+<div class="actions">
+<button id="wfg-manifest-clear-btn" type="button" class="btn">Done &#8212; hide credentials</button>
+</div>
+</div>
+<p id="wfg-manifest-cleared" class="notice hidden" role="status" aria-live="polite" tabindex="-1">Credentials cleared from this page.</p>
 </section>`;
             return renderSignalPage({
               title: "Complete Sovereign GitHub App Setup",
@@ -1728,6 +1885,24 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
             badgeLabel: "Unavailable",
             extraHeaders: { "Set-Cookie": clearCookie },
           });
+        }
+
+        if (!consoleConfig.configuredValid) {
+          if (isHtml) {
+            return renderOAuthErrorPage({
+              status: 503,
+              title: "Web sign-in misconfigured",
+              message: "Gateway console origin configuration is invalid. Use wfg setup from your terminal instead.",
+              consoleHref,
+              badgeLabel: "Unavailable",
+              extraHeaders: { "Set-Cookie": clearCookie },
+            });
+          }
+          return jsonNoStore(
+            { error: "web_oauth_misconfigured" },
+            503,
+            { ...OAUTH_SECURITY_HEADERS, "Set-Cookie": clearCookie },
+          );
         }
 
         if (deps.ingestPaused === true) {
@@ -1993,16 +2168,21 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           jsonScript: {
             id: "wfg-oauth-result",
             data: {
+              mode: challenge.mode,
               targetOrigin,
-              payload: {
-                type: "wfg:oauth-complete",
-                machineKey: minted.token,
-                keyId: minted.key.id,
-                keyPrefix: minted.key.prefix,
-                ownerLogin: minted.key.ownerLogin,
-                installations: minted.key.allowedInstallations,
-                repos: minted.key.allowedRepos,
-              },
+              ...(challenge.mode === "popup"
+                ? {
+                    payload: {
+                      type: "wfg:oauth-complete",
+                      machineKey: minted.token,
+                      keyId: minted.key.id,
+                      keyPrefix: minted.key.prefix,
+                      ownerLogin: minted.key.ownerLogin,
+                      installations: minted.key.allowedInstallations,
+                      repos: minted.key.allowedRepos,
+                    },
+                  }
+                : {}),
             },
           },
           scriptCode: OAUTH_COMPLETE_SCRIPT,

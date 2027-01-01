@@ -16,6 +16,7 @@ access_team_domain    = "example.cloudflareaccess.com"
 # gateway_bundle_path   = "../gateway/dist/index.js"
 # admin_bundle_path     = "../gateway/dist/admin.js"
 # site_assets_directory = "../site/public"
+# site_headers_file     = "../site/_headers"
 
 # Official App Relay self-hosters add "waitforgit.dev" so relayed webhooks
 # bypass the foreign-Worker managed challenge rule.

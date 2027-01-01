@@ -41,7 +41,6 @@ export const DOC_PAGES: readonly DocPageEntry[] = [
 export const REQUIRED_PUBLIC_FILES: readonly string[] = [
   "index.html",
   "404.html",
-  "_headers",
   "styles.css",
   "site.js",
   "favicon.svg",

@@ -108,9 +108,15 @@ variable "admin_bundle_path" {
 }
 
 variable "site_assets_directory" {
-  description = "Path to the static docs assets directory deployed by the site Worker (must include a _headers file attached via assets.config.headers)."
+  description = "Path to the static docs assets directory deployed by the site Worker."
   type        = string
   default     = "../site/public"
+}
+
+variable "site_headers_file" {
+  description = "Path to the Cloudflare static-assets _headers file attached via assets.config.headers."
+  type        = string
+  default     = "../site/_headers"
 }
 
 variable "trusted_worker_upstream_zones" {

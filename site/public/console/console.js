@@ -426,6 +426,7 @@
     // In-memory secret storage ONLY — never persisted anywhere.
     let inMemoryMachineKey = null;
     let oauthPopup = null;
+    let oauthPopupPollTimer = null;
     let keysData = [];
     let isFetchingKeys = false;
     let authRequestSeq = 0;
@@ -543,6 +544,13 @@
       renderRelay();
     }
 
+    function clearOAuthPopupPollTimer() {
+      if (oauthPopupPollTimer !== null) {
+        clearIntervalSafe(oauthPopupPollTimer);
+        oauthPopupPollTimer = null;
+      }
+    }
+
     function clearSessionSecrets(noticeEvent) {
       authRequestSeq += 1;
       sessionSeq += 1;
@@ -550,6 +558,7 @@
       mintRequestSeq += 1;
       relayRequestSeq += 1;
       inMemoryMachineKey = null;
+      clearOAuthPopupPollTimer();
       if (oauthPopup && typeof oauthPopup.close === "function") {
         try {
           oauthPopup.close();
@@ -571,9 +580,23 @@
       if (relayChallengeTokenEl) {
         relayChallengeTokenEl.textContent = "";
       }
+      if (relayChallengeUrlEl) {
+        relayChallengeUrlEl.textContent = "";
+      }
       applyKeyMint({ type: "RESET" });
       applyRelay({ type: "RESET" });
-      applyAuth(noticeEvent);
+      if (noticeEvent !== undefined) {
+        applyAuth(noticeEvent);
+      } else if (authState.state === "connected") {
+        applyAuth({ type: "DISCONNECT" });
+      } else if (authState.state === "awaitingPopup") {
+        applyAuth({ type: "CANCEL_OAUTH" });
+      } else {
+        authState = flows.initialAuthSessionState();
+        renderAuth();
+        renderKeys();
+        renderRelay();
+      }
     }
 
     function renderMode() {
@@ -1132,6 +1155,9 @@
       }
 
       setHidden(mintRevealEl, keyMintState.state !== "revealed");
+      if (keyMintState.state !== "revealed" && mintRevealTokenEl) {
+        mintRevealTokenEl.textContent = "";
+      }
     }
 
     function renderRelay() {
@@ -1196,6 +1222,13 @@
         }
         if (relayChallengeExpiryEl) {
           relayChallengeExpiryEl.textContent = formatExpiry(relayState.expiresAtMs);
+        }
+      } else {
+        if (relayChallengeUrlEl) {
+          relayChallengeUrlEl.textContent = "";
+        }
+        if (relayChallengeTokenEl) {
+          relayChallengeTokenEl.textContent = "";
         }
       }
 
@@ -1430,13 +1463,34 @@
           });
           return;
         }
+        clearOAuthPopupPollTimer();
         oauthPopup = popup;
         applyAuth({ type: "START_OAUTH", apiOrigin: ctx.liveApiOrigin });
+        if (typeof window.setInterval === "function") {
+          oauthPopupPollTimer = window.setInterval(() => {
+            if (authState.state !== "awaitingPopup" || !oauthPopup) {
+              clearOAuthPopupPollTimer();
+              return;
+            }
+            let isClosed = false;
+            try {
+              isClosed = Boolean(oauthPopup.closed);
+            } catch {
+              isClosed = false;
+            }
+            if (isClosed) {
+              clearOAuthPopupPollTimer();
+              oauthPopup = null;
+              applyAuth({ type: "CANCEL_OAUTH" });
+            }
+          }, 500);
+        }
       });
     }
 
     if (oauthCancelBtn) {
       oauthCancelBtn.addEventListener("click", () => {
+        clearOAuthPopupPollTimer();
         if (oauthPopup && typeof oauthPopup.close === "function") {
           try {
             oauthPopup.close();
@@ -1450,8 +1504,15 @@
     }
 
     if (typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", () => {
+        clearSessionSecrets();
+      });
+
       window.addEventListener("message", (event) => {
         if (authState.state !== "awaitingPopup" || !authState.apiOrigin) {
+          return;
+        }
+        if (!oauthPopup || event.source !== oauthPopup) {
           return;
         }
         const valid = flows.isValidOAuthCompleteMessage(
@@ -1462,6 +1523,7 @@
         if (!valid) {
           return;
         }
+        clearOAuthPopupPollTimer();
         authRequestSeq += 1;
         sessionSeq += 1;
         inMemoryMachineKey = valid.machineKey;

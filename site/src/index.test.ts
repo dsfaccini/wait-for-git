@@ -277,6 +277,10 @@ function loadUiFlowsVm(uiFlowsJs: string): UiFlowsApi {
 function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   readonly elements: ReadonlyMap<string, StubElement>;
   readonly radios: readonly StubElement[];
+  readonly windowObj: Record<string, unknown>;
+  readonly dispatchWindowEvent: (type: string, event?: Record<string, unknown>) => void;
+  readonly advanceIntervals: () => void;
+  readonly activeIntervalCount: () => number;
 } {
   const elements = new Map<string, StubElement>();
   const register = (id: string, value = "", checked = false): StubElement => {
@@ -303,6 +307,7 @@ function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   register("auth-awaiting-popup");
   register("auth-connected");
   register("oauth-signin-button");
+  register("oauth-cancel-button");
   register("manual-key-form");
   register("manual-key-input", "");
   register("manual-key-submit");
@@ -315,6 +320,8 @@ function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   register("relay-scope-installation", "");
   register("relay-challenge-button");
   register("relay-challenge-panel");
+  register("relay-challenge-url");
+  register("relay-challenge-token");
   register("relay-verify-button");
   register("relay-verified-panel");
   register("relay-verify-status");
@@ -334,13 +341,27 @@ function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   register("manifest-submit-button");
 
   const docListeners = new Map<string, (() => void)[]>();
+  const winListeners = new Map<string, ((event: Record<string, unknown>) => void)[]>();
+  const intervals = new Map<number, () => void>();
+  let nextIntervalId = 1;
   const winObj: Record<string, unknown> = {
     location: { hash: "", origin: "https://waitforgit.dev" },
     setTimeout: () => 0,
     clearTimeout: () => undefined,
-    setInterval: () => 0,
-    clearInterval: () => undefined,
-    addEventListener: () => undefined,
+    setInterval: (cb: () => void) => {
+      const id = nextIntervalId;
+      nextIntervalId += 1;
+      intervals.set(id, cb);
+      return id;
+    },
+    clearInterval: (id: number) => {
+      intervals.delete(id);
+    },
+    addEventListener: (type: string, listener: (event: Record<string, unknown>) => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(listener);
+      winListeners.set(type, list);
+    },
   };
   const context = {
     URL,
@@ -382,7 +403,24 @@ function runConsoleJsHarness(uiFlowsJs: string, consoleJs: string): {
   for (const listener of docListeners.get("DOMContentLoaded") ?? []) {
     listener();
   }
-  return { elements, radios };
+  return {
+    elements,
+    radios,
+    windowObj: winObj,
+    dispatchWindowEvent(type: string, event: Record<string, unknown> = {}): void {
+      for (const listener of winListeners.get(type) ?? []) {
+        listener(event);
+      }
+    },
+    advanceIntervals(): void {
+      for (const cb of Array.from(intervals.values())) {
+        cb();
+      }
+    },
+    activeIntervalCount(): number {
+      return intervals.size;
+    },
+  };
 }
 
 function readPublic(relativePath: string): string {
@@ -547,7 +585,7 @@ describe("@wfg/site verification", () => {
     }
 
     const consoleHtml = readPublic("console/index.html");
-    expect(consoleHtml).toContain('<meta name="robots" content="noindex" />');
+    expect(consoleHtml).toContain('<meta name="robots" content="noindex, nofollow" />');
     expect(consoleHtml).not.toMatch(/\bstyle\s*=/i);
   });
 
@@ -708,12 +746,20 @@ describe("@wfg/site verification", () => {
     }
   });
 
-  it("includes strict security headers, markdown canonical Link rules, and 404 page", () => {
-    const headers = readPublic("_headers");
+  it("includes strict security headers outside site/public, markdown canonical Link rules, and 404 page", () => {
+    expect(existsSync(join(PUBLIC_DIR, "_headers"))).toBe(false);
+    const siteHeadersPath = join(CURRENT_DIR, "..", "_headers");
+    expect(existsSync(siteHeadersPath)).toBe(true);
+    const headers = readFileSync(siteHeadersPath, "utf8");
     expect(headers).toContain("X-Content-Type-Options: nosniff");
     expect(headers).toContain("X-Frame-Options: DENY");
+    expect(headers).toContain("Cross-Origin-Opener-Policy: same-origin-allow-popups");
     expect(headers).toContain("Content-Security-Policy:");
     expect(headers).toContain("connect-src 'self' https:;");
+    expect(headers.match(/Content-Security-Policy:/gi)).toHaveLength(1);
+    expect(headers).toContain(
+      "/console/*\n  X-Robots-Tag: noindex, nofollow\n  Cache-Control: no-store\n  ! Referrer-Policy\n  Referrer-Policy: no-referrer",
+    );
     for (const page of DOC_PAGES) {
       const canonicalPath = page.htmlFile.replace(/index\.html$/, "");
       const expectedBlock = `/${page.mdFile}\n  Link: <https://${SITE_DOMAIN}/${canonicalPath}>; rel="canonical"`;
@@ -934,6 +980,85 @@ describe("@wfg/site verification", () => {
 
     expect(readPublic("docs/self-hosting.md")).toContain("/console/#sovereign-manifest");
     expect(readPublic("docs/self-hosting/index.html")).toContain("/console/#sovereign-manifest");
+  });
+
+  it("enforces event.source check, 500ms popup-close disarm, pagehide secret clearing, and relay node clearing in console.js", () => {
+    const uiFlowsJs = readPublic("console/ui-flows.js");
+    const consoleJs = readPublic("console/console.js");
+    const harness = runConsoleJsHarness(uiFlowsJs, consoleJs);
+    const getEl = (id: string): StubElement => {
+      const el = harness.elements.get(id);
+      if (el === undefined) {
+        throw new Error(`Missing stub element #${id}`);
+      }
+      return el;
+    };
+
+    const popup = {
+      closed: false,
+      close(): void {
+        popup.closed = true;
+      },
+    };
+    const otherWindow = { closed: false };
+    harness.windowObj.open = () => popup;
+
+    const authSection = getEl("auth-section");
+    const signInBtn = getEl("oauth-signin-button");
+    signInBtn.dispatchEvent("click");
+    expect(authSection.getAttribute("data-state")).toBe("awaitingPopup");
+    expect(harness.activeIntervalCount()).toBe(1);
+
+    // Same valid origin but wrong event.source must be rejected.
+    harness.dispatchWindowEvent("message", {
+      origin: "https://api.waitforgit.dev",
+      source: otherWindow,
+      data: {
+        type: "wfg:oauth-complete",
+        machineKey: "wfg_sess01_ValidFormatTokenValue123456",
+        keyId: "key_1",
+        keyPrefix: "wfg_sess01",
+        ownerLogin: "octocat",
+        installations: [9001],
+        repos: ["org/repo"],
+      },
+    });
+    expect(authSection.getAttribute("data-state")).toBe("awaitingPopup");
+    expect(harness.activeIntervalCount()).toBe(1);
+
+    // Manual popup close transitions awaitingPopup -> signedOut on 500 ms poll tick.
+    popup.closed = true;
+    harness.advanceIntervals();
+    expect(authSection.getAttribute("data-state")).toBe("signedOut");
+    expect(harness.activeIntervalCount()).toBe(0);
+
+    // Re-open popup and confirm pagehide clears secrets, timer, and relay DOM nodes.
+    popup.closed = false;
+    const challengeUrlEl = getEl("relay-challenge-url");
+    const challengeTokenEl = getEl("relay-challenge-token");
+    challengeUrlEl.textContent = "https://relay.example.com/.well-known/wfg-challenge";
+    challengeTokenEl.textContent = "wfg-challenge-secret";
+
+    signInBtn.dispatchEvent("click");
+    expect(authSection.getAttribute("data-state")).toBe("awaitingPopup");
+    expect(harness.activeIntervalCount()).toBe(1);
+
+    harness.dispatchWindowEvent("pagehide");
+    expect(authSection.getAttribute("data-state")).toBe("signedOut");
+    expect(harness.activeIntervalCount()).toBe(0);
+    expect(challengeUrlEl.textContent).toBe("");
+    expect(challengeTokenEl.textContent).toBe("");
+
+    // renderRelay clears challenge nodes when !showChallenge.
+    challengeUrlEl.textContent = "https://stale.example.com/.well-known/wfg-challenge";
+    challengeTokenEl.textContent = "stale-token";
+    const relayRadio = harness.radios[1];
+    if (relayRadio !== undefined) {
+      relayRadio.checked = true;
+      relayRadio.dispatchEvent("change");
+    }
+    expect(challengeUrlEl.textContent).toBe("");
+    expect(challengeTokenEl.textContent).toBe("");
   });
 
   it("verifies all six ui-flows.js state machines, illegal transition rejections, and strict postMessage origin checks", () => {

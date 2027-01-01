@@ -35,6 +35,8 @@ const ADMIN_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Robots-Tag": "noindex, nofollow",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
 
 function withSecurityHeaders(response: Response): Response {
@@ -247,6 +249,9 @@ ${renderBudgetMeter("Registered Owners", stats !== null ? stats.registeredOwners
         badge: { label: badgeLabel, tone: badgeTone },
         bodyHtml,
         status: 200,
+        extraHeaders: {
+          "Cross-Origin-Opener-Policy": "same-origin",
+        },
       });
     }
 

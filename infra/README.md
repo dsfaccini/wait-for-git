@@ -3,11 +3,11 @@
 Provisions a `wait-for-git` deployment on Cloudflare using the `cloudflare/cloudflare` v5 provider:
 
 - **Gateway Worker (`wfg-gateway`)**: hosts the Gateway entry point and SQLite-backed `RepoHubDO` (`RepoHub`) and `ControlPlaneDO` Durable Objects on `api.<domain>`.
-- **Site Worker (`wfg-site`)**: pure static-assets Worker (no script bundle) serving docs on `<domain>` with `site/public/_headers` attached via `assets.config.headers` and `llms.txt`, `.md`, `.txt`, `.json`, `.xml`, and bot access left open.
+- **Site Worker (`wfg-site`)**: pure static-assets Worker (no script bundle) serving docs on `<domain>` with `site/_headers` attached via `assets.config.headers` and `llms.txt`, `.md`, `.txt`, `.json`, `.xml`, and bot access left open.
 - **Admin Worker (`wfg-admin`)**: isolated Worker on `admin.<domain>` behind Cloudflare Access, receiving `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN`, and a cross-script `CONTROL_PLANE` Durable Object binding to `ControlPlaneDO` on `wfg-gateway`. Serves an Access-authenticated read-only HTML operator status dashboard on `GET /`, `GET /robots.txt`, `GET /healthz`, and `GET /v1/admin/session`.
 - **Disabled default URLs**: `workers_dev` and `preview_urls` are disabled on every Worker (`enabled = false`, `previews_enabled = false` on `cloudflare_workers_script_subdomain`, and `previews_enabled = false` on custom domains).
 - **Zone WAF rulesets (`waf.tf`)**: Cloudflare Free-plan custom and rate-limiting rulesets derived from `gateway/src/routes.ts`.
-- **Zone TLS hardening (`tls.tf`)**: enforces `ssl = "strict"`, `always_use_https = "on"`, `min_tls_version = "1.2"`, and `tls_1_3 = "on"` on the zone via `cloudflare_zone_setting`.
+- **Zone TLS hardening (`tls.tf`)**: enforces `ssl = "strict"`, `always_use_https = "on"`, `min_tls_version = "1.2"`, `tls_1_3 = "on"`, and HSTS (`security_header.strict_transport_security`: `max_age = 31536000`, `include_subdomains = true`, `preload = false`, `nosniff = true`) on the zone via `cloudflare_zone_setting`.
 
 ## Prerequisites
 
@@ -37,7 +37,7 @@ Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Ac
 - `GITHUB_WEBHOOK_SECRET`: HMAC-SHA256 webhook verification secret matching your GitHub App.
 - `GITHUB_CLIENT_ID`: Optional GitHub App OAuth client ID for Web OAuth `/v1/auth/github/start` and `/v1/auth/github/callback` (defaults to the official app client ID `Iv23ligue05Cj4yzMH3I`).
 - `GITHUB_CLIENT_SECRET`: Optional GitHub App OAuth client secret enabling Web OAuth code exchange on `/v1/auth/github/callback`. When unset, `/v1/auth/github/start` fails closed with `503 web_oauth_not_configured` while CLI Device Flow continues working.
-- `CONSOLE_ORIGIN`: Optional HTTPS console origin added to the strict CORS allowlist and OAuth `return_origin` allowlist alongside `https://waitforgit.dev`.
+- `CONSOLE_ORIGIN`: Optional authoritative comma-separated HTTPS origin allowlist for CORS and OAuth `return_origin`. When unset or blank, defaults strictly to `https://waitforgit.dev`. When set, replaces `https://waitforgit.dev` (include it explicitly only if you want both hosted and self-hosted consoles allowed); invalid entries fail closed (`503 web_oauth_misconfigured` on Web OAuth and CORS denied for all origins). The first listed origin is the primary console link target.
 - `RELAY_SIGNING_SECRET`: HMAC secret used to sign Official App Relay forwarded webhook deliveries.
 - `RELAY_DEFAULT_MONTHLY_LIMIT`: Optional owner-scoped monthly delivery limit across an owner's Official App Relay targets (default `2,500`, clamped to `<= 2,500`).
 - `WFG_GLOBAL_INGEST_PAUSED`: Set to `"true"` to pause webhook ingestion and `/v1/auth/exchange` (`503 service_paused` with `Retry-After: 300`).

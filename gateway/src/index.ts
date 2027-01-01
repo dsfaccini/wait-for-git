@@ -192,6 +192,9 @@ const DoWebhookBodySchema = z.object({
 const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Robots-Tag": "noindex, nofollow",
 };
 
 function jsonNoStore(body: unknown, status: number): Response {
@@ -1016,16 +1019,7 @@ export function createWorkerFetch(
         });
       } catch {
         if (reqPathname === "/v1/auth/exchange") {
-          return Response.json(
-            { error: "github_auth_client_misconfigured" },
-            {
-              status: 503,
-              headers: {
-                "Cache-Control": "no-store",
-                Pragma: "no-cache",
-              },
-            },
-          );
+          return jsonNoStore({ error: "github_auth_client_misconfigured" }, 503);
         }
       }
     }

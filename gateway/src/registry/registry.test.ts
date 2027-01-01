@@ -568,6 +568,7 @@ describe("Control-plane SQLite stores", () => {
       allowedInstallations: [101],
       allowedRepos: ["acme/app"],
       label: "orig",
+      nowIso: "2026-12-01T00:00:00.000Z",
     });
     await keys.put(key.record);
 
