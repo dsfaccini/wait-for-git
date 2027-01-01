@@ -9,6 +9,8 @@ import {
 export const DEFAULT_CHALLENGE_MAX_BODY_BYTES = 4096;
 export const CHALLENGE_TOKEN_PREFIX = "wfg-challenge-";
 export const CHALLENGE_PATH = "/.well-known/wfg-challenge";
+export const WAKEUP_CHALLENGE_TOKEN_PREFIX = "wfg-wakeup-challenge-";
+export const WAKEUP_CHALLENGE_PATH = "/.well-known/wfg-wakeup-challenge";
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -22,6 +24,12 @@ export function generateChallengeToken(): string {
   const randomBytes = new Uint8Array(32);
   crypto.getRandomValues(randomBytes);
   return `${CHALLENGE_TOKEN_PREFIX}${bytesToBase64Url(randomBytes)}`;
+}
+
+export function generateWakeupChallengeToken(): string {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  return `${WAKEUP_CHALLENGE_TOKEN_PREFIX}${bytesToBase64Url(randomBytes)}`;
 }
 
 export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -46,12 +54,13 @@ export type BuildChallengeUrlResult =
 export function buildChallengeUrl(
   targetUrl: string,
   ssrfOptions: SsrfGuardOptions = {},
+  challengePath: string = CHALLENGE_PATH,
 ): BuildChallengeUrlResult {
   const validated = validateRelayUrl(targetUrl, ssrfOptions);
   if (!validated.ok) {
     return validated;
   }
-  const challengeUrl = `https://${validated.hostname}${CHALLENGE_PATH}`;
+  const challengeUrl = `https://${validated.hostname}${challengePath}`;
   const rechecked = validateRelayUrl(challengeUrl, ssrfOptions);
   if (!rechecked.ok) {
     return rechecked;
@@ -62,6 +71,7 @@ export function buildChallengeUrl(
 export interface VerifyDomainOwnershipInput {
   readonly targetUrl: string;
   readonly expectedToken: string;
+  readonly challengePath?: string;
   readonly fetchImpl?: typeof fetch;
   readonly maxBodyBytes?: number;
   readonly timeoutMs?: number;
@@ -255,7 +265,11 @@ export async function verifyDomainOwnership(
     };
   }
 
-  const built = buildChallengeUrl(input.targetUrl, input.ssrfOptions);
+  const built = buildChallengeUrl(
+    input.targetUrl,
+    input.ssrfOptions,
+    input.challengePath ?? CHALLENGE_PATH,
+  );
   if (!built.ok) {
     return { verified: false, reason: built.reason, detail: built.detail };
   }

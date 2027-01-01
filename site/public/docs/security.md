@@ -45,3 +45,9 @@ Admin routes protected by Cloudflare Access verify the `Cf-Access-Jwt-Assertion`
 ## Edge Route-to-WAF Parity
 
 Every HTTP endpoint lives in the closed route table (`gateway/src/routes.ts`) and mirrors the OpenTofu Cloudflare Zone WAF allowlist exactly. `workers_dev` and `preview_urls` remain `false` across Wrangler and OpenTofu configurations so unknown paths drop at the Cloudflare edge before invoking metered Workers.
+
+## Detached Waits, Wakeup Destinations, and Local Trust Gating
+
+- **Subscribe-Only Machine Keys on Detached Waits**: `wfg_` Machine Keys carry zero mutation privileges, so server-side **Detached Waits** never execute repository writes; mutating chains require `--until-action` to register only the pre-mutation wait stage. Revoking a key immediately cancels its active Detached Waits and quarantines pending wakeup deliveries.
+- **Verified, SSRF-Guarded Wakeup Destinations**: Every **Wakeup Destination** requires two-phase domain verification via `/.well-known/wfg-wakeup-challenge`, rejects loopback, private, link-local, metadata, non-443, credentialed, and redirecting URLs, and receives HMAC-SHA256-signed (`<timestamp>.<rawBody>`), metadata-only payloads with zero comment bodies, logs, source code, or tokens. Signing secrets are returned once on verification and omitted from all list responses.
+- **`.wfg.yaml` Trust Gating**: Mutating **Custom Commands** defined in repository-tracked `.wfg.yaml` files refuse to run until the user approves the exact SHA-256 digest with `wfg trust`. Editing `.wfg.yaml` immediately invalidates the approved digest.

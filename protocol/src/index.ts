@@ -29,3 +29,4 @@ export * from "./webhooks.js";
 export * from "./targets.js";
 export * from "./snapshot.js";
 export * from "./evaluation.js";
+export * from "./detached.js";

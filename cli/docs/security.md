@@ -11,6 +11,8 @@ Canonical online documentation: https://waitforgit.dev/docs/security/
 - `ControlPlaneDO` (the Gateway control plane) stores only SHA-256 hashes of `wfg_` Machine Keys, and RepoHub never stores repository source code.
 - Pass keys non-interactively via `--api-key-stdin` or the `WFG_API_KEY` environment variable, never as CLI arguments that expose secrets in process listings.
 - WebSocket authentication uses the `Authorization: Bearer` HTTP header exclusively, never URL query strings.
+- Detached Waits, Pull Inbox items, and Wakeup Destinations remain scoped to the authenticating owner and repository/installation allowlist. Revoking a Machine Key cancels its active Detached Waits and quarantines pending wakeup deliveries.
+- Wakeup Destinations require `/.well-known/wfg-wakeup-challenge` domain verification, pass strict SSRF checks (HTTPS port 443, public hosts only, redirects blocked), and receive metadata-only HMAC-SHA256-signed payloads (`<timestamp>.<rawBody>`) with zero comment bodies, logs, source code, or tokens.
 
 ## `scro` Vault Integration
 

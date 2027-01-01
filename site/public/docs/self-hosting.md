@@ -48,6 +48,12 @@ Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Ac
 | `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY` | `10,000` (clamped `<= 10,000`) | Optional per-owner daily webhook budget. |
 | `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY` | `1,000` (clamped `<= 1,000`) | Optional global daily `/v1/auth/exchange` budget. |
 | `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY` | `25,000` (clamped `<= 25,000`) | Optional global daily Official App Relay delivery budget. |
+| `WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER` | `5` (clamped `1..1,000`) | Optional per-owner active Detached Wait cap (X3). |
+| `WFG_INBOX_RETENTION_HOURS` | `24` (clamped `1..168`) | Optional Pull Inbox retention window in hours. |
+| `WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY` | `100` (clamped `1..10,000`) | Optional per-owner daily Wakeup Destination delivery budget. |
+| `WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY` | `10,000` (clamped `1..250,000`) | Optional global daily Wakeup Destination delivery budget. |
+
+Each verified Wakeup Destination receives its own generated 64-character hex HMAC-SHA256 signing secret returned once upon verification (no shared Worker secret required).
 | `GITHUB_API_BASE_URL` | `https://api.github.com` | Optional GitHub REST API base URL override. |
 | `GITHUB_OAUTH_BASE_URL` | `https://github.com` | Optional GitHub OAuth web base URL override for `/v1/auth/github/start` and `/v1/auth/github/callback`. |
 | `ACCESS_AUD` | Bound by `infra/main.tf` | Cloudflare Access application audience tag bound to `wfg-admin`. |
@@ -68,5 +74,5 @@ On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment vari
 ## Stack Overview
 
 - **Cloudflare Workers Gateway**: Native V8 TypeScript entry point handling webhook HMAC verification, `wfg_` Machine Key authentication, OAuth exchange, and routing.
-- **SQLite Durable Objects (`RepoHubDO` and `ControlPlaneDO`)**: `RepoHubDO` stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates, coalesces Digest Windows, and pushes updates over Hibernatable WebSockets; `ControlPlaneDO` manages control-plane state including Machine Key records, single-use OAuth state/callback nonces, and Official App Relay targets and challenges.
+- **SQLite Durable Objects (`RepoHubDO` and `ControlPlaneDO`)**: `RepoHubDO` stores a bounded 24-hour normalized event ring buffer, evaluates wait predicates and durable Detached Waits, maintains the transactional Pull Inbox (`repo_hub_inbox`), coalesces Digest Windows, and pushes updates over Hibernatable WebSockets; `ControlPlaneDO` manages control-plane state including Machine Key records, single-use OAuth state/callback nonces, Official App Relay targets and challenges, verified Wakeup Destinations, active Detached Wait reservations, and daily delivery budgets.
 - **OpenTofu TLS, WAF, and Route Parity**: Provisions Workers, Durable Objects, disabled `workers_dev` and `preview_urls`, Cloudflare Access admin protection, zone TLS hardening (`infra/tls.tf`: `ssl = "strict"`, `always_use_https = "on"`, `min_tls_version = "1.2"`, `tls_1_3 = "on"`, and HSTS via `security_header.strict_transport_security` with `max_age = 31536000`, `include_subdomains = true`, `preload = false`, and `nosniff = true`), and Zone WAF allowlists derived from `gateway/src/routes.ts` so unknown paths drop at the Cloudflare edge before invoking metered Workers.

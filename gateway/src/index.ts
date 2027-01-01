@@ -1,6 +1,12 @@
 import {
+  DetachedWaitRecordSchema,
+  InboxItemRecordSchema,
+  MAX_DETACHED_WAIT_TIMEOUT_SECONDS,
   WaitTargetSchema,
   WfgEventSchema,
+  type DetachedWaitRecord,
+  type DetachedWaitStatus,
+  type InboxItemRecord,
   type Verdict,
   type WaitTarget,
 } from "@wfg/protocol";
@@ -24,8 +30,10 @@ import {
 import {
   RepoHubCore,
   parseSocketAttachment,
+  type AckInboxItemResult,
   type HibernatableSocketLike,
   type Interest,
+  type RegisterDetachedWaitResult,
   type SocketAttachment,
   type SqlParam,
   type SqlRow,
@@ -108,6 +116,10 @@ export interface Env {
   readonly WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY?: string;
   readonly WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY?: string;
   readonly WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY?: string;
+  readonly WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER?: string;
+  readonly WFG_INBOX_RETENTION_HOURS?: string;
+  readonly WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY?: string;
+  readonly WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY?: string;
 }
 
 export interface ExecutionContextLike {
@@ -124,12 +136,16 @@ export interface WorkerFetchOptions {
   }) => Promise<ExchangeGitHubOAuthCodeResult>;
   readonly relayFetchImpl?: typeof fetch;
   readonly relaySsrfOptions?: SsrfGuardOptions;
+  readonly wakeupFetchImpl?: typeof fetch;
+  readonly wakeupSsrfOptions?: SsrfGuardOptions;
   readonly nowMs?: () => number;
 }
 
 export interface RepoHubDOOptions {
   readonly snapshotFetcher?: GitHubSnapshotFetcher;
   readonly fetchImpl?: typeof fetch;
+  readonly wakeupFetchImpl?: typeof fetch;
+  readonly wakeupSsrfOptions?: SsrfGuardOptions;
   readonly nowMs?: () => number;
 }
 
@@ -376,6 +392,12 @@ function limitsFromEnv(env: Env): ResolvedPlatformLimits {
     WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY: env.WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY,
     WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY: env.WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY,
     WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY: env.WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY,
+    WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER: env.WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER,
+    WFG_INBOX_RETENTION_HOURS: env.WFG_INBOX_RETENTION_HOURS,
+    WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY:
+      env.WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY,
+    WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY:
+      env.WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY,
   });
 }
 
@@ -605,6 +627,11 @@ export class RepoHubDO implements DurableObject {
         this.installationRegistry.record(repoVal, instVal);
       }
     }
+    const doLimits = limitsFromEnv(this.env);
+    const controlPlaneClient =
+      this.env.CONTROL_PLANE !== undefined
+        ? new RemoteControlPlaneClient(this.env.CONTROL_PLANE.getByName("global"))
+        : undefined;
     this.core = new RepoHubCore(
       sql,
       {
@@ -621,12 +648,83 @@ export class RepoHubDO implements DurableObject {
       },
       {
         nowMs: this.nowMs,
+        maxActiveDetachedWaitsPerOwner: doLimits.maxActiveDetachedWaitsPerOwner,
+        inboxRetentionHours: doLimits.inboxRetentionHours,
         onSocketDetached: (socketId) => {
           this.deleteSocketScope(socketId);
         },
         onInterestArmed: (socketId, _armedIds, interests) => {
           this.scheduleSeedingForArmedInterests(socketId, interests);
         },
+        onDetachedWaitArmed: (wait) => {
+          this.scheduleSeedTarget(wait.repo.toLowerCase(), wait.target, this.nowMs());
+        },
+        onDetachedWaitFinished: (waitId) => {
+          if (controlPlaneClient !== undefined) {
+            const releasePromise = controlPlaneClient
+              .releaseActiveWait(waitId)
+              .catch(() => undefined);
+            this.ctx.waitUntil?.(releasePromise);
+          }
+        },
+        authorizeDetachedWait: (input) => {
+          if (this.isKeyRevoked(input.keyId)) {
+            return false;
+          }
+          const syntheticRecord: MachineKeyRecord = {
+            id: input.keyId,
+            tokenHash: "0".repeat(64),
+            prefix: "wfg_000000",
+            ownerUserId: input.ownerUserId,
+            ownerLogin: "cf",
+            allowedRepos: input.allowedRepos,
+            allowedInstallations: input.allowedInstallations,
+            label: "detached",
+            createdAt: "1970-01-01T00:00:00.000Z",
+            lastUsedAt: null,
+            revoked: false,
+            revokedAt: null,
+          };
+          return authorizeMachineKeyRepo(syntheticRecord, input.repo, this.installationRegistry);
+        },
+        ...(controlPlaneClient !== undefined
+          ? {
+              resolveWakeupDestination: async (ownerUserId, destinationId) => {
+                const verified = await controlPlaneClient.wakeupDestinations.getInternalVerified(
+                  ownerUserId,
+                  destinationId,
+                );
+                if (verified === null) {
+                  return null;
+                }
+                return {
+                  url: verified.destination.url,
+                  signingSecret: verified.signingSecret,
+                };
+              },
+              admitWakeupDelivery: async (ownerUserId, ts) => {
+                const admitted = await controlPlaneClient.admitWakeupDelivery({
+                  ownerUserId,
+                  ownerDailyLimit: doLimits.maxWakeupDeliveriesPerOwnerPerDay,
+                  globalDailyLimit: doLimits.maxGlobalWakeupDeliveriesPerDay,
+                  nowMs: ts,
+                });
+                return {
+                  allowed: admitted.allowed,
+                  retryAfterSeconds: admitted.retryAfterSeconds,
+                  resetAt: admitted.resetAt,
+                };
+              },
+            }
+          : {}),
+        ...(options.wakeupFetchImpl !== undefined
+          ? { wakeupFetchImpl: options.wakeupFetchImpl }
+          : options.fetchImpl !== undefined
+            ? { wakeupFetchImpl: options.fetchImpl }
+            : {}),
+        ...(options.wakeupSsrfOptions !== undefined
+          ? { wakeupSsrfOptions: options.wakeupSsrfOptions }
+          : {}),
         authorizeRepo: (repo, context) => {
           let scope = this.loadSocketScope(context.socketId);
           if (scope === undefined) {
@@ -1308,6 +1406,7 @@ export class RepoHubDO implements DurableObject {
         parsed.data.keyId,
         nowMs,
       );
+      this.core.revokeKeyDetachedWaits(parsed.data.keyId);
       let closedSockets = 0;
       for (const ws of this.ctx.getWebSockets()) {
         const attachment = parseSocketAttachment(ws.deserializeAttachment());
@@ -1323,6 +1422,221 @@ export class RepoHubDO implements DurableObject {
         }
       }
       return Response.json({ ok: true, closedSockets }, { status: 200 });
+    }
+
+    if (url.pathname === "/internal/waits/lookup-intent" && request.method === "GET") {
+      const ownerUserId = Number(url.searchParams.get("ownerUserId"));
+      const repo = url.searchParams.get("repo");
+      const clientIntentId = url.searchParams.get("clientIntentId");
+      if (
+        !Number.isSafeInteger(ownerUserId) ||
+        ownerUserId <= 0 ||
+        repo === null ||
+        clientIntentId === null ||
+        clientIntentId.length === 0
+      ) {
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      }
+      const existing = this.core.lookupDetachedWaitByIntent(
+        ownerUserId,
+        repo,
+        clientIntentId,
+        this.nowMs(),
+      );
+      return Response.json(
+        { found: existing !== null, ...(existing !== null ? existing : {}) },
+        { status: 200 },
+      );
+    }
+
+    if (url.pathname === "/internal/waits") {
+      if (request.method === "POST") {
+        let rawBody: unknown;
+        try {
+          rawBody = await request.json();
+        } catch {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        const parsed = z
+          .object({
+            waitId: z.string().min(1).max(128).optional(),
+            ownerUserId: z.number().int().positive(),
+            keyId: z.string().min(1).max(128),
+            repo: z.string().min(3).max(200),
+            target: WaitTargetSchema,
+            timeoutSeconds: z.number().int().positive().max(MAX_DETACHED_WAIT_TIMEOUT_SECONDS),
+            clientIntentId: z.string().min(1).max(128).optional(),
+            label: z.string().min(1).max(200).optional(),
+            destinationId: z.string().min(1).max(128).optional(),
+            allowedRepos: z.array(z.string()),
+            allowedInstallations: z.array(z.number().int().positive()),
+            installationIds: z.array(z.number().int().positive()).max(50).optional(),
+            nowMs: z.number().int().nonnegative().optional(),
+          })
+          .strict()
+          .safeParse(rawBody);
+        if (!parsed.success) {
+          return Response.json({ error: "invalid_request" }, { status: 400 });
+        }
+        if (parsed.data.installationIds !== undefined) {
+          for (const instId of parsed.data.installationIds) {
+            this.seedInstallation(parsed.data.repo, instId);
+          }
+        }
+        const result = await this.core.registerDetachedWait(
+          {
+            ...(parsed.data.waitId !== undefined ? { waitId: parsed.data.waitId } : {}),
+            ownerUserId: parsed.data.ownerUserId,
+            keyId: parsed.data.keyId,
+            repo: parsed.data.repo,
+            target: parsed.data.target,
+            timeoutSeconds: parsed.data.timeoutSeconds,
+            ...(parsed.data.clientIntentId !== undefined
+              ? { clientIntentId: parsed.data.clientIntentId }
+              : {}),
+            ...(parsed.data.label !== undefined ? { label: parsed.data.label } : {}),
+            ...(parsed.data.destinationId !== undefined
+              ? { destinationId: parsed.data.destinationId }
+              : {}),
+            allowedRepos: parsed.data.allowedRepos,
+            allowedInstallations: parsed.data.allowedInstallations,
+          },
+          parsed.data.nowMs ?? this.nowMs(),
+        );
+        const status = result.ok ? 200 : result.error === "repo_forbidden" ? 403 : 429;
+        return Response.json(result, { status });
+      }
+      if (request.method === "GET") {
+        const ownerUserId = Number(url.searchParams.get("ownerUserId"));
+        const repo = url.searchParams.get("repo");
+        const statusRaw = url.searchParams.get("status") ?? "all";
+        const parsedStatus = z
+          .enum(["active", "completed", "cancelled", "all"])
+          .safeParse(statusRaw);
+        if (
+          !Number.isSafeInteger(ownerUserId) ||
+          ownerUserId <= 0 ||
+          repo === null ||
+          !parsedStatus.success
+        ) {
+          return Response.json({ error: "invalid_request" }, { status: 400 });
+        }
+        const waits = this.core.listDetachedWaits(
+          ownerUserId,
+          repo,
+          parsedStatus.data,
+          this.nowMs(),
+        );
+        return Response.json({ waits }, { status: 200 });
+      }
+      if (request.method === "DELETE") {
+        let rawBody: unknown;
+        try {
+          rawBody = await request.json();
+        } catch {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        const parsed = z
+          .object({
+            ownerUserId: z.number().int().positive(),
+            repo: z.string().min(3).max(200),
+            waitId: z.string().min(1).max(128),
+            nowMs: z.number().int().nonnegative().optional(),
+          })
+          .strict()
+          .safeParse(rawBody);
+        if (!parsed.success) {
+          return Response.json({ error: "invalid_request" }, { status: 400 });
+        }
+        const wait = await this.core.cancelDetachedWait(
+          parsed.data.ownerUserId,
+          parsed.data.repo,
+          parsed.data.waitId,
+          parsed.data.nowMs ?? this.nowMs(),
+        );
+        return Response.json({ wait }, { status: 200 });
+      }
+      return Response.json({ error: "method_not_allowed" }, { status: 405 });
+    }
+
+    if (url.pathname === "/internal/inbox") {
+      if (request.method === "GET") {
+        const ownerUserId = Number(url.searchParams.get("ownerUserId"));
+        const repo = url.searchParams.get("repo");
+        const includeAcked = url.searchParams.get("includeAcked") === "true";
+        if (!Number.isSafeInteger(ownerUserId) || ownerUserId <= 0 || repo === null) {
+          return Response.json({ error: "invalid_request" }, { status: 400 });
+        }
+        const items = this.core.listInboxItems(
+          ownerUserId,
+          repo,
+          includeAcked,
+          this.nowMs(),
+        );
+        return Response.json({ items }, { status: 200 });
+      }
+      if (request.method === "POST") {
+        let rawBody: unknown;
+        try {
+          rawBody = await request.json();
+        } catch {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        const parsed = z
+          .discriminatedUnion("action", [
+            z
+              .object({
+                action: z.literal("claim"),
+                ownerUserId: z.number().int().positive(),
+                repo: z.string().min(3).max(200),
+                consumerId: z.string().min(1).max(128),
+                leaseSeconds: z.number().int().min(15).max(600),
+                maxItems: z.number().int().min(1).max(20),
+                waitId: z.string().min(1).max(128).optional(),
+                nowMs: z.number().int().nonnegative().optional(),
+              })
+              .strict(),
+            z
+              .object({
+                action: z.literal("ack"),
+                ownerUserId: z.number().int().positive(),
+                repo: z.string().min(3).max(200),
+                inboxId: z.string().min(1).max(128),
+                leaseGeneration: z.number().int().positive(),
+                nowMs: z.number().int().nonnegative().optional(),
+              })
+              .strict(),
+          ])
+          .safeParse(rawBody);
+        if (!parsed.success) {
+          return Response.json({ error: "invalid_request" }, { status: 400 });
+        }
+        if (parsed.data.action === "claim") {
+          const items = this.core.claimInboxItems(
+            {
+              ownerUserId: parsed.data.ownerUserId,
+              repo: parsed.data.repo,
+              consumerId: parsed.data.consumerId,
+              leaseSeconds: parsed.data.leaseSeconds,
+              maxItems: parsed.data.maxItems,
+              ...(parsed.data.waitId !== undefined ? { waitId: parsed.data.waitId } : {}),
+            },
+            parsed.data.nowMs ?? this.nowMs(),
+          );
+          return Response.json({ items }, { status: 200 });
+        }
+        const ackResult = this.core.ackInboxItem(
+          {
+            ownerUserId: parsed.data.ownerUserId,
+            repo: parsed.data.repo,
+            inboxId: parsed.data.inboxId,
+            leaseGeneration: parsed.data.leaseGeneration,
+          },
+          parsed.data.nowMs ?? this.nowMs(),
+        );
+        return Response.json(ackResult, { status: 200 });
+      }
+      return Response.json({ error: "method_not_allowed" }, { status: 405 });
     }
 
     if (url.pathname === "/internal/state" && request.method === "GET") {
@@ -2096,6 +2410,229 @@ export function createWorkerFetch(
           ...(parsed.pr !== undefined ? { pr: parsed.pr } : {}),
           ...(parsed.seeded !== undefined ? { seeded: parsed.seeded } : {}),
         };
+      },
+      ...(controlPlane !== undefined ? { wakeupDestinations: controlPlane.wakeupDestinations } : {}),
+      registerDetachedWait: async (input, nowMs): Promise<RegisterDetachedWaitResult> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(input.repo));
+
+        // Deduplicate against active or completed waits BEFORE touching ControlPlaneDO quota.
+        if (input.clientIntentId !== undefined) {
+          const lookupUrl = new URL("https://repo-hub.internal/internal/waits/lookup-intent");
+          lookupUrl.searchParams.set("ownerUserId", String(input.ownerUserId));
+          lookupUrl.searchParams.set("repo", input.repo);
+          lookupUrl.searchParams.set("clientIntentId", input.clientIntentId);
+          const lookupResp = await stub.fetch(lookupUrl.toString(), { method: "GET" });
+          if (lookupResp.ok) {
+            const lookupRaw: unknown = await lookupResp.json();
+            const parsedLookup = z
+              .object({
+                found: z.boolean(),
+                wait: DetachedWaitRecordSchema.optional(),
+                inboxItem: InboxItemRecordSchema.optional(),
+              })
+              .safeParse(lookupRaw);
+            if (parsedLookup.success && parsedLookup.data.found && parsedLookup.data.wait !== undefined) {
+              return {
+                ok: true,
+                wait: parsedLookup.data.wait,
+                deduplicated: true,
+                ...(parsedLookup.data.inboxItem !== undefined
+                  ? { inboxItem: parsedLookup.data.inboxItem }
+                  : {}),
+              };
+            }
+          } else {
+            await lookupResp.body?.cancel().catch(() => undefined);
+          }
+        }
+
+        const installationIds =
+          controlPlane !== undefined
+            ? await controlPlane.getAll(input.repo)
+            : sharedInstallationRegistry.getAll(input.repo);
+
+        const waitId = input.waitId ?? `dw_${crypto.randomUUID()}`;
+        const timeoutAtMs = nowMs + input.timeoutSeconds * 1000;
+        let reserved = false;
+        if (controlPlane !== undefined) {
+          const reservation = await controlPlane.reserveActiveWait({
+            waitId,
+            ownerUserId: input.ownerUserId,
+            repo: input.repo,
+            ...(input.clientIntentId !== undefined
+              ? { clientIntentId: input.clientIntentId }
+              : {}),
+            timeoutAtMs,
+            maxActive: limits.maxActiveDetachedWaitsPerOwner,
+            nowMs,
+          });
+          if (!reservation.reserved) {
+            return {
+              ok: false,
+              error: "detached_wait_quota_exceeded",
+              limit: reservation.limit,
+              activeCount: reservation.activeCount,
+            };
+          }
+          if (reservation.existingWaitId === undefined) {
+            reserved = true;
+          }
+        }
+
+        let parsed: RegisterDetachedWaitResult;
+        try {
+          const resp = await stub.fetch("https://repo-hub.internal/internal/waits", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...input,
+              waitId,
+              ...(installationIds.length > 0 ? { installationIds } : {}),
+              nowMs,
+            }),
+          });
+          const raw: unknown = await resp.json();
+          const parsedBody = z
+            .union([
+              z
+                .object({
+                  ok: z.literal(true),
+                  wait: DetachedWaitRecordSchema,
+                  deduplicated: z.boolean(),
+                  inboxItem: InboxItemRecordSchema.optional(),
+                })
+                .strict(),
+              z
+                .object({
+                  ok: z.literal(false),
+                  error: z.literal("detached_wait_quota_exceeded"),
+                  limit: z.number().int().positive(),
+                  activeCount: z.number().int().nonnegative(),
+                })
+                .strict(),
+              z
+                .object({
+                  ok: z.literal(false),
+                  error: z.literal("repo_forbidden"),
+                })
+                .strict(),
+            ])
+            .parse(raw);
+          if (!parsedBody.ok) {
+            parsed = parsedBody;
+          } else {
+            parsed = {
+              ok: true,
+              wait: parsedBody.wait,
+              deduplicated: parsedBody.deduplicated,
+              ...(parsedBody.inboxItem !== undefined ? { inboxItem: parsedBody.inboxItem } : {}),
+            };
+          }
+        } catch (err: unknown) {
+          if (reserved && controlPlane !== undefined) {
+            await controlPlane.releaseActiveWait(waitId).catch(() => undefined);
+          }
+          throw err;
+        }
+        if (
+          reserved &&
+          controlPlane !== undefined &&
+          (!parsed.ok || parsed.deduplicated || parsed.wait.status !== "active")
+        ) {
+          await controlPlane.releaseActiveWait(waitId).catch(() => undefined);
+        }
+        return parsed;
+      },
+      listDetachedWaits: async (
+        ownerUserId,
+        repo,
+        status: DetachedWaitStatus | "all",
+      ): Promise<readonly DetachedWaitRecord[]> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
+        const targetUrl = new URL("https://repo-hub.internal/internal/waits");
+        targetUrl.searchParams.set("ownerUserId", String(ownerUserId));
+        targetUrl.searchParams.set("repo", repo);
+        targetUrl.searchParams.set("status", status);
+        const resp = await stub.fetch(targetUrl.toString(), { method: "GET" });
+        const raw: unknown = await resp.json();
+        return z.object({ waits: z.array(DetachedWaitRecordSchema) }).parse(raw).waits;
+      },
+      cancelDetachedWait: async (
+        ownerUserId,
+        repo,
+        waitId,
+        nowMs,
+      ): Promise<DetachedWaitRecord | null> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
+        const resp = await stub.fetch("https://repo-hub.internal/internal/waits", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ownerUserId, repo, waitId, nowMs }),
+        });
+        const raw: unknown = await resp.json();
+        const parsed = z.object({ wait: DetachedWaitRecordSchema.nullable() }).parse(raw);
+        if (parsed.wait !== null && controlPlane !== undefined) {
+          await controlPlane.releaseActiveWait(parsed.wait.waitId).catch(() => undefined);
+        }
+        return parsed.wait;
+      },
+      listInboxItems: async (
+        ownerUserId,
+        repo,
+        includeAcked,
+      ): Promise<readonly InboxItemRecord[]> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
+        const targetUrl = new URL("https://repo-hub.internal/internal/inbox");
+        targetUrl.searchParams.set("ownerUserId", String(ownerUserId));
+        targetUrl.searchParams.set("repo", repo);
+        targetUrl.searchParams.set("includeAcked", String(includeAcked));
+        const resp = await stub.fetch(targetUrl.toString(), { method: "GET" });
+        const raw: unknown = await resp.json();
+        return z.object({ items: z.array(InboxItemRecordSchema) }).parse(raw).items;
+      },
+      claimInboxItems: async (input, nowMs): Promise<readonly InboxItemRecord[]> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(input.repo));
+        const resp = await stub.fetch("https://repo-hub.internal/internal/inbox", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "claim", ...input, nowMs }),
+        });
+        const raw: unknown = await resp.json();
+        return z.object({ items: z.array(InboxItemRecordSchema) }).parse(raw).items;
+      },
+      ackInboxItem: async (input, nowMs): Promise<AckInboxItemResult> => {
+        const stub = env.REPO_HUB.getByName(repoOwnerShard(input.repo));
+        const resp = await stub.fetch("https://repo-hub.internal/internal/inbox", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "ack", ...input, nowMs }),
+        });
+        const raw: unknown = await resp.json();
+        return z
+          .union([
+            z.object({ status: z.literal("not_found") }).strict(),
+            z.object({ status: z.literal("expired") }).strict(),
+            z
+              .object({
+                status: z.literal("lease_mismatch"),
+                currentGeneration: z.number().int().nonnegative(),
+              })
+              .strict(),
+            z
+              .object({
+                status: z.literal("lease_expired"),
+                currentGeneration: z.number().int().nonnegative(),
+              })
+              .strict(),
+            z
+              .object({
+                status: z.literal("acked"),
+                alreadyAcked: z.boolean(),
+                item: InboxItemRecordSchema,
+              })
+              .strict(),
+          ])
+          .parse(raw);
       },
       handleWebSocketUpgrade: async (req, record) => {
         if (record.allowedRepos.length === 0 && record.allowedInstallations.length === 0) {

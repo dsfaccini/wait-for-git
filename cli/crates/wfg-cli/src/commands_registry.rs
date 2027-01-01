@@ -275,6 +275,48 @@ impl ExpandedPlan {
         }
     }
 
+    pub fn leading_wait_prefix(&self) -> Option<(Vec<u64>, CompositeExpr)> {
+        let mut wait_exprs = Vec::new();
+        let mut pr_numbers = BTreeSet::new();
+        for stage in &self.stages {
+            match stage {
+                PlanStage::Wait {
+                    pr_numbers: stage_prs,
+                    expr,
+                    ..
+                } => {
+                    wait_exprs.push(expr.clone());
+                    for pr in stage_prs {
+                        pr_numbers.insert(*pr);
+                    }
+                }
+                PlanStage::Action { .. } => break,
+            }
+        }
+        if wait_exprs.is_empty() {
+            return None;
+        }
+        let prs: Vec<u64> = pr_numbers.into_iter().collect();
+        if wait_exprs.len() == 1 {
+            return wait_exprs.pop().map(|expr| (prs, expr));
+        }
+        let mut seq = CompositeExpr::Sequence { stages: wait_exprs };
+        let mut used = BTreeSet::new();
+        let mut hold_counter = 0usize;
+        let mut deadline_counter = 0usize;
+        reassign_composite_ids(
+            &mut seq,
+            &mut used,
+            &mut hold_counter,
+            &mut deadline_counter,
+        );
+        if validate_composite_expr(&seq).is_ok() {
+            Some((prs, seq))
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub fn required_permissions(&self) -> Vec<&'static str> {
         let mut perms: BTreeSet<&'static str> = BTreeSet::new();

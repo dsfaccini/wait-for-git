@@ -38,7 +38,21 @@ export interface PlatformLimits {
   readonly maxRelayTargetsPerScope: number;
   readonly maxRelayTargetsPerEvent: number;
   readonly relayFetchTimeoutMs: number;
+  readonly maxActiveDetachedWaitsPerOwner: number;
+  readonly inboxRetentionHours: number;
+  readonly maxWakeupDeliveriesPerOwnerPerDay: number;
+  readonly maxGlobalWakeupDeliveriesPerDay: number;
+  readonly maxWakeupDestinationsPerOwner: number;
+  readonly wakeupFetchTimeoutMs: number;
 }
+
+export const PLATFORM_LIMIT_CEILINGS = Object.freeze({
+  maxActiveDetachedWaitsPerOwner: 1_000,
+  minInboxRetentionHours: 1,
+  maxInboxRetentionHours: 168,
+  maxWakeupDeliveriesPerOwnerPerDay: 10_000,
+  maxGlobalWakeupDeliveriesPerDay: 250_000,
+});
 
 export const PLATFORM_LIMITS: PlatformLimits = Object.freeze({
   maxGlobalWebhooksPerDay: 250_000,
@@ -71,6 +85,12 @@ export const PLATFORM_LIMITS: PlatformLimits = Object.freeze({
   maxRelayTargetsPerScope: 2,
   maxRelayTargetsPerEvent: 2,
   relayFetchTimeoutMs: 2_000,
+  maxActiveDetachedWaitsPerOwner: 5,
+  inboxRetentionHours: 24,
+  maxWakeupDeliveriesPerOwnerPerDay: 100,
+  maxGlobalWakeupDeliveriesPerDay: 10_000,
+  maxWakeupDestinationsPerOwner: 8,
+  wakeupFetchTimeoutMs: 5_000,
 });
 
 export interface ResolvedPlatformLimits extends PlatformLimits {
@@ -90,6 +110,26 @@ function parseClampedPositiveInt(raw: string | undefined, cap: number): number {
     return cap;
   }
   return Math.min(parsed, cap);
+}
+
+function parseClampedIntInRange(
+  raw: string | undefined,
+  defaultValue: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) {
+    return defaultValue;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return defaultValue;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return defaultValue;
+  }
+  return Math.min(max, Math.max(min, parsed));
 }
 
 export function resolvePlatformLimits(
@@ -117,6 +157,30 @@ export function resolvePlatformLimits(
     maxGlobalRelayDeliveriesPerDay: parseClampedPositiveInt(
       env?.["WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY"],
       PLATFORM_LIMITS.maxGlobalRelayDeliveriesPerDay,
+    ),
+    maxActiveDetachedWaitsPerOwner: parseClampedIntInRange(
+      env?.["WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER"],
+      PLATFORM_LIMITS.maxActiveDetachedWaitsPerOwner,
+      1,
+      PLATFORM_LIMIT_CEILINGS.maxActiveDetachedWaitsPerOwner,
+    ),
+    inboxRetentionHours: parseClampedIntInRange(
+      env?.["WFG_INBOX_RETENTION_HOURS"],
+      PLATFORM_LIMITS.inboxRetentionHours,
+      PLATFORM_LIMIT_CEILINGS.minInboxRetentionHours,
+      PLATFORM_LIMIT_CEILINGS.maxInboxRetentionHours,
+    ),
+    maxWakeupDeliveriesPerOwnerPerDay: parseClampedIntInRange(
+      env?.["WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY"],
+      PLATFORM_LIMITS.maxWakeupDeliveriesPerOwnerPerDay,
+      1,
+      PLATFORM_LIMIT_CEILINGS.maxWakeupDeliveriesPerOwnerPerDay,
+    ),
+    maxGlobalWakeupDeliveriesPerDay: parseClampedIntInRange(
+      env?.["WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY"],
+      PLATFORM_LIMITS.maxGlobalWakeupDeliveriesPerDay,
+      1,
+      PLATFORM_LIMIT_CEILINGS.maxGlobalWakeupDeliveriesPerDay,
     ),
   });
 }

@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod actions;
 mod commands_registry;
 mod config;
+mod detached;
 mod docs;
 mod setup;
 
@@ -42,6 +43,12 @@ use config::{
     check_skill_drift, detect_git_root, detect_repo_from_git, detect_repo_from_git_in, detect_scro,
     install_skill_files, load_credentials_file, load_runtime_credentials, save_credentials_file,
     uninstall_files,
+};
+use detached::{
+    DestinationsArgs, DestinationsCommand, DetachOptions, InboxArgs, InboxCommand, WaitsArgs,
+    WaitsCommand, emit_simple_error, register_detached_wait_http, run_destinations_add,
+    run_destinations_list, run_destinations_remove, run_destinations_verify, run_inbox_ack,
+    run_inbox_claim, run_inbox_list, run_waits_cancel, run_waits_list,
 };
 use docs::{find_topic, format_topic_index};
 use setup::{
@@ -60,6 +67,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Wait on one or more pull requests.
     Pr(PrArgs),
@@ -97,6 +105,12 @@ enum Command {
     Deploy(DeployArgs),
     /// Wait on an arbitrary normalized webhook event key.
     Event(EventArgs),
+    /// Manage durable detached waits registered with the Gateway.
+    Waits(WaitsArgs),
+    /// Inspect, claim, and acknowledge verdicts in the pull inbox.
+    Inbox(InboxArgs),
+    /// Manage verified HTTPS wakeup destinations for detached waits.
+    Destinations(DestinationsArgs),
     /// Monitor ongoing repository or PR activity in Digest Windows or real-time bursts.
     Watch(WatchArgs),
     /// Manage the Local Multiplexer daemon.
@@ -159,6 +173,30 @@ struct CommonWaitFlags {
     /// Bypass the Local Multiplexer daemon and connect directly to the Gateway.
     #[arg(long)]
     no_mux: bool,
+    /// Register a durable detached wait on the Gateway and exit immediately.
+    #[arg(long)]
+    detach: bool,
+    /// Verified wakeup destination ID (`dst_...`) to notify when the detached wait completes (requires --detach).
+    #[arg(long)]
+    destination: Option<String>,
+    /// Client idempotency key deduplicated per owner, repo, and intent ID (requires --detach).
+    #[arg(long)]
+    intent_id: Option<String>,
+    /// Optional human-readable label for the detached wait (requires --detach).
+    #[arg(long)]
+    label: Option<String>,
+}
+
+impl CommonWaitFlags {
+    fn detach_options(&self, until_action: bool) -> DetachOptions {
+        DetachOptions {
+            detach: self.detach,
+            destination: self.destination.clone(),
+            intent_id: self.intent_id.clone(),
+            label: self.label.clone(),
+            until_action,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -330,6 +368,9 @@ struct ChainArgs {
     /// Preview expanded stages, plan digest, trust state, and permissions without mutating or connecting.
     #[arg(long)]
     dry_run: bool,
+    /// Register only the pre-mutation wait stage when detaching a mutating chain (requires --detach).
+    #[arg(long)]
+    until_action: bool,
     /// Repository root directory override.
     #[arg(long)]
     repo_root: Option<String>,
@@ -430,6 +471,9 @@ struct PrArgs {
     /// Preview expanded custom command or chain stages without mutating or connecting.
     #[arg(long)]
     dry_run: bool,
+    /// Register only the pre-mutation wait stage when detaching a mutating command or chain (requires --detach).
+    #[arg(long)]
+    until_action: bool,
     /// Repository root directory override for `.wfg.yaml` and `.wfg.local.yaml`.
     #[arg(long)]
     repo_root: Option<String>,
@@ -2883,6 +2927,50 @@ struct RunPlanParams<'a> {
     no_mux: bool,
     progress: bool,
     json: bool,
+    detach: DetachOptions,
+}
+
+fn run_or_detach_wait(
+    paths: &HostPaths,
+    spec: WaitSpec,
+    since: Option<String>,
+    common: &CommonWaitFlags,
+    until_action: bool,
+) -> ProcessExitCode {
+    let opts = common.detach_options(until_action);
+    if let Err(msg) = opts.validate() {
+        return emit_simple_error(ExitCode::UsageError, "invalid_flags", &msg, common.json);
+    }
+    if opts.detach {
+        let (api_key, gateway_url) = match load_runtime_credentials(paths) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return emit_simple_error(
+                    ExitCode::Unavailable,
+                    "credentials_missing",
+                    &msg,
+                    common.json,
+                );
+            }
+        };
+        return register_detached_wait_http(
+            &gateway_url,
+            api_key.as_str(),
+            &spec,
+            &opts,
+            None,
+            common.json,
+        );
+    }
+    execute_subscription(
+        paths,
+        SubscriptionSpec::Wait(Box::new(spec)),
+        since,
+        common.no_mux,
+        common.progress,
+        common.json,
+        None,
+    )
 }
 
 fn run_expanded_plan(
@@ -2902,7 +2990,11 @@ fn run_expanded_plan(
         no_mux,
         progress,
         json,
+        detach,
     } = params;
+    if let Err(msg) = detach.validate() {
+        return emit_usage_error(repo, target_label, msg, json);
+    }
     let timeout_secs = match parse_timeout_secs(timeout_raw) {
         Ok(s) => s,
         Err(e) => return emit_usage_error(repo, target_label, e.to_string(), json),
@@ -3006,6 +3098,27 @@ fn run_expanded_plan(
             composite: Some(Box::new(composite)),
             ..WaitSpec::default()
         };
+        if detach.detach {
+            let (api_key, gateway_url) = match load_runtime_credentials(paths) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    return emit_simple_error(
+                        ExitCode::Unavailable,
+                        "credentials_missing",
+                        &msg,
+                        json,
+                    );
+                }
+            };
+            return register_detached_wait_http(
+                &gateway_url,
+                api_key.as_str(),
+                &spec,
+                &detach,
+                None,
+                json,
+            );
+        }
         return execute_subscription(
             paths,
             SubscriptionSpec::Wait(Box::new(spec)),
@@ -3014,6 +3127,88 @@ fn run_expanded_plan(
             progress,
             json,
             None,
+        );
+    }
+
+    if detach.detach {
+        if !detach.until_action {
+            return emit_usage_error(
+                repo,
+                target_label,
+                "wfg_ Machine Keys are subscribe-only so local mutations cannot run server-side; pass --until-action to register the pre-mutation wait stage and run the action on `wfg inbox claim`"
+                    .to_owned(),
+                json,
+            );
+        }
+        let Some((pr_numbers, expr)) = plan.leading_wait_prefix() else {
+            return emit_usage_error(
+                repo,
+                target_label,
+                "cannot detach with --until-action: plan starts directly with a local mutation stage"
+                    .to_owned(),
+                json,
+            );
+        };
+        let next_action = plan.stages.iter().find_map(|stage| match stage {
+            commands_registry::PlanStage::Action {
+                stage_index,
+                pr_number,
+                action,
+            } => Some(serde_json::json!({
+                "stageIndex": stage_index,
+                "prNumber": pr_number,
+                "kind": action.kind_str(),
+                "arg": action.arg_str(),
+            })),
+            commands_registry::PlanStage::Wait { .. } => None,
+        });
+        let since_seq = match &opts.initial_since {
+            Some(raw) => match parse_cursor(raw) {
+                Ok(n) => Some(n),
+                Err(e) => return emit_usage_error(repo, target_label, e.to_string(), json),
+            },
+            None => None,
+        };
+        let composite = wfg_proto::expr::CompositeTarget {
+            version: 1,
+            expr: expr.clone(),
+            head_sha: opts.head.clone(),
+            follow_head: if opts.follow_head { Some(true) } else { None },
+            default_pr_number: if pr_numbers.len() == 1 {
+                Some(pr_numbers[0])
+            } else {
+                None
+            },
+            since_seq,
+            label: Some(target_label.to_owned()),
+        };
+        if let Err(err) = wfg_proto::expr::validate_composite_target(&composite) {
+            return emit_usage_error(repo, target_label, err.to_string(), json);
+        }
+        let spec = WaitSpec {
+            target: WaitTarget::Composite,
+            repo: repo.to_owned(),
+            pr_numbers: pr_numbers.clone(),
+            head: opts.head.clone(),
+            follow_head: opts.follow_head,
+            timeout_secs,
+            since: opts.initial_since.clone(),
+            composite: Some(Box::new(composite)),
+            ..WaitSpec::default()
+        };
+        let (api_key, gateway_url) = match load_runtime_credentials(paths) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return emit_simple_error(ExitCode::Unavailable, "credentials_missing", &msg, json);
+            }
+        };
+        return register_detached_wait_http(
+            &gateway_url,
+            api_key.as_str(),
+            &spec,
+            &detach,
+            next_action,
+            json,
         );
     }
 
@@ -3228,6 +3423,7 @@ fn main() -> ProcessExitCode {
                     no_mux: args.common.no_mux,
                     progress: args.common.progress,
                     json: args.common.json,
+                    detach: args.common.detach_options(args.until_action),
                 },
             )
         }
@@ -3256,19 +3452,24 @@ fn main() -> ProcessExitCode {
                 Ok(s) => s,
                 Err(msg) => return emit_usage_error(&repo, "expr", msg, args.common.json),
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, false)
         }
         Command::Explain(args) => run_explain(args, &paths),
         Command::Pr(args) => {
             if is_pr_explain_invocation(&args) {
+                if args.common.detach
+                    || args.until_action
+                    || args.common.destination.is_some()
+                    || args.common.intent_id.is_some()
+                    || args.common.label.is_some()
+                {
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "pr:explain",
+                        "--detach flags are not supported on `wfg pr explain`".to_owned(),
+                        args.common.json,
+                    );
+                }
                 let explain_args = match build_explain_args_from_pr(&args) {
                     Ok(a) => a,
                     Err(msg) => {
@@ -3335,6 +3536,7 @@ fn main() -> ProcessExitCode {
                             no_mux: args.common.no_mux,
                             progress: args.common.progress,
                             json: args.common.json,
+                            detach: args.common.detach_options(args.until_action),
                         },
                     );
                 }
@@ -3372,6 +3574,7 @@ fn main() -> ProcessExitCode {
                                 no_mux: args.common.no_mux,
                                 progress: args.common.progress,
                                 json: args.common.json,
+                                detach: args.common.detach_options(args.until_action),
                             },
                         );
                     }
@@ -3400,6 +3603,7 @@ fn main() -> ProcessExitCode {
                                 no_mux: args.common.no_mux,
                                 progress: args.common.progress,
                                 json: args.common.json,
+                                detach: args.common.detach_options(args.until_action),
                             },
                         );
                     }
@@ -3418,15 +3622,7 @@ fn main() -> ProcessExitCode {
                 Ok(s) => s,
                 Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, args.until_action)
         }
         Command::Run(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3444,15 +3640,7 @@ fn main() -> ProcessExitCode {
                 Ok(s) => s,
                 Err(msg) => return emit_usage_error(&repo, "run", msg, args.common.json),
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                None,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, None, &args.common, false)
         }
         Command::Status(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3480,15 +3668,7 @@ fn main() -> ProcessExitCode {
                 timeout_secs,
                 ..WaitSpec::default()
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                None,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, None, &args.common, false)
         }
         Command::Issue(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3506,15 +3686,7 @@ fn main() -> ProcessExitCode {
                 Ok(s) => s,
                 Err(msg) => return emit_usage_error(&repo, "issue", msg, args.common.json),
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, false)
         }
         Command::Release(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3545,15 +3717,7 @@ fn main() -> ProcessExitCode {
                 timeout_secs,
                 ..WaitSpec::default()
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, false)
         }
         Command::Deploy(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3585,15 +3749,7 @@ fn main() -> ProcessExitCode {
                 timeout_secs,
                 ..WaitSpec::default()
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, false)
         }
         Command::Event(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -3624,15 +3780,204 @@ fn main() -> ProcessExitCode {
                 timeout_secs,
                 ..WaitSpec::default()
             };
-            execute_subscription(
-                &paths,
-                SubscriptionSpec::Wait(Box::new(spec)),
-                args.since,
-                args.common.no_mux,
-                args.common.progress,
-                args.common.json,
-                None,
-            )
+            run_or_detach_wait(&paths, spec, args.since, &args.common, false)
+        }
+        Command::Waits(args) => {
+            let (api_key, gateway_url) = match load_runtime_credentials(&paths) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    let is_json = matches!(
+                        args.action,
+                        WaitsCommand::List { json: true, .. }
+                            | WaitsCommand::Cancel { json: true, .. }
+                    );
+                    return emit_simple_error(
+                        ExitCode::Unavailable,
+                        "credentials_missing",
+                        &msg,
+                        is_json,
+                    );
+                }
+            };
+            match args.action {
+                WaitsCommand::List { repo, status, json } => {
+                    let resolved_repo = match resolve_repo(repo.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return emit_usage_error(
+                                repo.as_deref().unwrap_or(""),
+                                "waits:list",
+                                msg,
+                                json,
+                            );
+                        }
+                    };
+                    run_waits_list(&gateway_url, api_key.as_str(), &resolved_repo, status, json)
+                }
+                WaitsCommand::Cancel {
+                    wait_id,
+                    repo,
+                    json,
+                } => {
+                    let resolved_repo = match resolve_repo(repo.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return emit_usage_error(
+                                repo.as_deref().unwrap_or(""),
+                                "waits:cancel",
+                                msg,
+                                json,
+                            );
+                        }
+                    };
+                    run_waits_cancel(
+                        &gateway_url,
+                        api_key.as_str(),
+                        &resolved_repo,
+                        &wait_id,
+                        json,
+                    )
+                }
+            }
+        }
+        Command::Inbox(args) => {
+            let (api_key, gateway_url) = match load_runtime_credentials(&paths) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    let is_json = matches!(
+                        args.action,
+                        InboxCommand::List { json: true, .. }
+                            | InboxCommand::Claim { json: true, .. }
+                            | InboxCommand::Ack { json: true, .. }
+                    );
+                    return emit_simple_error(
+                        ExitCode::Unavailable,
+                        "credentials_missing",
+                        &msg,
+                        is_json,
+                    );
+                }
+            };
+            match args.action {
+                InboxCommand::List {
+                    repo,
+                    include_acked,
+                    json,
+                } => {
+                    let resolved_repo = match resolve_repo(repo.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return emit_usage_error(
+                                repo.as_deref().unwrap_or(""),
+                                "inbox:list",
+                                msg,
+                                json,
+                            );
+                        }
+                    };
+                    run_inbox_list(
+                        &gateway_url,
+                        api_key.as_str(),
+                        &resolved_repo,
+                        include_acked,
+                        json,
+                    )
+                }
+                InboxCommand::Claim {
+                    repo,
+                    consumer,
+                    lease,
+                    max_items,
+                    wait_id,
+                    ack,
+                    json,
+                } => {
+                    let resolved_repo = match resolve_repo(repo.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return emit_usage_error(
+                                repo.as_deref().unwrap_or(""),
+                                "inbox:claim",
+                                msg,
+                                json,
+                            );
+                        }
+                    };
+                    run_inbox_claim(
+                        &gateway_url,
+                        api_key.as_str(),
+                        &resolved_repo,
+                        consumer.as_deref(),
+                        &lease,
+                        max_items,
+                        wait_id,
+                        ack,
+                        json,
+                    )
+                }
+                InboxCommand::Ack {
+                    inbox_id,
+                    repo,
+                    generation,
+                    json,
+                } => {
+                    let resolved_repo = match resolve_repo(repo.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return emit_usage_error(
+                                repo.as_deref().unwrap_or(""),
+                                "inbox:ack",
+                                msg,
+                                json,
+                            );
+                        }
+                    };
+                    run_inbox_ack(
+                        &gateway_url,
+                        api_key.as_str(),
+                        &resolved_repo,
+                        &inbox_id,
+                        generation,
+                        json,
+                    )
+                }
+            }
+        }
+        Command::Destinations(args) => {
+            let (api_key, gateway_url) = match load_runtime_credentials(&paths) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    let is_json = matches!(
+                        args.action,
+                        DestinationsCommand::Add { json: true, .. }
+                            | DestinationsCommand::Verify { json: true, .. }
+                            | DestinationsCommand::List { json: true }
+                            | DestinationsCommand::Remove { json: true, .. }
+                    );
+                    return emit_simple_error(
+                        ExitCode::Unavailable,
+                        "credentials_missing",
+                        &msg,
+                        is_json,
+                    );
+                }
+            };
+            match args.action {
+                DestinationsCommand::Add { url, label, json } => {
+                    run_destinations_add(&gateway_url, api_key.as_str(), &url, label, json)
+                }
+                DestinationsCommand::Verify {
+                    destination_id,
+                    json,
+                } => run_destinations_verify(&gateway_url, api_key.as_str(), &destination_id, json),
+                DestinationsCommand::List { json } => {
+                    run_destinations_list(&gateway_url, api_key.as_str(), json)
+                }
+                DestinationsCommand::Remove {
+                    destination_id,
+                    json,
+                } => run_destinations_remove(&gateway_url, api_key.as_str(), &destination_id, json),
+            }
         }
         Command::Watch(args) => {
             let repo = match resolve_repo(args.repo.as_deref()) {
@@ -4415,5 +4760,235 @@ mod tests {
         assert!(!paths.intents_path.exists());
         assert!(!paths.state_dir.exists());
         assert!(!removed.is_empty());
+    }
+
+    #[test]
+    fn detached_waits_inbox_and_destinations_cli_parsing() {
+        let pr_detach = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ready",
+            "--repo",
+            "acme/widget",
+            "--detach",
+            "--destination",
+            "dst_1",
+            "--intent-id",
+            "intent-1",
+            "--label",
+            "pr42",
+            "--until-action",
+            "--json",
+        ])
+        .expect("parse pr detach");
+        if let Command::Pr(a) = pr_detach.command {
+            let opts = a.common.detach_options(a.until_action);
+            assert!(opts.validate().is_ok());
+            assert!(opts.detach);
+            assert!(opts.until_action);
+            assert_eq!(opts.destination.as_deref(), Some("dst_1"));
+            assert_eq!(opts.intent_id.as_deref(), Some("intent-1"));
+            assert_eq!(opts.label.as_deref(), Some("pr42"));
+        } else {
+            panic!("expected Command::Pr");
+        }
+
+        let chain_detach = Cli::try_parse_from([
+            "wfg",
+            "chain",
+            "ci_green then label add ready",
+            "--pr",
+            "42",
+            "--repo",
+            "acme/widget",
+            "--detach",
+            "--until-action",
+        ])
+        .expect("parse chain detach");
+        if let Command::Chain(a) = chain_detach.command {
+            assert!(a.common.detach);
+            assert!(a.until_action);
+        } else {
+            panic!("expected Command::Chain");
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "waits",
+                "list",
+                "--repo",
+                "acme/widget",
+                "--status",
+                "active",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "waits",
+                "cancel",
+                "dw_1",
+                "--repo",
+                "acme/widget",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "inbox",
+                "list",
+                "--repo",
+                "acme/widget",
+                "--include-acked",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "inbox",
+                "claim",
+                "--repo",
+                "acme/widget",
+                "--consumer",
+                "worker-1",
+                "--lease",
+                "30s",
+                "--max-items",
+                "5",
+                "--wait-id",
+                "dw_1",
+                "--ack",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "inbox",
+                "ack",
+                "inb_1",
+                "--repo",
+                "acme/widget",
+                "--generation",
+                "2",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wfg",
+                "destinations",
+                "add",
+                "https://hooks.example.org/wakeup",
+                "--label",
+                "Primary",
+                "--json",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["wfg", "destinations", "verify", "dst_1", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["wfg", "destinations", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["wfg", "destinations", "remove", "dst_1", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn detach_refuses_mutating_plan_without_until_action_and_leading_mutation() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let paths = HostPaths::from_roots_with_state(
+            &dir.path().join("home"),
+            &dir.path().join("xdg_cfg"),
+            &dir.path().join("xdg_state"),
+        );
+        let registry = CommandRegistry::default();
+        let plan_wait_then_act =
+            expand_expression(&registry, "ci green then label add ready", Some(42))
+                .expect("expand wait then act");
+        let code_no_flag = run_expanded_plan(
+            &paths,
+            &registry,
+            &plan_wait_then_act,
+            RunPlanParams {
+                repo: "acme/widget",
+                target_label: "pr#42:chain",
+                head: None,
+                follow_head: false,
+                since: None,
+                timeout_raw: "1h",
+                dry_run: false,
+                no_mux: true,
+                progress: false,
+                json: true,
+                detach: DetachOptions {
+                    detach: true,
+                    until_action: false,
+                    ..DetachOptions::default()
+                },
+            },
+        );
+        assert_eq!(
+            code_no_flag,
+            ProcessExitCode::from(ExitCode::UsageError.as_u8())
+        );
+
+        let plan_act_first =
+            expand_expression(&registry, "label add ready", Some(42)).expect("expand act first");
+        let code_act_first = run_expanded_plan(
+            &paths,
+            &registry,
+            &plan_act_first,
+            RunPlanParams {
+                repo: "acme/widget",
+                target_label: "pr#42:chain",
+                head: None,
+                follow_head: false,
+                since: None,
+                timeout_raw: "1h",
+                dry_run: false,
+                no_mux: true,
+                progress: false,
+                json: true,
+                detach: DetachOptions {
+                    detach: true,
+                    until_action: true,
+                    ..DetachOptions::default()
+                },
+            },
+        );
+        assert_eq!(
+            code_act_first,
+            ProcessExitCode::from(ExitCode::UsageError.as_u8())
+        );
+
+        let plan_multi_wait = expand_expression(
+            &registry,
+            "ci green then threads resolved then label add ready",
+            Some(42),
+        )
+        .expect("expand two waits then action");
+        let (prs, prefix_expr) = plan_multi_wait
+            .leading_wait_prefix()
+            .expect("expected leading wait prefix");
+        assert_eq!(prs, vec![42]);
+        match prefix_expr {
+            wfg_proto::expr::CompositeExpr::Sequence { stages } => {
+                assert_eq!(stages.len(), 2);
+            }
+            other => panic!("expected Sequence with 2 stages, got {other:?}"),
+        }
+        let first_action = plan_multi_wait.stages.iter().find_map(|stage| match stage {
+            commands_registry::PlanStage::Action { action, .. } => Some(action.kind_str()),
+            commands_registry::PlanStage::Wait { .. } => None,
+        });
+        assert_eq!(first_action, Some("label_add"));
     }
 }

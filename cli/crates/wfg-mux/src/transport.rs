@@ -309,6 +309,149 @@ fn read_json_or_http_error<T: DeserializeOwned>(
         .map_err(|e| UpstreamError::Protocol(format!("invalid JSON response: {e}")))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpApiError {
+    pub status: Option<u16>,
+    pub error_code: Option<String>,
+    pub message: String,
+}
+
+impl fmt::Display for HttpApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HttpApiError {}
+
+fn read_json_or_api_error<T: DeserializeOwned>(
+    mut resp: ureq::http::Response<ureq::Body>,
+    label: &str,
+) -> Result<T, HttpApiError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(
+            &mut std::io::Read::take(resp.body_mut().as_reader(), 4096),
+            &mut buf,
+        );
+        let parsed = serde_json::from_slice::<serde_json::Value>(&buf).ok();
+        let err_code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").or_else(|| v.get("reason")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_error_detail);
+        let err_desc = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("detail"))
+            })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_error_detail);
+        let message = match (&err_code, &err_desc) {
+            (Some(c), Some(d)) => format!("{label} failed (HTTP {code}): {c}: {d}"),
+            (Some(c), None) => format!("{label} failed (HTTP {code}): {c}"),
+            (None, Some(d)) => format!("{label} failed (HTTP {code}): {d}"),
+            (None, None) => format!("{label} failed (HTTP {code})"),
+        };
+        return Err(HttpApiError {
+            status: Some(code),
+            error_code: err_code,
+            message,
+        });
+    }
+    resp.body_mut().read_json::<T>().map_err(|e| HttpApiError {
+        status: Some(status.as_u16()),
+        error_code: Some("invalid_json".to_owned()),
+        message: format!("invalid JSON response: {e}"),
+    })
+}
+
+pub fn http_get_json_status<T: DeserializeOwned>(
+    url: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<T, HttpApiError> {
+    let agent = build_http_agent_for_url(url, timeout).map_err(|e| HttpApiError {
+        status: None,
+        error_code: None,
+        message: e.to_string(),
+    })?;
+    let mut req = agent.get(url).header("Accept", "application/json");
+    if let Some(tok) = bearer_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.call().map_err(|e| HttpApiError {
+        status: None,
+        error_code: Some("network_error".to_owned()),
+        message: format!("HTTP GET failed: {e}"),
+    })?;
+    read_json_or_api_error(resp, "HTTP GET")
+}
+
+pub fn http_post_json_status<B: Serialize, T: DeserializeOwned>(
+    url: &str,
+    body: &B,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<T, HttpApiError> {
+    let agent = build_http_agent_for_url(url, timeout).map_err(|e| HttpApiError {
+        status: None,
+        error_code: None,
+        message: e.to_string(),
+    })?;
+    let mut req = agent.post(url).header("Accept", "application/json");
+    if let Some(tok) = bearer_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.send_json(body).map_err(|e| HttpApiError {
+        status: None,
+        error_code: Some("network_error".to_owned()),
+        message: format!("HTTP POST failed: {e}"),
+    })?;
+    read_json_or_api_error(resp, "HTTP POST")
+}
+
+pub fn http_delete_json_status<T: DeserializeOwned>(
+    url: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<T, HttpApiError> {
+    let agent = build_http_agent_for_url(url, timeout).map_err(|e| HttpApiError {
+        status: None,
+        error_code: None,
+        message: e.to_string(),
+    })?;
+    let mut req = agent.delete(url).header("Accept", "application/json");
+    if let Some(tok) = bearer_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.call().map_err(|e| HttpApiError {
+        status: None,
+        error_code: Some("network_error".to_owned()),
+        message: format!("HTTP DELETE failed: {e}"),
+    })?;
+    read_json_or_api_error(resp, "HTTP DELETE")
+}
+
+pub fn http_delete_json<T: DeserializeOwned>(
+    url: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<T, UpstreamError> {
+    http_delete_json_status(url, bearer_token, timeout).map_err(|err| match err.status {
+        Some(401 | 403) => UpstreamError::AuthFailed(err.message),
+        _ => UpstreamError::Unavailable(err.message),
+    })
+}
+
 pub fn http_get_json<T: DeserializeOwned>(
     url: &str,
     bearer_token: Option<&str>,

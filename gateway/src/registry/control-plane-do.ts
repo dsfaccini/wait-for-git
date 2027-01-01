@@ -1,3 +1,7 @@
+import {
+  WakeupDestinationRecordSchema,
+  type WakeupDestinationRecord,
+} from "@wfg/protocol";
 import { z } from "zod";
 import {
   MachineKeyRecordSchema,
@@ -39,28 +43,41 @@ import {
   DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_OWNER,
   DEFAULT_MAX_RELAY_TARGETS_PER_SCOPE,
+  DEFAULT_MAX_WAKEUP_DESTINATIONS_PER_OWNER,
   GlobalOwnerLimitError,
   MachineKeyLimitError,
   OAuthChallengeLimitError,
   RelayChallengeLimitError,
   RelayTargetBindingSchema,
   RelayTargetLimitError,
+  SqlActiveDetachedWaitStore,
   SqlMachineKeyStore,
   SqlOAuthChallengeStore,
   SqlRateBudgetStore,
   SqlRelayChallengeStore,
   SqlRelayRegistry,
   SqlRepoInstallationStore,
+  SqlWakeupDestinationStore,
   UpsertRelayTargetInputSchema,
+  WakeupDestinationLimitError,
   isCustodyViolationError,
   isGlobalOwnerLimitError,
   isMachineKeyLimitError,
   isOAuthChallengeLimitError,
   isRelayChallengeLimitError,
   isRelayTargetLimitError,
+  isWakeupDestinationLimitError,
+  type CreateWakeupChallengeInput,
   type RateBudgetResult,
   type RelayTargetBinding,
+  type ReserveActiveWaitInput,
+  type ReserveActiveWaitResult,
   type UpsertRelayTargetInput,
+  type WakeupDestinationChallengeResult,
+  type WakeupDestinationMarkVerifiedResult,
+  type WakeupDestinationPendingChallenge,
+  type WakeupDestinationStore,
+  type WakeupDestinationVerifiedInternal,
 } from "./sql-stores.js";
 
 export const MAX_CONTROL_PLANE_BODY_BYTES = 256 * 1024;
@@ -489,6 +506,152 @@ const StatsDailyRequestSchema = z
   })
   .strict();
 
+const WakeupDestinationChallengeRequestSchema = z
+  .object({
+    destinationId: z.string().min(1).max(128),
+    ownerUserId: z.number().int().positive(),
+    url: z.string().min(1).max(2048),
+    host: z.string().min(1).max(255),
+    label: z.string().min(1).max(200),
+    challengeToken: z.string().min(1).max(256),
+    challengeExpiresAtMs: z.number().int().positive(),
+    nowIso: z.string().datetime(),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const WakeupDestinationIdRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    destinationId: z.string().min(1).max(128),
+    nowMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const WakeupDestinationMarkVerifiedRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    destinationId: z.string().min(1).max(128),
+    verifiedAtIso: z.string().datetime(),
+  })
+  .strict();
+
+const WakeupDestinationDisableRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    destinationId: z.string().min(1).max(128),
+    disabledAtIso: z.string().datetime(),
+  })
+  .strict();
+
+const WakeupDestinationChallengeResponseSchema = z
+  .object({
+    destination: WakeupDestinationRecordSchema,
+    challengeToken: z.string().min(1),
+    challengeExpiresAtMs: z.number().int().positive(),
+  })
+  .strict();
+
+const NullableWakeupDestinationResponseSchema = z
+  .object({
+    destination: WakeupDestinationRecordSchema.nullable(),
+  })
+  .strict();
+
+const WakeupDestinationsListResponseSchema = z
+  .object({
+    destinations: z.array(WakeupDestinationRecordSchema),
+  })
+  .strict();
+
+const WakeupDestinationPendingResponseSchema = z
+  .object({
+    pending: z
+      .object({
+        destination: WakeupDestinationRecordSchema,
+        challengeToken: z.string().min(1),
+        challengeExpiresAtMs: z.number().int().positive(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+const WakeupDestinationVerifiedResponseSchema = z
+  .object({
+    verified: z
+      .object({
+        destination: WakeupDestinationRecordSchema,
+        signingSecret: z.string().regex(/^[0-9a-f]{64}$/),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+const ReserveActiveWaitRequestSchema = z
+  .object({
+    waitId: z.string().min(1).max(128),
+    ownerUserId: z.number().int().positive(),
+    repo: z.string().min(3).max(200),
+    clientIntentId: z.string().min(1).max(128).optional(),
+    timeoutAtMs: z.number().int().nonnegative(),
+    maxActive: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const ReserveActiveWaitResponseSchema = z.union([
+  z
+    .object({
+      reserved: z.literal(true),
+      existingWaitId: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      reserved: z.literal(false),
+      activeCount: z.number().int().nonnegative(),
+      limit: z.number().int().positive(),
+    })
+    .strict(),
+]);
+
+const ReleaseActiveWaitRequestSchema = z
+  .object({
+    waitId: z.string().min(1).max(128),
+  })
+  .strict();
+
+const WakeupAdmitRequestSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    ownerDailyLimit: z.number().int().positive(),
+    globalDailyLimit: z.number().int().positive(),
+    nowMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const WakeupAdmitResponseSchema = z.union([
+  z
+    .object({
+      allowed: z.literal(true),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+  z
+    .object({
+      allowed: z.literal(false),
+      reason: z.enum(["owner_quota_exceeded", "global_budget_exceeded"]),
+      retryAfterSeconds: z.number().int().positive(),
+      resetAt: z.string().datetime(),
+    })
+    .strict(),
+]);
+
+export type WakeupAdmitResult = z.infer<typeof WakeupAdmitResponseSchema>;
+
 async function parseJsonRequest(
   request: Request,
 ): Promise<
@@ -546,6 +709,8 @@ export class ControlPlaneDO implements DurableObject {
   public readonly relayRegistry: SqlRelayRegistry;
   public readonly installations: SqlRepoInstallationStore;
   public readonly rateBudgets: SqlRateBudgetStore;
+  public readonly wakeupDestinations: SqlWakeupDestinationStore;
+  public readonly activeDetachedWaits: SqlActiveDetachedWaitStore;
 
   public constructor(ctx: ControlPlaneContextLike, _env: unknown) {
     const sql = adaptControlPlaneSql(ctx.storage.sql, (fn) =>
@@ -558,6 +723,8 @@ export class ControlPlaneDO implements DurableObject {
     this.relayRegistry = new SqlRelayRegistry(sql);
     this.installations = new SqlRepoInstallationStore(sql);
     this.rateBudgets = new SqlRateBudgetStore(sql);
+    this.wakeupDestinations = new SqlWakeupDestinationStore(sql);
+    this.activeDetachedWaits = new SqlActiveDetachedWaitStore(sql);
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -1143,6 +1310,181 @@ export class ControlPlaneDO implements DurableObject {
           return Response.json(stats, { status: 200 });
         }
 
+        case "/internal/wakeup/destinations/challenge": {
+          const parsed = WakeupDestinationChallengeRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const result = await this.wakeupDestinations.createOrResetChallenge(
+            {
+              destinationId: parsed.data.destinationId,
+              ownerUserId: parsed.data.ownerUserId,
+              url: parsed.data.url,
+              host: parsed.data.host,
+              label: parsed.data.label,
+              challengeToken: parsed.data.challengeToken,
+              challengeExpiresAtMs: parsed.data.challengeExpiresAtMs,
+              nowIso: parsed.data.nowIso,
+            },
+            parsed.data.nowMs,
+          );
+          return Response.json(result, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/get": {
+          const parsed = WakeupDestinationIdRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const destination = await this.wakeupDestinations.getForOwner(
+            parsed.data.ownerUserId,
+            parsed.data.destinationId,
+          );
+          return Response.json({ destination }, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/get-pending": {
+          const parsed = WakeupDestinationIdRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const pending = await this.wakeupDestinations.getPendingChallenge(
+            parsed.data.ownerUserId,
+            parsed.data.destinationId,
+            parsed.data.nowMs,
+          );
+          return Response.json({ pending }, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/get-verified": {
+          const parsed = WakeupDestinationIdRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const verified = await this.wakeupDestinations.getInternalVerified(
+            parsed.data.ownerUserId,
+            parsed.data.destinationId,
+          );
+          return Response.json({ verified }, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/mark-verified": {
+          const parsed = WakeupDestinationMarkVerifiedRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const verified = await this.wakeupDestinations.markVerified(
+            parsed.data.ownerUserId,
+            parsed.data.destinationId,
+            parsed.data.verifiedAtIso,
+          );
+          return Response.json({ verified }, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/list-by-owner": {
+          const parsed = OwnerRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const destinations = await this.wakeupDestinations.listByOwner(
+            parsed.data.ownerUserId,
+          );
+          return Response.json({ destinations }, { status: 200 });
+        }
+        case "/internal/wakeup/destinations/disable": {
+          const parsed = WakeupDestinationDisableRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const destination = await this.wakeupDestinations.disable(
+            parsed.data.ownerUserId,
+            parsed.data.destinationId,
+            parsed.data.disabledAtIso,
+          );
+          return Response.json({ destination }, { status: 200 });
+        }
+
+        case "/internal/waits/reserve": {
+          const parsed = ReserveActiveWaitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const result = this.activeDetachedWaits.reserveActiveWait({
+            waitId: parsed.data.waitId,
+            ownerUserId: parsed.data.ownerUserId,
+            repo: parsed.data.repo,
+            ...(parsed.data.clientIntentId !== undefined
+              ? { clientIntentId: parsed.data.clientIntentId }
+              : {}),
+            timeoutAtMs: parsed.data.timeoutAtMs,
+            maxActive: parsed.data.maxActive,
+            nowMs: parsed.data.nowMs,
+          });
+          return Response.json(result, { status: 200 });
+        }
+        case "/internal/waits/release": {
+          const parsed = ReleaseActiveWaitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          this.activeDetachedWaits.releaseActiveWait(parsed.data.waitId);
+          return Response.json({ ok: true }, { status: 200 });
+        }
+
+        case "/internal/wakeup/admit": {
+          const parsed = WakeupAdmitRequestSchema.safeParse(raw);
+          if (!parsed.success) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const admitFn = (): WakeupAdmitResult => {
+            const ownerKey = `owner:${String(parsed.data.ownerUserId)}:wakeup_deliveries_day`;
+            const ownerCheck = this.rateBudgets.peek(
+              ownerKey,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!ownerCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "owner_quota_exceeded",
+                retryAfterSeconds: ownerCheck.retryAfterSeconds,
+                resetAt: ownerCheck.resetAt,
+              };
+            }
+            const globalCheck = this.rateBudgets.peek(
+              "global:wakeup_deliveries",
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            if (!globalCheck.allowed) {
+              return {
+                allowed: false,
+                reason: "global_budget_exceeded",
+                retryAfterSeconds: globalCheck.retryAfterSeconds,
+                resetAt: globalCheck.resetAt,
+              };
+            }
+            this.rateBudgets.consume(
+              ownerKey,
+              "utc_day",
+              parsed.data.ownerDailyLimit,
+              parsed.data.nowMs,
+            );
+            const globalConsumed = this.rateBudgets.consume(
+              "global:wakeup_deliveries",
+              "utc_day",
+              parsed.data.globalDailyLimit,
+              parsed.data.nowMs,
+            );
+            return {
+              allowed: true,
+              retryAfterSeconds: globalConsumed.retryAfterSeconds,
+              resetAt: globalConsumed.resetAt,
+            };
+          };
+          const outcome = this.sql.transactionSync
+            ? this.sql.transactionSync(admitFn)
+            : admitFn();
+          return Response.json(outcome, { status: 200 });
+        }
+
         default: {
           return Response.json({ error: "not_found" }, { status: 404 });
         }
@@ -1181,6 +1523,12 @@ export class ControlPlaneDO implements DurableObject {
           { status: 429 },
         );
       }
+      if (isWakeupDestinationLimitError(error)) {
+        return Response.json(
+          { error: "wakeup_destination_limit_exceeded" },
+          { status: 429 },
+        );
+      }
       if (isCustodyViolationError(error)) {
         return Response.json(
           { error: "custody_violation", detail: error.message },
@@ -1203,9 +1551,80 @@ export class RemoteControlPlaneClient
     AsyncRepoInstallationStore
 {
   private readonly stub: RepoHubStub;
+  public readonly wakeupDestinations: WakeupDestinationStore;
 
   public constructor(stub: RepoHubStub) {
     this.stub = stub;
+    this.wakeupDestinations = {
+      createOrResetChallenge: async (input, nowMs) =>
+        this.postJson(
+          "/internal/wakeup/destinations/challenge",
+          {
+            destinationId: input.destinationId,
+            ownerUserId: input.ownerUserId,
+            url: input.url,
+            host: input.host,
+            label: input.label,
+            challengeToken: input.challengeToken,
+            challengeExpiresAtMs: input.challengeExpiresAtMs,
+            nowIso: input.nowIso,
+            ...(nowMs !== undefined ? { nowMs } : {}),
+          },
+          WakeupDestinationChallengeResponseSchema,
+        ),
+      getForOwner: async (ownerUserId, destinationId) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/get",
+          { ownerUserId, destinationId },
+          NullableWakeupDestinationResponseSchema,
+        );
+        return res.destination;
+      },
+      getPendingChallenge: async (ownerUserId, destinationId, nowMs) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/get-pending",
+          {
+            ownerUserId,
+            destinationId,
+            ...(nowMs !== undefined ? { nowMs } : {}),
+          },
+          WakeupDestinationPendingResponseSchema,
+        );
+        return res.pending;
+      },
+      getInternalVerified: async (ownerUserId, destinationId) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/get-verified",
+          { ownerUserId, destinationId },
+          WakeupDestinationVerifiedResponseSchema,
+        );
+        return res.verified;
+      },
+      markVerified: async (ownerUserId, destinationId, verifiedAtIso) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/mark-verified",
+          { ownerUserId, destinationId, verifiedAtIso },
+          WakeupDestinationVerifiedResponseSchema,
+        );
+        return res.verified;
+      },
+      listByOwner: async (ownerUserId) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/list-by-owner",
+          { ownerUserId },
+          WakeupDestinationsListResponseSchema,
+        );
+        return res.destinations;
+      },
+      disable: async (ownerUserId, destinationId, disabledAtIso) => {
+        const res = await this.postJson(
+          "/internal/wakeup/destinations/disable",
+          { ownerUserId, destinationId, disabledAtIso },
+          NullableWakeupDestinationResponseSchema,
+        );
+        return res.destination;
+      },
+    };
   }
 
   private async postJson<T>(
@@ -1258,6 +1677,9 @@ export class RemoteControlPlaneClient
       }
       if (path === "/internal/relay/challenge/set") {
         throw new RelayChallengeLimitError(DEFAULT_MAX_PENDING_RELAY_CHALLENGES_PER_OWNER);
+      }
+      if (path === "/internal/wakeup/destinations/challenge") {
+        throw new WakeupDestinationLimitError(DEFAULT_MAX_WAKEUP_DESTINATIONS_PER_OWNER);
       }
     }
     if (response.status === 400) {
@@ -1816,6 +2238,52 @@ export class RemoteControlPlaneClient
         ...(nowMs !== undefined ? { nowMs } : {}),
       },
       DailyPlatformStatsSchema,
+    );
+  }
+
+  public async reserveActiveWait(
+    input: ReserveActiveWaitInput,
+  ): Promise<ReserveActiveWaitResult> {
+    const res = await this.postJson(
+      "/internal/waits/reserve",
+      {
+        waitId: input.waitId,
+        ownerUserId: input.ownerUserId,
+        repo: input.repo,
+        ...(input.clientIntentId !== undefined
+          ? { clientIntentId: input.clientIntentId }
+          : {}),
+        timeoutAtMs: input.timeoutAtMs,
+        maxActive: input.maxActive,
+        nowMs: input.nowMs,
+      },
+      ReserveActiveWaitResponseSchema,
+    );
+    if (!res.reserved) {
+      return res;
+    }
+    return {
+      reserved: true,
+      ...(res.existingWaitId !== undefined
+        ? { existingWaitId: res.existingWaitId }
+        : {}),
+    };
+  }
+
+  public async releaseActiveWait(waitId: string): Promise<void> {
+    await this.postJson("/internal/waits/release", { waitId }, OkResponseSchema);
+  }
+
+  public async admitWakeupDelivery(input: {
+    readonly ownerUserId: number;
+    readonly ownerDailyLimit: number;
+    readonly globalDailyLimit: number;
+    readonly nowMs: number;
+  }): Promise<WakeupAdmitResult> {
+    return this.postJson(
+      "/internal/wakeup/admit",
+      input,
+      WakeupAdmitResponseSchema,
     );
   }
 }

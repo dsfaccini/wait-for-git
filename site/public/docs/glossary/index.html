@@ -9,13 +9,13 @@
     <title>Glossary — wait-for-git (wfg)</title>
     <meta
       name="description"
-      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, and Local Multiplexer."
+      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, Local Multiplexer, Custom Command, Local Action, Reactive Expression, Detached Wait, Pull Inbox, and Wakeup Destination."
     />
     <meta property="og:site_name" content="wait-for-git" />
     <meta property="og:title" content="Glossary — wait-for-git (wfg)" />
     <meta
       property="og:description"
-      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, and Local Multiplexer."
+      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, Local Multiplexer, Custom Command, Local Action, Reactive Expression, Detached Wait, Pull Inbox, and Wakeup Destination."
     />
     <meta property="og:type" content="article" />
     <meta property="og:url" content="https://waitforgit.dev/docs/glossary/" />
@@ -26,7 +26,7 @@
     <meta name="twitter:title" content="Glossary — wait-for-git (wfg)" />
     <meta
       name="twitter:description"
-      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, and Local Multiplexer."
+      content="Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, Local Multiplexer, Custom Command, Local Action, Reactive Expression, Detached Wait, Pull Inbox, and Wakeup Destination."
     />
     <meta name="twitter:image" content="https://waitforgit.dev/og-image.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -42,7 +42,7 @@
         "@type": "TechArticle",
         "headline": "Glossary — wait-for-git (wfg)",
         "url": "https://waitforgit.dev/docs/glossary/",
-        "description": "Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, and Local Multiplexer."
+        "description": "Canonical definitions for wait-for-git (wfg) terms including Gateway, RepoHub, Machine Key, One-Shot Wait, Continuous Watch, Digest Window, Settle Window, Quiet Hours, Sequence Cursor, Startup Gap, Official App Relay, Sovereign App, Local Multiplexer, Custom Command, Local Action, Reactive Expression, Detached Wait, Pull Inbox, and Wakeup Destination."
       }
     </script>
   </head>
@@ -192,6 +192,35 @@
         <code>request-review</code>, <code>enqueue</code>, or terminal <code>wake</code>) executed
         locally by the CLI via <code>gh</code> with per-PR <code>headSha</code> pinning, explicit
         <code>.wfg.yaml</code> digest trust gating, and a single-attempt intent journal.
+      </p>
+
+      <h2 id="term-reactive-expression">Reactive Expression</h2>
+      <p>
+        A composable boolean and temporal wait formula (<code>and</code>, <code>or</code>,
+        <code>not</code>, <code>then</code>, <code>for</code>, <code>within</code>, compiled as
+        <code>bundle.v1</code>) evaluated with 3-valued snapshot logic inside RepoHub across one or
+        more pull requests.
+      </p>
+
+      <h2 id="term-detached-wait">Detached Wait</h2>
+      <p>
+        A durable wait condition registered via <code>POST /v1/waits</code> (<code>--detach</code>)
+        that executes inside RepoHub across hibernation and restarts with zero open WebSocket or
+        running CLI process, writing its terminal verdict into the Pull Inbox.
+      </p>
+
+      <h2 id="term-pull-inbox">Pull Inbox</h2>
+      <p>
+        A transactional, owner- and repository-scoped verdict queue stored in RepoHub SQLite
+        (<code>repo_hub_inbox</code>) where detached-wait completions are claimed under expiring
+        fenced leases (<code>leaseGeneration</code>) and acknowledged idempotently.
+      </p>
+
+      <h2 id="term-wakeup-destination">Wakeup Destination</h2>
+      <p>
+        A domain-verified (<code>/.well-known/wfg-wakeup-challenge</code>), SSRF-guarded HTTPS
+        endpoint receiving HMAC-SHA256-signed, metadata-only notifications when a Detached Wait
+        completes, with retry backoff and quarantine preserving Pull Inbox delivery.
       </p>
     </main>
 

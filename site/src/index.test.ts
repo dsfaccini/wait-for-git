@@ -1312,7 +1312,7 @@ describe("@wfg/site verification", () => {
   it("keeps docs/glossary HTML and Markdown in exact H2 and fragment parity with root GLOSSARY.md", () => {
     const rootGlossary = readFileSync(join(REPO_ROOT, "GLOSSARY.md"), "utf8");
     const rootTerms = extractMarkdownH2Headings(rootGlossary);
-    expect(rootTerms.length).toBe(15);
+    expect(rootTerms.length).toBe(19);
 
     const glossaryMd = readPublic("docs/glossary.md");
     const glossaryHtml = readPublic("docs/glossary/index.html");

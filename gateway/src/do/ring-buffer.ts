@@ -576,6 +576,8 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
       readonly updatedAtMs: number;
     }
   >();
+  private readonly detachedWaits = new Map<string, SqlRow>();
+  private readonly inboxItems = new Map<string, SqlRow>();
 
   public transactionSync<T>(fn: () => T): T {
     return fn();
@@ -1367,6 +1369,458 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
         }
       }
       return [];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_DETACHED_WAITS (WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)"
+    ) {
+      const waitId = expectStringParam(bindings[0], "wait_id");
+      if (this.detachedWaits.has(waitId)) {
+        throw new Error(`UNIQUE constraint failed: repo_hub_detached_waits.wait_id (${waitId})`);
+      }
+      this.detachedWaits.set(waitId, {
+        wait_id: waitId,
+        owner_user_id: expectNumberParam(bindings[1], "owner_user_id"),
+        key_id: expectStringParam(bindings[2], "key_id"),
+        repo: expectStringParam(bindings[3], "repo"),
+        target_json: expectStringParam(bindings[4], "target_json"),
+        status: "active",
+        client_intent_id: bindings[5] ?? null,
+        label: bindings[6] ?? null,
+        destination_id: bindings[7] ?? null,
+        allowed_repos_json: expectStringParam(bindings[8], "allowed_repos_json"),
+        allowed_installations_json: expectStringParam(bindings[9], "allowed_installations_json"),
+        created_at_ms: expectNumberParam(bindings[10], "created_at_ms"),
+        timeout_at_ms: expectNumberParam(bindings[11], "timeout_at_ms"),
+        next_check_at_ms: null,
+        composite_state_json: null,
+        completed_at_ms: null,
+        inbox_id: null,
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID FROM REPO_HUB_DETACHED_WAITS WHERE WAIT_ID = ?"
+    ) {
+      const waitId = expectStringParam(bindings[0], "wait_id");
+      const row = this.detachedWaits.get(waitId);
+      return row === undefined ? [] : [{ ...row }];
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID FROM REPO_HUB_DETACHED_WAITS WHERE OWNER_USER_ID = ? AND REPO = ? AND CLIENT_INTENT_ID = ? AND STATUS != 'CANCELLED' LIMIT 1"
+    ) {
+      const ownerUserId = expectNumberParam(bindings[0], "owner_user_id");
+      const repo = expectStringParam(bindings[1], "repo");
+      const clientIntentId = expectStringParam(bindings[2], "client_intent_id");
+      for (const row of this.detachedWaits.values()) {
+        if (
+          row["owner_user_id"] === ownerUserId &&
+          row["repo"] === repo &&
+          row["client_intent_id"] === clientIntentId &&
+          row["status"] !== "cancelled"
+        ) {
+          return [{ ...row }];
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT COUNT(*) AS ACTIVE_COUNT FROM REPO_HUB_DETACHED_WAITS WHERE OWNER_USER_ID = ? AND STATUS = 'ACTIVE' AND TIMEOUT_AT_MS > ?"
+    ) {
+      const ownerUserId = expectNumberParam(bindings[0], "owner_user_id");
+      const nowMs = expectNumberParam(bindings[1], "now_ms");
+      let count = 0;
+      for (const row of this.detachedWaits.values()) {
+        const timeoutAt = row["timeout_at_ms"];
+        if (
+          row["owner_user_id"] === ownerUserId &&
+          row["status"] === "active" &&
+          typeof timeoutAt === "number" &&
+          timeoutAt > nowMs
+        ) {
+          count += 1;
+        }
+      }
+      return [{ ACTIVE_COUNT: count }];
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID FROM REPO_HUB_DETACHED_WAITS WHERE STATUS = 'ACTIVE'"
+    ) {
+      return Array.from(this.detachedWaits.values())
+        .filter((row) => row["status"] === "active")
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID FROM REPO_HUB_DETACHED_WAITS WHERE STATUS = 'ACTIVE' AND REPO = ?"
+    ) {
+      const repo = expectStringParam(bindings[0], "repo");
+      return Array.from(this.detachedWaits.values())
+        .filter((row) => row["status"] === "active" && row["repo"] === repo)
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID FROM REPO_HUB_DETACHED_WAITS WHERE STATUS = 'ACTIVE' AND KEY_ID = ?"
+    ) {
+      const keyId = expectStringParam(bindings[0], "key_id");
+      return Array.from(this.detachedWaits.values())
+        .filter((row) => row["status"] === "active" && row["key_id"] === keyId)
+        .map((row) => ({ wait_id: row["wait_id"] ?? null }));
+    }
+
+    if (
+      normalized ===
+      "SELECT WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, TARGET_JSON, STATUS, CLIENT_INTENT_ID, LABEL, DESTINATION_ID, ALLOWED_REPOS_JSON, ALLOWED_INSTALLATIONS_JSON, CREATED_AT_MS, TIMEOUT_AT_MS, NEXT_CHECK_AT_MS, COMPOSITE_STATE_JSON, COMPLETED_AT_MS, INBOX_ID FROM REPO_HUB_DETACHED_WAITS WHERE OWNER_USER_ID = ? AND REPO = ? ORDER BY CREATED_AT_MS DESC LIMIT 200"
+    ) {
+      const ownerUserId = expectNumberParam(bindings[0], "owner_user_id");
+      const repo = expectStringParam(bindings[1], "repo");
+      return Array.from(this.detachedWaits.values())
+        .filter((row) => row["owner_user_id"] === ownerUserId && row["repo"] === repo)
+        .sort((a, b) => {
+          const ta = typeof a["created_at_ms"] === "number" ? a["created_at_ms"] : 0;
+          const tb = typeof b["created_at_ms"] === "number" ? b["created_at_ms"] : 0;
+          return tb - ta;
+        })
+        .slice(0, 200)
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_DETACHED_WAITS WHERE STATUS IN ('COMPLETED', 'CANCELLED') AND COALESCE(COMPLETED_AT_MS, CREATED_AT_MS) <= ?"
+    ) {
+      const cutoffMs = expectNumberParam(bindings[0], "cutoff_ms");
+      for (const [waitId, row] of this.detachedWaits.entries()) {
+        if (row["status"] === "completed" || row["status"] === "cancelled") {
+          const completedAt = row["completed_at_ms"];
+          const createdAt = row["created_at_ms"];
+          const ts =
+            typeof completedAt === "number"
+              ? completedAt
+              : typeof createdAt === "number"
+                ? createdAt
+                : 0;
+          if (ts <= cutoffMs) {
+            this.detachedWaits.delete(waitId);
+          }
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_DETACHED_WAITS SET NEXT_CHECK_AT_MS = ? WHERE WAIT_ID = ? AND STATUS = 'ACTIVE'"
+    ) {
+      const nextCheckAtMs = bindings[0] ?? null;
+      const waitId = expectStringParam(bindings[1], "wait_id");
+      const row = this.detachedWaits.get(waitId);
+      if (row !== undefined && row["status"] === "active") {
+        this.detachedWaits.set(waitId, { ...row, next_check_at_ms: nextCheckAtMs });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_DETACHED_WAITS SET COMPOSITE_STATE_JSON = ? WHERE WAIT_ID = ? AND STATUS = 'ACTIVE'"
+    ) {
+      const compositeStateJson = bindings[0] ?? null;
+      const waitId = expectStringParam(bindings[1], "wait_id");
+      const row = this.detachedWaits.get(waitId);
+      if (row !== undefined && row["status"] === "active") {
+        this.detachedWaits.set(waitId, { ...row, composite_state_json: compositeStateJson });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_DETACHED_WAITS SET STATUS = 'COMPLETED', COMPLETED_AT_MS = ?, INBOX_ID = ?, NEXT_CHECK_AT_MS = NULL WHERE WAIT_ID = ? AND STATUS = 'ACTIVE'"
+    ) {
+      const completedAtMs = expectNumberParam(bindings[0], "completed_at_ms");
+      const inboxId = expectStringParam(bindings[1], "inbox_id");
+      const waitId = expectStringParam(bindings[2], "wait_id");
+      const row = this.detachedWaits.get(waitId);
+      if (row !== undefined && row["status"] === "active") {
+        this.detachedWaits.set(waitId, {
+          ...row,
+          status: "completed",
+          completed_at_ms: completedAtMs,
+          inbox_id: inboxId,
+          next_check_at_ms: null,
+        });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_DETACHED_WAITS SET STATUS = 'CANCELLED', NEXT_CHECK_AT_MS = NULL WHERE WAIT_ID = ? AND STATUS = 'ACTIVE'"
+    ) {
+      const waitId = expectStringParam(bindings[0], "wait_id");
+      const row = this.detachedWaits.get(waitId);
+      if (row !== undefined && row["status"] === "active") {
+        this.detachedWaits.set(waitId, {
+          ...row,
+          status: "cancelled",
+          next_check_at_ms: null,
+        });
+      }
+      return [];
+    }
+
+    if (normalized === "DELETE FROM REPO_HUB_INBOX WHERE EXPIRES_AT_MS <= ?") {
+      const nowMs = expectNumberParam(bindings[0], "now_ms");
+      for (const [key, row] of this.inboxItems.entries()) {
+        const exp = row["expires_at_ms"];
+        if (typeof exp === "number" && exp <= nowMs) {
+          this.inboxItems.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_INBOX (INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, 0, ?)"
+    ) {
+      const inboxId = expectStringParam(bindings[0], "inbox_id");
+      const waitId = expectStringParam(bindings[1], "wait_id");
+      if (this.inboxItems.has(inboxId)) {
+        throw new Error(`UNIQUE constraint failed: repo_hub_inbox.inbox_id (${inboxId})`);
+      }
+      for (const existing of this.inboxItems.values()) {
+        if (existing["wait_id"] === waitId) {
+          throw new Error(`UNIQUE constraint failed: repo_hub_inbox.wait_id (${waitId})`);
+        }
+      }
+      this.inboxItems.set(inboxId, {
+        inbox_id: inboxId,
+        wait_id: waitId,
+        owner_user_id: expectNumberParam(bindings[2], "owner_user_id"),
+        key_id: expectStringParam(bindings[3], "key_id"),
+        repo: expectStringParam(bindings[4], "repo"),
+        client_intent_id: bindings[5] ?? null,
+        label: bindings[6] ?? null,
+        verdict_json: expectStringParam(bindings[7], "verdict_json"),
+        created_at_ms: expectNumberParam(bindings[8], "created_at_ms"),
+        expires_at_ms: expectNumberParam(bindings[9], "expires_at_ms"),
+        lease_holder: null,
+        lease_generation: 0,
+        lease_expires_at_ms: null,
+        acked_at_ms: null,
+        destination_id: bindings[10] ?? null,
+        delivery_status: expectStringParam(bindings[11], "delivery_status"),
+        delivery_attempts: 0,
+        next_delivery_at_ms: bindings[12] ?? null,
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS FROM REPO_HUB_INBOX WHERE INBOX_ID = ?"
+    ) {
+      const inboxId = expectStringParam(bindings[0], "inbox_id");
+      const row = this.inboxItems.get(inboxId);
+      return row === undefined ? [] : [{ ...row }];
+    }
+
+    if (
+      normalized ===
+      "SELECT INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS FROM REPO_HUB_INBOX WHERE INBOX_ID = ? AND OWNER_USER_ID = ? AND REPO = ?"
+    ) {
+      const inboxId = expectStringParam(bindings[0], "inbox_id");
+      const ownerUserId = expectNumberParam(bindings[1], "owner_user_id");
+      const repo = expectStringParam(bindings[2], "repo");
+      const row = this.inboxItems.get(inboxId);
+      if (row === undefined || row["owner_user_id"] !== ownerUserId || row["repo"] !== repo) {
+        return [];
+      }
+      return [{ ...row }];
+    }
+
+    if (
+      normalized ===
+      "SELECT INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS FROM REPO_HUB_INBOX WHERE OWNER_USER_ID = ? AND REPO = ? ORDER BY CREATED_AT_MS ASC"
+    ) {
+      const ownerUserId = expectNumberParam(bindings[0], "owner_user_id");
+      const repo = expectStringParam(bindings[1], "repo");
+      return Array.from(this.inboxItems.values())
+        .filter((row) => row["owner_user_id"] === ownerUserId && row["repo"] === repo)
+        .sort((a, b) => {
+          const ta = typeof a["created_at_ms"] === "number" ? a["created_at_ms"] : 0;
+          const tb = typeof b["created_at_ms"] === "number" ? b["created_at_ms"] : 0;
+          return ta - tb;
+        })
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "SELECT INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS FROM REPO_HUB_INBOX WHERE OWNER_USER_ID = ? AND REPO = ? AND ACKED_AT_MS IS NULL AND EXPIRES_AT_MS > ? ORDER BY CREATED_AT_MS ASC"
+    ) {
+      const ownerUserId = expectNumberParam(bindings[0], "owner_user_id");
+      const repo = expectStringParam(bindings[1], "repo");
+      const nowMs = expectNumberParam(bindings[2], "now_ms");
+      return Array.from(this.inboxItems.values())
+        .filter((row) => {
+          const exp = row["expires_at_ms"];
+          return (
+            row["owner_user_id"] === ownerUserId &&
+            row["repo"] === repo &&
+            row["acked_at_ms"] === null &&
+            typeof exp === "number" &&
+            exp > nowMs
+          );
+        })
+        .sort((a, b) => {
+          const ta = typeof a["created_at_ms"] === "number" ? a["created_at_ms"] : 0;
+          const tb = typeof b["created_at_ms"] === "number" ? b["created_at_ms"] : 0;
+          return ta - tb;
+        })
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_INBOX SET LEASE_HOLDER = ?, LEASE_GENERATION = LEASE_GENERATION + 1, LEASE_EXPIRES_AT_MS = ? WHERE INBOX_ID = ?"
+    ) {
+      const holder = expectStringParam(bindings[0], "lease_holder");
+      const leaseExpiresAtMs = expectNumberParam(bindings[1], "lease_expires_at_ms");
+      const inboxId = expectStringParam(bindings[2], "inbox_id");
+      const row = this.inboxItems.get(inboxId);
+      if (row !== undefined) {
+        const prevGen = typeof row["lease_generation"] === "number" ? row["lease_generation"] : 0;
+        this.inboxItems.set(inboxId, {
+          ...row,
+          lease_holder: holder,
+          lease_generation: prevGen + 1,
+          lease_expires_at_ms: leaseExpiresAtMs,
+        });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_INBOX SET ACKED_AT_MS = ?, LEASE_EXPIRES_AT_MS = NULL, NEXT_DELIVERY_AT_MS = NULL WHERE INBOX_ID = ? AND OWNER_USER_ID = ? AND REPO = ? AND LEASE_GENERATION = ? AND ACKED_AT_MS IS NULL"
+    ) {
+      const ackedAtMs = expectNumberParam(bindings[0], "acked_at_ms");
+      const inboxId = expectStringParam(bindings[1], "inbox_id");
+      const ownerUserId = expectNumberParam(bindings[2], "owner_user_id");
+      const repo = expectStringParam(bindings[3], "repo");
+      const leaseGeneration = expectNumberParam(bindings[4], "lease_generation");
+      const row = this.inboxItems.get(inboxId);
+      if (
+        row !== undefined &&
+        row["owner_user_id"] === ownerUserId &&
+        row["repo"] === repo &&
+        row["lease_generation"] === leaseGeneration &&
+        row["acked_at_ms"] === null
+      ) {
+        this.inboxItems.set(inboxId, {
+          ...row,
+          acked_at_ms: ackedAtMs,
+          lease_expires_at_ms: null,
+          next_delivery_at_ms: null,
+        });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT INBOX_ID, WAIT_ID, OWNER_USER_ID, KEY_ID, REPO, CLIENT_INTENT_ID, LABEL, VERDICT_JSON, CREATED_AT_MS, EXPIRES_AT_MS, LEASE_HOLDER, LEASE_GENERATION, LEASE_EXPIRES_AT_MS, ACKED_AT_MS, DESTINATION_ID, DELIVERY_STATUS, DELIVERY_ATTEMPTS, NEXT_DELIVERY_AT_MS FROM REPO_HUB_INBOX WHERE DELIVERY_STATUS = 'PENDING' AND ACKED_AT_MS IS NULL AND EXPIRES_AT_MS > ? AND DESTINATION_ID IS NOT NULL ORDER BY NEXT_DELIVERY_AT_MS ASC"
+    ) {
+      const nowMs = expectNumberParam(bindings[0], "now_ms");
+      return Array.from(this.inboxItems.values())
+        .filter((row) => {
+          const exp = row["expires_at_ms"];
+          return (
+            row["delivery_status"] === "pending" &&
+            row["acked_at_ms"] === null &&
+            typeof exp === "number" &&
+            exp > nowMs &&
+            row["destination_id"] !== null
+          );
+        })
+        .sort((a, b) => {
+          const ta = typeof a["next_delivery_at_ms"] === "number" ? a["next_delivery_at_ms"] : 0;
+          const tb = typeof b["next_delivery_at_ms"] === "number" ? b["next_delivery_at_ms"] : 0;
+          return ta - tb;
+        })
+        .map((row) => ({ ...row }));
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_INBOX SET DELIVERY_STATUS = ?, DELIVERY_ATTEMPTS = ?, NEXT_DELIVERY_AT_MS = ? WHERE INBOX_ID = ? AND ACKED_AT_MS IS NULL"
+    ) {
+      const deliveryStatus = expectStringParam(bindings[0], "delivery_status");
+      const deliveryAttempts = expectNumberParam(bindings[1], "delivery_attempts");
+      const nextDeliveryAtMs = bindings[2] ?? null;
+      const inboxId = expectStringParam(bindings[3], "inbox_id");
+      const row = this.inboxItems.get(inboxId);
+      if (row !== undefined && row["acked_at_ms"] === null) {
+        this.inboxItems.set(inboxId, {
+          ...row,
+          delivery_status: deliveryStatus,
+          delivery_attempts: deliveryAttempts,
+          next_delivery_at_ms: nextDeliveryAtMs,
+        });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_INBOX SET DELIVERY_STATUS = 'QUARANTINED', NEXT_DELIVERY_AT_MS = NULL WHERE KEY_ID = ? AND DELIVERY_STATUS = 'PENDING'"
+    ) {
+      const keyId = expectStringParam(bindings[0], "key_id");
+      for (const [inboxId, row] of this.inboxItems.entries()) {
+        if (row["key_id"] === keyId && row["delivery_status"] === "pending") {
+          this.inboxItems.set(inboxId, {
+            ...row,
+            delivery_status: "quarantined",
+            next_delivery_at_ms: null,
+          });
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT MIN(NEXT_DELIVERY_AT_MS) AS MIN_DUE FROM REPO_HUB_INBOX WHERE DELIVERY_STATUS = 'PENDING' AND ACKED_AT_MS IS NULL AND NEXT_DELIVERY_AT_MS IS NOT NULL"
+    ) {
+      let minDue: number | null = null;
+      for (const row of this.inboxItems.values()) {
+        const due = row["next_delivery_at_ms"];
+        if (
+          row["delivery_status"] === "pending" &&
+          row["acked_at_ms"] === null &&
+          typeof due === "number"
+        ) {
+          if (minDue === null || due < minDue) {
+            minDue = due;
+          }
+        }
+      }
+      return [{ MIN_DUE: minDue }];
     }
 
     throw new Error(`Unsupported SQL query in InMemoryRepoHubSqlAdapter: ${query}`);

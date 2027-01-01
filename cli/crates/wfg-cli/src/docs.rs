@@ -50,6 +50,12 @@ pub const DOC_TOPICS: &[DocTopic] = &[
         url: "https://waitforgit.dev/docs/cli/#exit-codes",
         content: include_str!("../../../docs/exit-codes.md"),
     },
+    DocTopic {
+        slug: "detached",
+        title: "Detached waits, pull inbox, and wakeup destinations",
+        url: "https://waitforgit.dev/docs/cli/#detached-waits",
+        content: include_str!("../../../docs/detached.md"),
+    },
 ];
 
 #[must_use]
@@ -59,6 +65,7 @@ pub fn find_topic(slug: &str) -> Option<&'static DocTopic> {
         "setup" => "overview",
         "cli" => "pr",
         "continuous-watch" => "watch",
+        "inbox" | "waits" | "destinations" => "detached",
         other => other,
     };
     DOC_TOPICS.iter().find(|t| t.slug == canonical)
