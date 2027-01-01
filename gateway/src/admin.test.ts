@@ -125,6 +125,8 @@ describe("admin Worker fetch handler", () => {
       );
       expect(response.status).toBe(503);
       expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+      expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
       expect(await response.json()).toEqual({ error: "admin_access_not_configured" });
     }
   });
@@ -186,6 +188,8 @@ describe("admin Worker fetch handler", () => {
     );
     expect(healthResponse.status).toBe(200);
     expect(healthResponse.headers.get("Cache-Control")).toBe("no-store");
+    expect(healthResponse.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+    expect(healthResponse.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     expect(await healthResponse.json()).toEqual({ status: "ok" });
 
     const sessionResponse = await handler(
@@ -365,6 +369,8 @@ describe("admin Worker fetch handler", () => {
       expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
       expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
       expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(response.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+      expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     }
 
     const token = await signJwt(privateKey, kid, {
@@ -381,6 +387,8 @@ describe("admin Worker fetch handler", () => {
     expect(robotsRes.status).toBe(200);
     expect(robotsRes.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(robotsRes.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+    expect(robotsRes.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+    expect(robotsRes.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     expect(await robotsRes.text()).toBe("User-agent: *\nDisallow: /\n");
 
     const robotsPost = await handler(
@@ -427,6 +435,12 @@ describe("admin Worker fetch handler", () => {
     expect(withoutCp.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
     expect(withoutCp.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(withoutCp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(withoutCp.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(withoutCp.headers.get("Permissions-Policy")).toBe(
+      "camera=(), microphone=(), geolocation=(), payment=()",
+    );
+    expect(withoutCp.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+    expect(withoutCp.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     const csp = withoutCp.headers.get("Content-Security-Policy") ?? "";
     expect(csp).toContain("default-src 'none'");
     expect(csp).toMatch(/style-src 'nonce-[0-9a-f]{32}'/);

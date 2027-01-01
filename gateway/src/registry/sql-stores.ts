@@ -552,6 +552,7 @@ function parseOAuthChallengeRow(row: SqlRow | undefined): OAuthLoginChallenge | 
     return null;
   }
   const returnOrigin = readNullableString(row, "return_origin");
+  const mode = readNullableString(row, "mode");
   const candidate = {
     state: readString(row, "state"),
     codeVerifier: readString(row, "code_verifier"),
@@ -559,6 +560,7 @@ function parseOAuthChallengeRow(row: SqlRow | undefined): OAuthLoginChallenge | 
     createdAtMs: readNumber(row, "created_at_ms"),
     expiresAtMs: readNumber(row, "expires_at_ms"),
     ...(returnOrigin !== null && returnOrigin.length > 0 ? { returnOrigin } : {}),
+    ...(mode !== null && mode.length > 0 ? { mode } : {}),
   };
   const parsed = OAuthLoginChallengeSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
@@ -579,10 +581,15 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
     this.sql = sql;
     this.maxActiveChallenges = maxActive;
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS cp_oauth_challenges (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, code_verifier TEXT NOT NULL, code_challenge TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, return_origin TEXT)",
+      "CREATE TABLE IF NOT EXISTS cp_oauth_challenges (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, code_verifier TEXT NOT NULL, code_challenge TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, return_origin TEXT, mode TEXT)",
     );
     try {
       this.sql.exec("ALTER TABLE cp_oauth_challenges ADD COLUMN return_origin TEXT");
+    } catch {
+      // Column already exists on migrated Durable Objects.
+    }
+    try {
+      this.sql.exec("ALTER TABLE cp_oauth_challenges ADD COLUMN mode TEXT");
     } catch {
       // Column already exists on migrated Durable Objects.
     }
@@ -618,7 +625,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
         }
       }
       this.sql.exec(
-        "INSERT INTO cp_oauth_challenges (session_id, state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, code_verifier = excluded.code_verifier, code_challenge = excluded.code_challenge, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms, return_origin = excluded.return_origin",
+        "INSERT INTO cp_oauth_challenges (session_id, state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, code_verifier = excluded.code_verifier, code_challenge = excluded.code_challenge, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms, return_origin = excluded.return_origin, mode = excluded.mode",
         sessionId,
         validated.state,
         validated.codeVerifier,
@@ -626,6 +633,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
         validated.createdAtMs,
         validated.expiresAtMs,
         validated.returnOrigin ?? null,
+        validated.mode,
       );
     });
   }
@@ -637,7 +645,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
     return runInTx(this.sql, () => {
       this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", nowMs);
       const rows = this.sql.exec(
-        "SELECT state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ?",
+        "SELECT state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin, mode FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ?",
         sessionId,
         nowMs,
       );
@@ -652,7 +660,7 @@ export class SqlOAuthChallengeStore implements OAuthChallengeStore {
     return runInTx(this.sql, () => {
       this.sql.exec("DELETE FROM cp_oauth_challenges WHERE expires_at_ms <= ?", nowMs);
       const rows = this.sql.exec(
-        "DELETE FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ? RETURNING state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin",
+        "DELETE FROM cp_oauth_challenges WHERE session_id = ? AND expires_at_ms > ? RETURNING state, code_verifier, code_challenge, created_at_ms, expires_at_ms, return_origin, mode",
         sessionId,
         nowMs,
       );

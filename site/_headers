@@ -3,7 +3,14 @@
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
   Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self' https:; form-action https://github.com; base-uri 'self'; frame-ancestors 'none'
+
+/console/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+  ! Referrer-Policy
+  Referrer-Policy: no-referrer
 
 /docs.md
   Link: <https://waitforgit.dev/docs/>; rel="canonical"

@@ -663,9 +663,30 @@ function hasGlobalWildcardCsp(headersText) {
   return false;
 }
 
+function countCspHeaders(headersText) {
+  let count = 0;
+  for (const rawLine of headersText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^[ \t]/.test(rawLine) && /^Content-Security-Policy:\s+\S+/i.test(trimmed)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
   const fullInfra = path.join(repoRoot, relInfraPath);
   const fullHeaders = path.join(repoRoot, relHeadersPath);
+  const forbiddenPublicHeaders = path.join(repoRoot, "site/public/_headers");
+  if (fs.existsSync(forbiddenPublicHeaders)) {
+    fail(
+      forbiddenPublicHeaders,
+      1,
+      "site-headers-location",
+      "site/public/_headers must be moved to site/_headers so it is not served as a static asset",
+    );
+  }
   if (!fs.existsSync(fullHeaders)) {
     fail(fullHeaders, 1, "site-headers-file", "missing site static-assets _headers file");
     return;
@@ -677,6 +698,14 @@ function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
       1,
       "site-headers-csp",
       "site _headers must define Content-Security-Policy under the global /* rule",
+    );
+  }
+  if (countCspHeaders(headersText) !== 1) {
+    fail(
+      fullHeaders,
+      1,
+      "site-headers-single-csp",
+      `site _headers must define exactly one Content-Security-Policy rule under /* (found ${countCspHeaders(headersText)})`,
     );
   }
   const rawInfraText = fs.readFileSync(fullInfra, "utf8");
@@ -691,7 +720,7 @@ function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
   }
   const siteBody = siteBlockMatch[1] ?? "";
   if (
-    !/^[ \t]*headers\s*=\s*file\(\s*"\$\{var\.site_assets_directory\}\/_headers"\s*\)[ \t]*$/m.test(
+    !/^[ \t]*headers\s*=\s*file\(\s*(?:var\.site_headers_file|"\$\{var\.site_assets_directory\}\/_headers")\s*\)[ \t]*$/m.test(
       siteBody,
     )
   ) {
@@ -700,14 +729,14 @@ function checkSiteInfraHeaders(relInfraPath, relHeadersPath) {
       fullInfra,
       ln,
       "site-infra-headers",
-      'cloudflare_workers_script.site assets.config must wire `headers = file("${var.site_assets_directory}/_headers")` so OpenTofu attaches custom response headers',
+      'cloudflare_workers_script.site assets.config must wire `headers = file(var.site_headers_file)` (or `file("${var.site_assets_directory}/_headers")`) so OpenTofu attaches custom response headers',
     );
   }
 }
 
 checkStylesheet("site/public/styles.css");
 checkGatewaySignalPage("gateway/src/html/signal-page.ts");
-checkSiteInfraHeaders("infra/main.tf", "site/public/_headers");
+checkSiteInfraHeaders("infra/main.tf", "site/_headers");
 walkHtml("site/public");
 
 if (failures.length > 0) {

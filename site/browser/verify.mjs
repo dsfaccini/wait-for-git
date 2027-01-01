@@ -89,18 +89,80 @@ function parseScreenshotDir(argv) {
   return path.resolve(dir);
 }
 
-function readGlobalCspHeader() {
-  const headersRaw = fs.readFileSync(path.join(PUBLIC_DIR, "_headers"), "utf8");
-  const match = /^\s*Content-Security-Policy:\s*(.+)$/m.exec(headersRaw);
-  if (!match?.[1]) {
-    throw new Error("Missing Content-Security-Policy in site/public/_headers");
+function parseHeadersRules() {
+  const headersPath = path.resolve(__dirname, "..", "_headers");
+  const headersRaw = fs.readFileSync(headersPath, "utf8");
+  const rules = [];
+  let current = null;
+  for (const rawLine of headersRaw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const isIndented = /^[ \t]/.test(rawLine);
+    if (!isIndented) {
+      current = { pattern: trimmed, entries: [] };
+      rules.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (trimmed.startsWith("!")) {
+      const detachName = trimmed.slice(1).trim().toLowerCase();
+      if (detachName) {
+        current.entries.push({ kind: "detach", name: detachName });
+      }
+      continue;
+    }
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+    const name = trimmed.slice(0, colonIdx).trim();
+    const value = trimmed.slice(colonIdx + 1).trim();
+    if (name) {
+      current.entries.push({ kind: "set", name, value });
+    }
   }
-  return match[1].trim();
+  return rules;
+}
+
+function matchesHeaderPattern(pattern, pathname) {
+  if (pattern === pathname) return true;
+  if (!pattern.includes("*")) return false;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`).test(pathname);
+}
+
+function resolveHeadersForPath(rules, pathname) {
+  const map = new Map();
+  for (const rule of rules) {
+    if (!matchesHeaderPattern(rule.pattern, pathname)) continue;
+    for (const entry of rule.entries) {
+      const lower = entry.name.toLowerCase();
+      if (entry.kind === "detach") {
+        map.delete(lower);
+      } else {
+        const existing = map.get(lower);
+        if (existing) {
+          existing.values.push(entry.value);
+        } else {
+          map.set(lower, { name: entry.name, values: [entry.value] });
+        }
+      }
+    }
+  }
+  const out = {};
+  for (const { name, values } of map.values()) {
+    out[name] = values.length === 1 ? values[0] : values;
+  }
+  return out;
 }
 
 function startStaticServer() {
   const rootPrefix = `${PUBLIC_DIR}${path.sep}`;
-  const cspHeader = readGlobalCspHeader();
+  const headerRules = parseHeadersRules();
+  const hasGlobalCsp = Object.keys(resolveHeadersForPath(headerRules, "/")).some(
+    (k) => k.toLowerCase() === "content-security-policy",
+  );
+  if (!hasGlobalCsp) {
+    throw new Error("Missing Content-Security-Policy in site/_headers");
+  }
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     let pathname;
@@ -111,6 +173,7 @@ function startStaticServer() {
       res.end("Bad Request");
       return;
     }
+    const routeHeaders = resolveHeadersForPath(headerRules, reqUrl.pathname);
     if (pathname.endsWith("/")) {
       pathname += "index.html";
     }
@@ -122,9 +185,8 @@ function startStaticServer() {
       const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
       const body = fs.readFileSync(filePath);
       res.writeHead(statusCode, {
+        ...routeHeaders,
         "Content-Type": contentType,
-        "Content-Security-Policy": cspHeader,
-        "X-Content-Type-Options": "nosniff",
       });
       res.end(body);
     };
@@ -195,7 +257,44 @@ async function run() {
             });
 
             try {
-              await page.goto(`${baseUrl}${route}`, { waitUntil: "networkidle" });
+              const response = await page.goto(`${baseUrl}${route}`, { waitUntil: "networkidle" });
+              if (response) {
+                const respHeaders = response.headers();
+                if (route === "/") {
+                  if (respHeaders["cross-origin-opener-policy"] !== "same-origin-allow-popups") {
+                    failures.push(
+                      `${label} unexpected COOP header: ${respHeaders["cross-origin-opener-policy"]}`,
+                    );
+                  }
+                  if (respHeaders["referrer-policy"] !== "strict-origin-when-cross-origin") {
+                    failures.push(
+                      `${label} unexpected Referrer-Policy header: ${respHeaders["referrer-policy"]}`,
+                    );
+                  }
+                }
+                if (route === "/console/") {
+                  if (respHeaders["x-robots-tag"] !== "noindex, nofollow") {
+                    failures.push(
+                      `${label} unexpected X-Robots-Tag header: ${respHeaders["x-robots-tag"]}`,
+                    );
+                  }
+                  if (respHeaders["cache-control"] !== "no-store") {
+                    failures.push(
+                      `${label} unexpected Cache-Control header: ${respHeaders["cache-control"]}`,
+                    );
+                  }
+                  if (respHeaders["referrer-policy"] !== "no-referrer") {
+                    failures.push(
+                      `${label} unexpected Referrer-Policy header: ${respHeaders["referrer-policy"]}`,
+                    );
+                  }
+                  if (respHeaders["cross-origin-opener-policy"] !== "same-origin-allow-popups") {
+                    failures.push(
+                      `${label} unexpected COOP header: ${respHeaders["cross-origin-opener-policy"]}`,
+                    );
+                  }
+                }
+              }
 
               if (runtimeErrors.length > 0) {
                 failures.push(`${label} runtime errors: ${runtimeErrors.join(" | ")}`);
@@ -626,9 +725,23 @@ async function run() {
                   });
                 });
 
-                // Stub popup open so we stay in-tab and test strict origin pinning
+                // Stub popup open with a valid MessageEventSource to test strict origin + source pinning & close disarm
                 await page.evaluate(() => {
-                  window.open = () => ({ closed: false, close() { this.closed = true; } });
+                  const makeFakePopup = () => {
+                    const ch = new MessageChannel();
+                    const port = ch.port1;
+                    port.closed = false;
+                    port.close = () => {
+                      port.closed = true;
+                    };
+                    return port;
+                  };
+                  window.__wfgMakeTestPopup = makeFakePopup;
+                  window.open = () => {
+                    const popup = makeFakePopup();
+                    window.__wfgTestPopup = popup;
+                    return popup;
+                  };
                 });
 
                 await page.locator("#oauth-signin-button").click();
@@ -637,11 +750,12 @@ async function run() {
                   failures.push(`${label} expected awaitingPopup, got ${awaitingState}`);
                 }
 
-                // Untrusted origin message MUST be rejected
+                // Untrusted origin message with matching source MUST be rejected
                 await page.evaluate(() => {
                   window.dispatchEvent(
                     new MessageEvent("message", {
                       origin: "https://evil.example",
+                      source: window.__wfgTestPopup,
                       data: {
                         type: "wfg:oauth-complete",
                         machineKey: "wfg_evil_123456789012",
@@ -654,16 +768,59 @@ async function run() {
                     }),
                   );
                 });
-                const stillAwaiting = await page.locator("#auth-section").getAttribute("data-state");
-                if (stillAwaiting !== "awaitingPopup") {
+                const stillAwaitingOrigin = await page
+                  .locator("#auth-section")
+                  .getAttribute("data-state");
+                if (stillAwaitingOrigin !== "awaitingPopup") {
                   failures.push(`${label} untrusted postMessage origin was accepted!`);
                 }
 
-                // Valid origin message signs in and loads live Machine Keys
+                // Valid origin with wrong source (null and another MessagePort) MUST be rejected
+                await page.evaluate(() => {
+                  const otherPort = new MessageChannel().port1;
+                  for (const badSource of [null, otherPort]) {
+                    window.dispatchEvent(
+                      new MessageEvent("message", {
+                        origin: "https://api.waitforgit.dev",
+                        source: badSource,
+                        data: {
+                          type: "wfg:oauth-complete",
+                          machineKey: "wfg_sess01_InMemoryOnlyTokenValue123456",
+                          keyId: "key_session_1",
+                          keyPrefix: "wfg_sess01",
+                          ownerLogin: "octo-dev",
+                          installations: [9001],
+                          repos: ["octo-org/demo-repo"],
+                        },
+                      }),
+                    );
+                  }
+                });
+                const stillAwaitingSource = await page
+                  .locator("#auth-section")
+                  .getAttribute("data-state");
+                if (stillAwaitingSource !== "awaitingPopup") {
+                  failures.push(`${label} postMessage with wrong source was accepted!`);
+                }
+
+                // Manual popup close MUST disarm awaitingPopup -> signedOut via 500 ms timer
+                await page.evaluate(() => {
+                  window.__wfgTestPopup.closed = true;
+                });
+                await page.waitForSelector('#auth-section[data-state="signedOut"]', {
+                  timeout: 2500,
+                });
+
+                // Re-open fresh popup and dispatch valid origin + matching source
+                await page.locator("#oauth-signin-button").click();
+                await page.waitForSelector('#auth-section[data-state="awaitingPopup"]', {
+                  timeout: 2000,
+                });
                 await page.evaluate(() => {
                   window.dispatchEvent(
                     new MessageEvent("message", {
                       origin: "https://api.waitforgit.dev",
+                      source: window.__wfgTestPopup,
                       data: {
                         type: "wfg:oauth-complete",
                         machineKey: "wfg_sess01_InMemoryOnlyTokenValue123456",

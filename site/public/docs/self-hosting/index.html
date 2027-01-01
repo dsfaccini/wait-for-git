@@ -196,8 +196,8 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
             </tr>
             <tr>
               <td><code>CONSOLE_ORIGIN</code></td>
-              <td>Optional HTTPS origin</td>
-              <td>Added to the strict CORS allowlist and OAuth <code>return_origin</code> allowlist alongside <code>https://waitforgit.dev</code>.</td>
+              <td>Optional HTTPS origin list</td>
+              <td>Authoritative comma-separated HTTPS origin allowlist for CORS and OAuth <code>return_origin</code>. Unset defaults strictly to <code>https://waitforgit.dev</code>; setting a custom value replaces it (include <code>https://waitforgit.dev</code> explicitly to allow both). Invalid entries fail closed (<code>503 web_oauth_misconfigured</code> on Web OAuth; CORS denied). First entry is the primary console link target.</td>
             </tr>
             <tr>
               <td><code>RELAY_SIGNING_SECRET</code></td>
@@ -296,7 +296,10 @@ pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code><
           disabled <code>workers_dev</code> and <code>preview_urls</code>, Cloudflare Access admin
           protection, zone TLS hardening (<code>infra/tls.tf</code>: <code>ssl = "strict"</code>,
           <code>always_use_https = "on"</code>, <code>min_tls_version = "1.2"</code>,
-          <code>tls_1_3 = "on"</code>), and Zone WAF allowlists derived from
+          <code>tls_1_3 = "on"</code>, and HSTS via
+          <code>security_header.strict_transport_security</code> with
+          <code>max_age = 31536000</code>, <code>include_subdomains = true</code>,
+          <code>preload = false</code>, and <code>nosniff = true</code>), and Zone WAF allowlists derived from
           <code>gateway/src/routes.ts</code> so unknown paths drop at the Cloudflare edge before
           invoking metered Workers.
         </li>
