@@ -8,6 +8,8 @@ A One-Shot Wait reconciles initial GitHub state, awaits a terminal condition via
 
 ```bash
 wfg pr 42 ready
+wfg pr 42 quiet --quiet review=2m
+wfg explain --pr 42 --json
 wfg run 12345
 wfg run --workflow ci.yml --sha <commit-sha> --attempt 1
 wfg release --since seq_10
@@ -21,6 +23,7 @@ wfg deploy --environment production
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
+| `--quiet <stream>=<duration>` | none (`review=2m` on `pr quiet`) | Requires silence on `review`, `comments`, `checks`, or `all` (`1s..=24h`) before matching (distinct from watch **Quiet Hours**). |
 | `--cancel-grace <duration>` | `90s` | Holds premature `READY` or `CANCELLED` verdicts during the **Startup Gap** immediately after a `git push` or concurrency cancellation. |
 | `--since seq_<n>` | none | Passes a **Sequence Cursor** so re-arming between agent turns loses zero events. |
 | `--timeout <duration>` | command default | Bounds total wait duration before exiting with code `4` (`TIMEOUT`). |
@@ -51,7 +54,7 @@ RepoHub assigns a monotonic **Sequence Cursor** (`seq_<n>`) to every normalized 
 
 | Code | Name | Verdicts |
 | --- | --- | --- |
-| `0` | `MATCH` | `READY`, `GREEN`, `COMPLETE`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY` |
+| `0` | `MATCH` | `READY`, `GREEN`, `COMPLETE`, `QUIET`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY` |
 | `1` | `NEGATIVE_VERDICT` | `CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED` |
 | `2` | `USAGE_ERROR` | Invalid CLI flags or arguments |
 | `3` | `BLOCKED` | `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT` |

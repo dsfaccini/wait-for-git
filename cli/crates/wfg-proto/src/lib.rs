@@ -120,6 +120,7 @@ pub enum Verdict {
     Ready,
     Green,
     Complete,
+    Quiet,
     Merged,
     Reviewed,
     Commented,
@@ -147,6 +148,7 @@ impl Verdict {
             Self::Ready
             | Self::Green
             | Self::Complete
+            | Self::Quiet
             | Self::Merged
             | Self::Reviewed
             | Self::Commented
@@ -171,6 +173,7 @@ impl Verdict {
             Self::Ready => "READY",
             Self::Green => "GREEN",
             Self::Complete => "COMPLETE",
+            Self::Quiet => "QUIET",
             Self::Merged => "MERGED",
             Self::Reviewed => "REVIEWED",
             Self::Commented => "COMMENTED",
@@ -238,6 +241,86 @@ pub struct WfgEvent {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureHintKind {
+    CheckRun,
+    WorkflowRun,
+    CommitStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureHint {
+    pub name: String,
+    pub kind: FailureHintKind,
+    pub conclusion: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_command: Option<String>,
+}
+
+impl FailureHint {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.name.trim().is_empty() {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint name must be non-empty".to_owned(),
+            ));
+        }
+        if self.conclusion.trim().is_empty() {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint conclusion must be non-empty".to_owned(),
+            ));
+        }
+        if self.run_id == Some(0) {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint runId must be > 0".to_owned(),
+            ));
+        }
+        if self.run_attempt == Some(0) {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint runAttempt must be > 0".to_owned(),
+            ));
+        }
+        if self.check_run_id == Some(0) {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint checkRunId must be > 0".to_owned(),
+            ));
+        }
+        if let Some(app_slug) = &self.app_slug
+            && app_slug.trim().is_empty()
+        {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint appSlug must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(url) = &self.url
+            && !is_safe_http_url(url)
+        {
+            return Err(ProtoError::InvalidFrame(format!(
+                "invalid failureHint url '{url}'"
+            )));
+        }
+        if let Some(log_command) = &self.log_command
+            && log_command.trim().is_empty()
+        {
+            return Err(ProtoError::InvalidFrame(
+                "failureHint logCommand must be non-empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerdictOutput {
@@ -259,6 +342,8 @@ pub struct VerdictOutput {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_hints: Vec<FailureHint>,
 }
 
 impl WfgEvent {
@@ -326,6 +411,9 @@ impl VerdictOutput {
         {
             return Err(ProtoError::InvalidFrame(format!("invalid url '{url}'")));
         }
+        for hint in &self.failure_hints {
+            hint.validate()?;
+        }
         Ok(())
     }
 
@@ -349,6 +437,7 @@ impl VerdictOutput {
             reason,
             url: None,
             next_hint: None,
+            failure_hints: Vec::new(),
         }
     }
 
@@ -386,12 +475,41 @@ impl VerdictOutput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuietStream {
+    Review,
+    Comments,
+    Checks,
+    All,
+}
+
+impl QuietStream {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Comments => "comments",
+            Self::Checks => "checks",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuietReq {
+    pub stream: QuietStream,
+    pub seconds: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PrMode {
     #[default]
     Ready,
     Ci,
+    Quiet,
     Review,
     Comment,
     Label,
@@ -405,6 +523,7 @@ impl PrMode {
         match self {
             Self::Ready => "ready",
             Self::Ci => "ci",
+            Self::Quiet => "quiet",
             Self::Review => "review",
             Self::Comment => "comment",
             Self::Label => "label",
@@ -507,6 +626,8 @@ pub struct WaitSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_key: Option<String>,
     pub cancel_grace_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet: Vec<QuietReq>,
 }
 
 impl Default for WaitSpec {
@@ -540,6 +661,7 @@ impl Default for WaitSpec {
             environment: None,
             event_key: None,
             cancel_grace_secs: 90,
+            quiet: Vec::new(),
         }
     }
 }
@@ -758,6 +880,10 @@ pub enum WireWaitTarget {
         ignore: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         await_check: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quiet: Option<Vec<QuietReq>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
     },
     #[serde(rename_all = "camelCase")]
     PrCi {
@@ -780,6 +906,23 @@ pub enum WireWaitTarget {
         ignore: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         await_check: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quiet: Option<Vec<QuietReq>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrQuiet {
+        pr_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pr_numbers: Option<Vec<u64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follow_head: Option<bool>,
+        quiet: Vec<QuietReq>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exclude_author: Option<Vec<String>>,
     },
     #[serde(rename_all = "camelCase")]
     PrReview {
@@ -949,15 +1092,32 @@ impl WireWaitTarget {
                 Ok(())
             }
         };
+        let check_quiet = |reqs: &[QuietReq]| -> Result<(), ProtoError> {
+            if reqs.is_empty() || reqs.len() > 4 {
+                return Err(ProtoError::InvalidFrame(
+                    "quiet must contain 1..=4 entries".to_owned(),
+                ));
+            }
+            for req in reqs {
+                if !(parse::MIN_QUIET_SECS..=parse::MAX_QUIET_SECS).contains(&req.seconds) {
+                    return Err(ProtoError::InvalidFrame(
+                        "quiet seconds must be in 1..=86400".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        };
         match self {
             Self::PrReady {
                 pr_number,
                 pr_numbers,
+                quiet,
                 ..
             }
             | Self::PrCi {
                 pr_number,
                 pr_numbers,
+                quiet,
                 ..
             } => {
                 check_pos(*pr_number, "prNumber")?;
@@ -966,7 +1126,24 @@ impl WireWaitTarget {
                         check_pos(*n, "prNumbers")?;
                     }
                 }
+                if let Some(reqs) = quiet {
+                    check_quiet(reqs)?;
+                }
                 Ok(())
+            }
+            Self::PrQuiet {
+                pr_number,
+                pr_numbers,
+                quiet,
+                ..
+            } => {
+                check_pos(*pr_number, "prNumber")?;
+                if let Some(nums) = pr_numbers {
+                    for n in nums {
+                        check_pos(*n, "prNumbers")?;
+                    }
+                }
+                check_quiet(quiet)
             }
             Self::PrReview { pr_number, .. }
             | Self::PrComment { pr_number, .. }
@@ -1503,6 +1680,7 @@ mod tests {
             reason: None,
             url: Some("https://github.com/owner/repo/pull/42".to_owned()),
             next_hint: None,
+            failure_hints: Vec::new(),
         };
         let encoded = serde_json::to_value(&out).expect("serialize VerdictOutput");
         assert_eq!(encoded["verdict"], "READY");
@@ -1521,6 +1699,7 @@ mod tests {
             (Verdict::Ready, "READY", 0),
             (Verdict::Green, "GREEN", 0),
             (Verdict::Complete, "COMPLETE", 0),
+            (Verdict::Quiet, "QUIET", 0),
             (Verdict::Merged, "MERGED", 0),
             (Verdict::Reviewed, "REVIEWED", 0),
             (Verdict::Commented, "COMMENTED", 0),

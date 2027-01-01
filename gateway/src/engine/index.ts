@@ -35,9 +35,14 @@ export {
   type WorkflowRunRecord,
 } from "./state.js";
 export {
+  PrExplainSchema,
   evaluatePredicate,
+  explainPullRequest,
   getTriggerFamily,
   matchGlob,
   normalizeCheckRun,
   type EffectiveCheckRun,
+  type EvaluatePredicateContext,
+  type ExplainPullRequestOptions,
+  type PrExplain,
 } from "./predicates.js";

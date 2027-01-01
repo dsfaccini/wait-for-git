@@ -1,6 +1,10 @@
 export {
   EXIT_CODE,
   type ExitCode,
+  FailureHintKindSchema,
+  type FailureHintKind,
+  FailureHintSchema,
+  type FailureHint,
   SENSITIVE_TOKEN_PREFIXES,
   SafeHttpUrlSchema,
   VerdictSchema,

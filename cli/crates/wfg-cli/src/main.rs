@@ -10,16 +10,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use wfg_mux::{
     GatewayConnector, MuxConfig, MuxDaemon, MuxError, append_file_0600, check_not_symlink_target,
-    default_socket_path, install_shutdown_handlers, ping_socket, send_mux_request,
+    default_socket_path, http_get_json, install_shutdown_handlers, ping_socket, send_mux_request,
     subscribe_with_fallback_streaming, verify_secure_dir, verify_socket_file,
 };
 use wfg_proto::parse::{
-    parse_cursor, parse_quiet_hours, parse_settle_secs, parse_timeout_secs, parse_window_secs,
-    validate_gateway_url, validate_machine_key, validate_repo_slug,
+    parse_cursor, parse_quiet_hours, parse_quiet_req, parse_settle_secs, parse_timeout_secs,
+    parse_window_secs, validate_gateway_url, validate_machine_key, validate_repo_slug,
 };
 use wfg_proto::{
-    CiUntil, ExitCode, IssueEventMode, MuxRequest, MuxResponse, PrMode, SubscriptionSpec, Verdict,
-    VerdictOutput, WaitSpec, WaitTarget, WatchSpec,
+    CiUntil, ExitCode, IssueEventMode, MuxRequest, MuxResponse, PrMode, QuietReq, QuietStream,
+    SubscriptionSpec, Verdict, VerdictOutput, WaitSpec, WaitTarget, WatchSpec,
 };
 use zeroize::Zeroizing;
 
@@ -52,6 +52,8 @@ struct Cli {
 enum Command {
     /// Wait on one or more pull requests.
     Pr(PrArgs),
+    /// Inspect cached repository or pull request state and current blockers without waiting.
+    Explain(ExplainArgs),
     /// Wait on a GitHub Actions workflow run.
     Run(RunArgs),
     /// Wait on a commit status context.
@@ -129,8 +131,30 @@ struct CommonWaitFlags {
 }
 
 #[derive(Debug, Args)]
+struct ExplainArgs {
+    /// Target repository slug (`owner/repo`). Defaults to `git remote get-url origin`.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Pull request number to explain (omit for repository summary).
+    #[arg(long)]
+    pr: Option<u64>,
+    /// Pin explanation to a specific commit SHA.
+    #[arg(long)]
+    head: Option<String>,
+    /// Ignore matching check or status names (glob pattern, repeatable).
+    #[arg(long)]
+    ignore: Vec<String>,
+    /// Quiet requirement (`<stream>=<duration>`, e.g. `review=2m`).
+    #[arg(long)]
+    quiet: Vec<String>,
+    /// Emit a single JSON object on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct PrArgs {
-    /// Optional `<number>` and/or `<mode>` (`ready|ci|review|comment|label|queue|closed`).
+    /// Optional `<number>` and/or `<mode>` (`ready|ci|quiet|review|comment|label|queue|closed|explain`).
     #[arg(value_name = "ARG")]
     positionals: Vec<String>,
     /// Comma-separated list of pull request numbers to wait on together.
@@ -181,6 +205,9 @@ struct PrArgs {
     /// Startup Gap grace duration after push or cancellation (explicit unit suffix required).
     #[arg(long, default_value = "90s")]
     cancel_grace: String,
+    /// Require silence on a stream (`<stream>=<duration>`, e.g. `review=2m`, repeatable).
+    #[arg(long)]
+    quiet: Vec<String>,
     #[command(flatten)]
     common: CommonWaitFlags,
 }
@@ -402,15 +429,91 @@ fn parse_pr_mode(raw: &str) -> Result<PrMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ready" => Ok(PrMode::Ready),
         "ci" => Ok(PrMode::Ci),
+        "quiet" => Ok(PrMode::Quiet),
         "review" => Ok(PrMode::Review),
         "comment" => Ok(PrMode::Comment),
         "label" => Ok(PrMode::Label),
         "queue" => Ok(PrMode::Queue),
         "closed" => Ok(PrMode::Closed),
         other => Err(format!(
-            "unknown pr mode '{other}' (expected ready|ci|review|comment|label|queue|closed)"
+            "unknown pr mode '{other}' (expected ready|ci|quiet|review|comment|label|queue|closed|explain)"
         )),
     }
+}
+
+fn parse_quiet_reqs(raw_items: &[String]) -> Result<Vec<QuietReq>, String> {
+    let mut out = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let req = parse_quiet_req(raw).map_err(|e| e.to_string())?;
+        if out
+            .iter()
+            .any(|existing: &QuietReq| existing.stream == req.stream)
+        {
+            return Err(format!(
+                "duplicate --quiet stream '{}'",
+                req.stream.as_str()
+            ));
+        }
+        out.push(req);
+    }
+    if out.len() > 4 {
+        return Err("too many --quiet entries (maximum is 4)".to_owned());
+    }
+    Ok(out)
+}
+
+fn is_pr_explain_invocation(args: &PrArgs) -> bool {
+    match args.positionals.as_slice() {
+        [first] => first.trim().eq_ignore_ascii_case("explain"),
+        [_, second] => second.trim().eq_ignore_ascii_case("explain"),
+        _ => false,
+    }
+}
+
+fn build_explain_args_from_pr(args: &PrArgs) -> Result<ExplainArgs, String> {
+    if !args.prs.is_empty() || args.prs_file.is_some() {
+        return Err("`wfg pr explain` accepts at most one PR number".to_owned());
+    }
+    if args.follow_head
+        || args.fail_fast
+        || args.allow_threads
+        || args.reviewer.is_some()
+        || args.marker.is_some()
+        || args.since.is_some()
+        || !args.exclude_author.is_empty()
+        || !args.added.is_empty()
+        || !args.removed.is_empty()
+        || !args.await_check.is_empty()
+        || matches!(args.until, UntilArg::Complete)
+        || args.common.no_mux
+        || args.common.progress
+    {
+        return Err(
+            "`wfg pr <n> explain` only supports --repo, --head, --ignore, --quiet, and --json"
+                .to_owned(),
+        );
+    }
+    let pr = match args.positionals.as_slice() {
+        [_] => None,
+        [first, _] => {
+            let num: u64 = first
+                .parse()
+                .map_err(|_| format!("invalid PR number '{first}'"))?;
+            if num == 0 {
+                return Err("PR number must be positive".to_owned());
+            }
+            Some(num)
+        }
+        _ => return Err("too many positional arguments for `wfg pr explain`".to_owned()),
+    };
+    Ok(ExplainArgs {
+        repo: args.common.repo.clone(),
+        pr,
+        head: args.head.clone(),
+        ignore: args.ignore.clone(),
+        quiet: args.quiet.clone(),
+        json: args.common.json,
+    })
 }
 
 fn parse_prs_file(path: &str) -> Result<Vec<u64>, String> {
@@ -544,6 +647,16 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
     let timeout_secs = parse_timeout_secs(&args.common.timeout).map_err(|e| e.to_string())?;
     let cancel_grace_secs = parse_settle_secs(&args.cancel_grace).map_err(|e| e.to_string())?;
     validate_optional_cursor(&args.since)?;
+    let mut quiet = parse_quiet_reqs(&args.quiet)?;
+    if !quiet.is_empty() && !matches!(mode, PrMode::Ready | PrMode::Ci | PrMode::Quiet) {
+        return Err("--quiet is only supported with `ready`, `ci`, or `quiet`".to_owned());
+    }
+    if matches!(mode, PrMode::Quiet) && quiet.is_empty() {
+        quiet.push(QuietReq {
+            stream: QuietStream::Review,
+            seconds: 120,
+        });
+    }
 
     Ok(WaitSpec {
         target: WaitTarget::Pr(mode),
@@ -567,6 +680,7 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
         added: args.added.clone(),
         removed: args.removed.clone(),
         cancel_grace_secs,
+        quiet,
         ..WaitSpec::default()
     })
 }
@@ -1217,6 +1331,301 @@ fn run_setup(args: SetupArgs, paths: &HostPaths) -> ProcessExitCode {
     ProcessExitCode::from(ExitCode::Match.as_u8())
 }
 
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let upper = b"0123456789ABCDEF";
+            out.push(upper[(byte >> 4) as usize] as char);
+            out.push(upper[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn normalize_http_gateway_base(gateway_url: &str) -> String {
+    let trimmed = gateway_url.trim_end_matches('/');
+    let without_connect = trimmed
+        .strip_suffix("/v1/connect")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if let Some((scheme, rest)) = without_connect.split_once("://") {
+        if scheme.eq_ignore_ascii_case("wss") {
+            return format!("https://{rest}");
+        }
+        if scheme.eq_ignore_ascii_case("ws") {
+            return format!("http://{rest}");
+        }
+    }
+    without_connect.to_owned()
+}
+
+fn build_explain_url(
+    gateway_url: &str,
+    repo: &str,
+    pr: Option<u64>,
+    head: Option<&str>,
+    ignore: &[String],
+    quiet: Option<&QuietReq>,
+) -> String {
+    let base = normalize_http_gateway_base(gateway_url);
+    let mut params = vec![format!("repo={}", percent_encode_query_component(repo))];
+    if let Some(pr_num) = pr {
+        params.push(format!("pr={pr_num}"));
+    }
+    if let Some(sha) = head {
+        params.push(format!("head={}", percent_encode_query_component(sha)));
+    }
+    for pat in ignore {
+        params.push(format!("ignore={}", percent_encode_query_component(pat)));
+    }
+    if let Some(req) = quiet {
+        params.push(format!("quiet_stream={}", req.stream.as_str()));
+        params.push(format!("quiet_seconds={}", req.seconds));
+    }
+    format!("{base}/v1/state?{}", params.join("&"))
+}
+
+fn format_explain_human(body: &serde_json::Value) -> String {
+    let repo = body.get("repo").and_then(|v| v.as_str()).unwrap_or("");
+    let cursor = body.get("cursor").and_then(|v| v.as_str()).unwrap_or("");
+    let mut lines = Vec::new();
+    if let Some(pr) = body.get("pr").and_then(|v| v.as_object()) {
+        let number = pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+        let verdict = pr
+            .get("evaluatedVerdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let reason = pr.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let state = pr
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let draft = pr.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+        let merged = pr.get("merged").and_then(|v| v.as_bool()).unwrap_or(false);
+        let head_sha = pr.get("headSha").and_then(|v| v.as_str()).unwrap_or("");
+        let mergeable = pr
+            .get("mergeable")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let threads = pr
+            .get("unresolvedThreads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let seeded = body
+            .get("seeded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        lines.push(format!(
+            "PR {repo}#{number} verdict={verdict} reason={reason}"
+        ));
+        let mut meta = vec![
+            format!("state={state}"),
+            format!("draft={draft}"),
+            format!("merged={merged}"),
+            format!("mergeable={mergeable}"),
+            format!("threads={threads}"),
+            format!("seeded={seeded}"),
+            format!("cursor={cursor}"),
+        ];
+        if !head_sha.is_empty() {
+            let short: String = head_sha.chars().take(7).collect();
+            meta.insert(3, format!("head={short}"));
+        }
+        lines.push(format!("  {}", meta.join(" ")));
+        if let Some(latest) = pr.get("latestActivityAt").and_then(|v| v.as_str()) {
+            lines.push(format!("  latestActivityAt={latest}"));
+        }
+        if let Some(pending) = pr.get("pendingChecks").and_then(|v| v.as_array()) {
+            let names: Vec<&str> = pending.iter().filter_map(|v| v.as_str()).collect();
+            if !names.is_empty() {
+                lines.push(format!("  pendingChecks={}", names.join(",")));
+            }
+        }
+        if let Some(failing) = pr.get("failingChecks").and_then(|v| v.as_array()) {
+            let names: Vec<&str> = failing.iter().filter_map(|v| v.as_str()).collect();
+            if !names.is_empty() {
+                lines.push(format!("  failingChecks={}", names.join(",")));
+            }
+        }
+        if let Some(hints) = pr.get("failureHints").and_then(|v| v.as_array()) {
+            for hint in hints {
+                let name = hint.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = hint.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let conclusion = hint
+                    .get("conclusion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let log_cmd = hint
+                    .get("logCommand")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if log_cmd.is_empty() {
+                    lines.push(format!("  hint {name} ({kind}: {conclusion})"));
+                } else {
+                    lines.push(format!("  hint {name} ({kind}: {conclusion}) -> {log_cmd}"));
+                }
+            }
+        }
+    } else {
+        let seq = body.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        lines.push(format!("REPO {repo} seq={seq} cursor={cursor}"));
+        if let Some(summary) = body.get("stateSummary").and_then(|v| v.as_object()) {
+            let mut items = Vec::new();
+            for key in [
+                "pullRequests",
+                "issues",
+                "checkRuns",
+                "workflowRuns",
+                "commitStatuses",
+                "deployments",
+                "pendingDeployments",
+                "releases",
+            ] {
+                if let Some(val) = summary.get(key).and_then(|v| v.as_u64()) {
+                    items.push(format!("{key}={val}"));
+                }
+            }
+            if !items.is_empty() {
+                lines.push(format!("  {}", items.join(" ")));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn run_explain(args: ExplainArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo = match resolve_repo(args.repo.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => {
+            return emit_usage_error(
+                args.repo.as_deref().unwrap_or(""),
+                "explain",
+                msg,
+                args.json,
+            );
+        }
+    };
+    if args.pr == Some(0) {
+        return emit_usage_error(
+            &repo,
+            "explain",
+            "PR number must be positive".to_owned(),
+            args.json,
+        );
+    }
+    if let Some(head) = &args.head
+        && (head.is_empty() || head.len() > 128)
+    {
+        return emit_usage_error(
+            &repo,
+            "explain",
+            "--head must be 1..=128 characters".to_owned(),
+            args.json,
+        );
+    }
+    if args.ignore.len() > 64 {
+        return emit_usage_error(
+            &repo,
+            "explain",
+            "too many --ignore patterns (maximum is 64)".to_owned(),
+            args.json,
+        );
+    }
+    for pat in &args.ignore {
+        if pat.is_empty() || pat.len() > 256 {
+            return emit_usage_error(
+                &repo,
+                "explain",
+                "--ignore patterns must be 1..=256 characters".to_owned(),
+                args.json,
+            );
+        }
+    }
+    let quiet_reqs = match parse_quiet_reqs(&args.quiet) {
+        Ok(list) => list,
+        Err(msg) => return emit_usage_error(&repo, "explain", msg, args.json),
+    };
+    if quiet_reqs.len() > 1 {
+        return emit_usage_error(
+            &repo,
+            "explain",
+            "`wfg explain` supports at most one --quiet entry".to_owned(),
+            args.json,
+        );
+    }
+    if args.pr.is_none()
+        && (args.head.is_some() || !args.ignore.is_empty() || !quiet_reqs.is_empty())
+    {
+        return emit_usage_error(
+            &repo,
+            "explain",
+            "--head, --ignore, and --quiet require --pr <number>".to_owned(),
+            args.json,
+        );
+    }
+
+    let (api_key, gateway_url) = match load_runtime_credentials(paths) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let out = VerdictOutput::simple(Verdict::Unavailable, repo, "explain", Some(msg));
+            if args.json {
+                if let Ok(line) = serde_json::to_string(&out) {
+                    println!("{line}");
+                }
+            } else {
+                println!("{}", out.summary_line());
+            }
+            return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
+        }
+    };
+
+    let url = build_explain_url(
+        &gateway_url,
+        &repo,
+        args.pr,
+        args.head.as_deref(),
+        &args.ignore,
+        quiet_reqs.first(),
+    );
+    let body = match http_get_json::<serde_json::Value>(
+        &url,
+        Some(api_key.as_str()),
+        Duration::from_secs(15),
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            let target = match args.pr {
+                Some(n) => format!("pr#{n}:explain"),
+                None => "explain".to_owned(),
+            };
+            let out =
+                VerdictOutput::simple(Verdict::Unavailable, repo, target, Some(err.to_string()));
+            if args.json {
+                if let Ok(line) = serde_json::to_string(&out) {
+                    println!("{line}");
+                }
+            } else {
+                println!("{}", out.summary_line());
+            }
+            return ProcessExitCode::from(ExitCode::Unavailable.as_u8());
+        }
+    };
+
+    if args.json {
+        if let Ok(line) = serde_json::to_string(&body) {
+            println!("{line}");
+        }
+    } else {
+        println!("{}", format_explain_human(&body));
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
 fn run_doctor(args: DoctorArgs, paths: &HostPaths) -> ProcessExitCode {
     let (creds_ok, creds_detail) = check_config_permissions(paths);
     let scro = detect_scro(paths);
@@ -1509,7 +1918,22 @@ fn main() -> ProcessExitCode {
         Command::Setup(args) => run_setup(args, &paths),
         Command::Doctor(args) => run_doctor(args, &paths),
         Command::Mux(args) => run_mux(args, &paths),
+        Command::Explain(args) => run_explain(args, &paths),
         Command::Pr(args) => {
+            if is_pr_explain_invocation(&args) {
+                let explain_args = match build_explain_args_from_pr(&args) {
+                    Ok(a) => a,
+                    Err(msg) => {
+                        return emit_usage_error(
+                            args.common.repo.as_deref().unwrap_or(""),
+                            "pr:explain",
+                            msg,
+                            args.common.json,
+                        );
+                    }
+                };
+                return run_explain(explain_args, &paths);
+            }
             let repo = match resolve_repo(args.common.repo.as_deref()) {
                 Ok(r) => r,
                 Err(msg) => {
@@ -2191,5 +2615,105 @@ mod tests {
         let drift = check_skill_drift(&paths);
         assert_eq!(drift[0].state, SkillState::Drifted);
         assert_eq!(drift[1].state, SkillState::Current);
+    }
+
+    #[test]
+    fn parses_quiet_flag_pr_quiet_mode_and_explain_urls() {
+        let cli = Cli::try_parse_from(["wfg", "pr", "42", "quiet", "--repo", "acme/app"])
+            .expect("parse pr quiet");
+        let Command::Pr(args) = cli.command else {
+            panic!("expected Pr command");
+        };
+        let spec = build_pr_spec(&args, "acme/app".to_owned()).expect("default quiet spec");
+        assert_eq!(spec.target, WaitTarget::Pr(PrMode::Quiet));
+        assert_eq!(
+            spec.quiet,
+            vec![QuietReq {
+                stream: QuietStream::Review,
+                seconds: 120
+            }]
+        );
+
+        let dup_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ready",
+            "--quiet",
+            "review=1m",
+            "--quiet",
+            "review=2m",
+        ])
+        .expect("parse dup quiet");
+        let Command::Pr(dup_args) = dup_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&dup_args, "acme/app".to_owned()).is_err());
+
+        let bad_mode_cli =
+            Cli::try_parse_from(["wfg", "pr", "42", "comment", "--quiet", "review=1m"])
+                .expect("parse invalid mode quiet");
+        let Command::Pr(bad_mode_args) = bad_mode_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bad_mode_args, "acme/app".to_owned()).is_err());
+
+        let pr_explain_cli = Cli::try_parse_from([
+            "wfg", "pr", "42", "explain", "--repo", "acme/app", "--ignore", "Gate: *", "--json",
+        ])
+        .expect("parse pr explain");
+        let Command::Pr(pr_explain_args) = pr_explain_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(is_pr_explain_invocation(&pr_explain_args));
+        let explain_args =
+            build_explain_args_from_pr(&pr_explain_args).expect("build explain args");
+        assert_eq!(explain_args.pr, Some(42));
+        assert!(explain_args.json);
+
+        let url = build_explain_url(
+            "https://api.waitforgit.dev/",
+            "acme/app",
+            Some(42),
+            Some("abc123"),
+            &["Gate: *".to_owned()],
+            Some(&QuietReq {
+                stream: QuietStream::Review,
+                seconds: 120,
+            }),
+        );
+        assert_eq!(
+            url,
+            "https://api.waitforgit.dev/v1/state?repo=acme%2Fapp&pr=42&head=abc123&ignore=Gate%3A%20%2A&quiet_stream=review&quiet_seconds=120"
+        );
+        assert_eq!(
+            build_explain_url(
+                "wss://api.waitforgit.dev/v1/connect",
+                "acme/app",
+                Some(42),
+                None,
+                &[],
+                None,
+            ),
+            "https://api.waitforgit.dev/v1/state?repo=acme%2Fapp&pr=42"
+        );
+        assert_eq!(
+            build_explain_url(
+                "ws://127.0.0.1:8787/v1/connect/",
+                "acme/app",
+                None,
+                None,
+                &[],
+                None,
+            ),
+            "http://127.0.0.1:8787/v1/state?repo=acme%2Fapp"
+        );
+
+        let multi_pr_explain =
+            Cli::try_parse_from(["wfg", "pr", "explain", "--prs", "1,2"]).expect("parse");
+        let Command::Pr(multi_args) = multi_pr_explain.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_explain_args_from_pr(&multi_args).is_err());
     }
 }

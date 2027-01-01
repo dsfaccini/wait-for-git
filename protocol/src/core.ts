@@ -82,6 +82,7 @@ export const VerdictSchema = z.enum([
   "READY",
   "GREEN",
   "COMPLETE",
+  "QUIET",
   "MERGED",
   "REVIEWED",
   "COMMENTED",
@@ -127,6 +128,28 @@ export const WfgEventSchema = z.object({
 
 export type WfgEvent = z.infer<typeof WfgEventSchema>;
 
+export const FailureHintKindSchema = z.enum([
+  "check_run",
+  "workflow_run",
+  "commit_status",
+]);
+
+export type FailureHintKind = z.infer<typeof FailureHintKindSchema>;
+
+export const FailureHintSchema = z.object({
+  name: z.string().trim().min(1),
+  kind: FailureHintKindSchema,
+  conclusion: z.string().trim().min(1),
+  runId: z.number().int().positive().optional(),
+  runAttempt: z.number().int().positive().optional(),
+  checkRunId: z.number().int().positive().optional(),
+  appSlug: z.string().min(1).optional(),
+  url: SafeHttpUrlSchema.optional(),
+  logCommand: z.string().min(1).optional(),
+});
+
+export type FailureHint = z.infer<typeof FailureHintSchema>;
+
 export const VerdictOutputSchema = z.object({
   verdict: VerdictSchema,
   exitCode: z.number().int().min(0).max(6),
@@ -140,6 +163,7 @@ export const VerdictOutputSchema = z.object({
   reason: z.string().optional(),
   url: SafeHttpUrlSchema.optional(),
   nextHint: z.string().optional(),
+  failureHints: z.array(FailureHintSchema).optional(),
 });
 
 export type VerdictOutput = z.infer<typeof VerdictOutputSchema>;
