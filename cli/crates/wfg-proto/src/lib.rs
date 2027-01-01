@@ -136,6 +136,7 @@ pub enum Verdict {
     Conflicting,
     ThreadsOpen,
     PendingDeployment,
+    Blocked,
     UsageError,
     Timeout,
     Superseded,
@@ -161,7 +162,9 @@ impl Verdict {
                 ExitCode::NegativeVerdict
             }
             Self::UsageError => ExitCode::UsageError,
-            Self::Conflicting | Self::ThreadsOpen | Self::PendingDeployment => ExitCode::Blocked,
+            Self::Conflicting | Self::ThreadsOpen | Self::PendingDeployment | Self::Blocked => {
+                ExitCode::Blocked
+            }
             Self::Timeout => ExitCode::Timeout,
             Self::Superseded => ExitCode::Superseded,
             Self::Unavailable => ExitCode::Unavailable,
@@ -189,6 +192,7 @@ impl Verdict {
             Self::Conflicting => "CONFLICTING",
             Self::ThreadsOpen => "THREADS_OPEN",
             Self::PendingDeployment => "PENDING_DEPLOYMENT",
+            Self::Blocked => "BLOCKED",
             Self::UsageError => "USAGE_ERROR",
             Self::Timeout => "TIMEOUT",
             Self::Superseded => "SUPERSEDED",
@@ -322,6 +326,86 @@ impl FailureHint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionReceiptKind {
+    LabelAdd,
+    RequestReview,
+    Enqueue,
+    Wake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionReceiptStatus {
+    Confirmed,
+    Reused,
+    DryRun,
+    Uncertain,
+    Superseded,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionReceipt {
+    pub stage_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    pub kind: ActionReceiptKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg: Option<String>,
+    pub head_sha: String,
+    pub intent_key: String,
+    pub status: ActionReceiptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_action_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ActionReceipt {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.pr_number == Some(0) {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt prNumber must be > 0".to_owned(),
+            ));
+        }
+        if let Some(arg) = &self.arg
+            && (arg.is_empty() || arg.len() > 128)
+        {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt arg must be 1..=128 characters".to_owned(),
+            ));
+        }
+        if self.head_sha.is_empty() || self.head_sha.len() > 128 {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt headSha must be 1..=128 characters".to_owned(),
+            ));
+        }
+        if self.intent_key.is_empty() || self.intent_key.len() > 128 {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt intentKey must be 1..=128 characters".to_owned(),
+            ));
+        }
+        if let Some(cursor) = &self.pre_action_cursor
+            && (cursor.is_empty() || cursor.len() > 64)
+        {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt preActionCursor must be 1..=64 characters".to_owned(),
+            ));
+        }
+        if let Some(detail) = &self.detail
+            && (detail.is_empty() || detail.len() > 512)
+        {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipt detail must be 1..=512 characters".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerdictOutput {
@@ -349,6 +433,8 @@ pub struct VerdictOutput {
     pub decided_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clauses: Vec<expr::ClauseResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_receipts: Vec<ActionReceipt>,
 }
 
 impl WfgEvent {
@@ -419,6 +505,14 @@ impl VerdictOutput {
         for hint in &self.failure_hints {
             hint.validate()?;
         }
+        if self.action_receipts.len() > 16 {
+            return Err(ProtoError::InvalidFrame(
+                "actionReceipts may contain at most 16 entries".to_owned(),
+            ));
+        }
+        for receipt in &self.action_receipts {
+            receipt.validate()?;
+        }
         Ok(())
     }
 
@@ -445,6 +539,7 @@ impl VerdictOutput {
             failure_hints: Vec::new(),
             decided_by: Vec::new(),
             clauses: Vec::new(),
+            action_receipts: Vec::new(),
         }
     }
 
@@ -464,6 +559,30 @@ impl VerdictOutput {
         }
         if !self.decided_by.is_empty() {
             parts.push(format!("decidedBy={}", self.decided_by.join(",")));
+        }
+        if !self.action_receipts.is_empty() {
+            let items: Vec<String> = self
+                .action_receipts
+                .iter()
+                .map(|r| {
+                    let kind = match r.kind {
+                        ActionReceiptKind::LabelAdd => "label_add",
+                        ActionReceiptKind::RequestReview => "request_review",
+                        ActionReceiptKind::Enqueue => "enqueue",
+                        ActionReceiptKind::Wake => "wake",
+                    };
+                    let status = match r.status {
+                        ActionReceiptStatus::Confirmed => "confirmed",
+                        ActionReceiptStatus::Reused => "reused",
+                        ActionReceiptStatus::DryRun => "dry_run",
+                        ActionReceiptStatus::Uncertain => "uncertain",
+                        ActionReceiptStatus::Superseded => "superseded",
+                        ActionReceiptStatus::Blocked => "blocked",
+                    };
+                    format!("{kind}:{status}")
+                })
+                .collect();
+            parts.push(format!("actions={}", items.join(",")));
         }
         if !self.failing_checks.is_empty() {
             parts.push(format!("failing={}", self.failing_checks.join(",")));
@@ -1749,6 +1868,7 @@ mod tests {
             failure_hints: Vec::new(),
             decided_by: Vec::new(),
             clauses: Vec::new(),
+            action_receipts: Vec::new(),
         };
         let encoded = serde_json::to_value(&out).expect("serialize VerdictOutput");
         assert_eq!(encoded["verdict"], "READY");
@@ -1783,6 +1903,7 @@ mod tests {
             (Verdict::Conflicting, "CONFLICTING", 3),
             (Verdict::ThreadsOpen, "THREADS_OPEN", 3),
             (Verdict::PendingDeployment, "PENDING_DEPLOYMENT", 3),
+            (Verdict::Blocked, "BLOCKED", 3),
             (Verdict::Timeout, "TIMEOUT", 4),
             (Verdict::Superseded, "SUPERSEDED", 5),
             (Verdict::Unavailable, "UNAVAILABLE", 6),

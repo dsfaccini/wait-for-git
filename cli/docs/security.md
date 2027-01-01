@@ -22,6 +22,14 @@ scro run -- wfg pr 42 ready --json
 
 `wfg` checks `WFG_API_KEY` in the environment before falling back to the local credentials file (`$XDG_CONFIG_HOME/wfg/credentials.json` or `~/.config/wfg/credentials.json`).
 
+## Local Chained Actions and Repo Trust Gating
+
+- Custom commands execute zero arbitrary shell code: bodies are parsed as `wfg` expressions and built-in `gh` action primitives (`label add`, `request-review`, `enqueue`, `wake`), and `gh` is invoked directly with explicit argv and JSON on stdin (never `sh -c`).
+- Parameter substitution operates on the lexed token stream rather than raw string interpolation, rejecting whitespace, control characters, quotes, shell metacharacters, parentheses, `$`, and bare operator keywords.
+- Mutating plans that reference any command from `<git-root>/.wfg.yaml` are refused with exit `3` (`BLOCKED`, `REPO_COMMANDS_UNTRUSTED`) unless the exact SHA-256 digest of `.wfg.yaml` is recorded in `$XDG_CONFIG_HOME/wfg/trusted-repos.json` (`0600`) via `wfg trust`. Editing `.wfg.yaml` immediately invalidates the stored digest. Pure-wait `.wfg.yaml` commands and `--dry-run` previews require no trust approval.
+- Personal (`commands.yaml`) and local (`.wfg.local.yaml`) command files, `trusted-repos.json`, and the intent journal refuse symlinks, foreign owners, and group/world-writable modes.
+- Every mutating action is recorded in `$XDG_STATE_HOME/wfg/intents.json` (`0600`) under an exclusive `flock` (`intents.json.lock`) before calling `gh`: `confirmed` intents reuse their prior receipt idempotently, while `attempting`, `uncertain`, or `stale_after_send` intents refuse blind retries with exit `6` (`ACTION_OUTCOME_UNCERTAIN`). Run `gh` inside `scro run --` when `scro` gates GitHub credentials on the host.
+
 ## Local Filesystem and Socket Hardening
 
 - Configuration directories are created with mode `0700`; credential files are written atomically with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`, `sync_all`, `rename`).

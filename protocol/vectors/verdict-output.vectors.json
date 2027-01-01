@@ -324,6 +324,66 @@
       }
     },
     {
+      "name": "blocked_repo_commands_untrusted",
+      "payload": {
+        "verdict": "BLOCKED",
+        "exitCode": 3,
+        "repo": "acme/widgets",
+        "target": "pr#42:chain",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "REPO_COMMANDS_UNTRUSTED",
+        "nextHint": "inspect .wfg.yaml and run `wfg trust`, or preview with --dry-run"
+      }
+    },
+    {
+      "name": "ready_with_action_receipts",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:chain",
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "cursor": "seq_70",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "actionReceipts": [
+          {
+            "stageIndex": 1,
+            "prNumber": 42,
+            "kind": "label_add",
+            "arg": "needs-review",
+            "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            "intentKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "status": "confirmed",
+            "preActionCursor": "seq_65",
+            "detail": "added label needs-review"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ready_with_prless_wake_receipt",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "chain",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "actionReceipts": [
+          {
+            "stageIndex": 1,
+            "kind": "wake",
+            "headSha": "unpinned",
+            "intentKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "status": "confirmed",
+            "detail": "wake"
+          }
+        ]
+      }
+    },
+    {
       "name": "composite_decided_by_and_clauses",
       "payload": {
         "verdict": "READY",
@@ -433,6 +493,48 @@
             "kind": "check_run",
             "conclusion": "failure",
             "url": "javascript:alert(1)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_action_receipt_status",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:chain",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "actionReceipts": [
+          {
+            "stageIndex": 0,
+            "prNumber": 42,
+            "kind": "label_add",
+            "headSha": "abc123",
+            "intentKey": "abc",
+            "status": "maybe"
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_action_receipt_zero_pr_number",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:chain",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "actionReceipts": [
+          {
+            "stageIndex": 0,
+            "prNumber": 0,
+            "kind": "wake",
+            "headSha": "unpinned",
+            "intentKey": "abc",
+            "status": "confirmed"
           }
         ]
       }

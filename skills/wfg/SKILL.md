@@ -11,7 +11,7 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
 
 - Run `wfg` directly without piping stdout into `tail`, `head`, or `grep`: `wfg` stays silent while waiting, writes one structured line on completion, and signals the outcome through its exit code.
 - Pass `--json` when a script or downstream step reads structured fields:
-  - One-Shot Wait (`VerdictOutput`): `verdict`, `exitCode`, `repo`, `target`, `headSha`, `cursor`, `failingChecks`, `pendingChecks`, `unresolvedThreads`, `reason`, `url`, `nextHint`, `failureHints`, `decidedBy`, `clauses`.
+  - One-Shot Wait (`VerdictOutput`): `verdict`, `exitCode`, `repo`, `target`, `headSha`, `cursor`, `failingChecks`, `pendingChecks`, `unresolvedThreads`, `reason`, `url`, `nextHint`, `failureHints`, `decidedBy`, `clauses`, `actionReceipts`.
   - Continuous Watch (`DigestBatch`): `repo`, `windowStartCursor`, `windowEndCursor`, `latestHeadSha`, `supersededShas`, `urgent`, `urgentTriggers`, `morningDigest`, `droppedCount`, `checksSummary`, `commentSummaries`, `events`.
 - For background tasks in your coding harness, launch `wfg` as a single blocking foreground command inside a background task so its exit wakes your session once.
 - When monitoring ongoing repository or multi-PR activity (`wfg watch`), keep `--window 5m` (or `1m` / `15m`) with `--exit-on-batch` and re-arm using `--since <windowEndCursor>` rather than `--realtime`, unless immediate per-webhook wakes are explicitly required.
@@ -26,6 +26,12 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
   `wfg pr <number> 'ci green except "Gate: *" and threads resolved'`
   `wfg expr 'pr 10 merged and pr 11 mergeable' --timeout 1h`
   `wfg check 'ci green then comment new' --pr <number> --json`
+- Custom commands and local chained actions (stored in `~/.config/wfg/commands.yaml`, `.wfg.yaml`, or `.wfg.local.yaml`):
+  `wfg register <name> '<expr>' [--scope personal|repo|local] [--param <p>]*`
+  `wfg commands [--json]`, `wfg describe <name>`, `wfg expand <name> [ARGS...] --pr <n>`, `wfg validate`
+  `wfg pr <number> <custom-cmd> [ARGS...] [--dry-run]`
+  `wfg chain '<expr-or-cmd>' --pr <number> [--dry-run]`
+  `wfg trust [--revoke]` (trust current `.wfg.yaml` SHA-256 digest before running mutating repo-scoped actions; untrusted mutations return exit `3` `BLOCKED` with `REPO_COMMANDS_UNTRUSTED`)
 - Wait on multiple PRs (waits until all listed PRs pass, or fails fast on the first negative or blocked PR):
   `wfg pr --prs 42,43 ready --timeout 1h`
 - Pull request CI only (ignore specific non-blocking gates, or wait for all checks with `--until complete`):
@@ -63,7 +69,7 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
 - `0` — target condition satisfied (or non-empty watch digest batch ready)
 - `1` — terminal negative verdict (`CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`)
 - `2` — invalid arguments or target not found
-- `3` — blocked (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`)
+- `3` — blocked (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED` e.g. `REPO_COMMANDS_UNTRUSTED`)
 - `4` — `--timeout` reached before terminal state
 - `5` — pinned `headSha` superseded by a newer push
-- `6` — authentication or Gateway connection unavailable
+- `6` — authentication or Gateway connection unavailable, or uncertain local action outcome (`ACTION_OUTCOME_UNCERTAIN`, `PRE_ACTION_CURSOR_UNAVAILABLE`)

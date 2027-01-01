@@ -1,4 +1,10 @@
 export {
+  ActionReceiptKindSchema,
+  type ActionReceiptKind,
+  ActionReceiptSchema,
+  type ActionReceipt,
+  ActionReceiptStatusSchema,
+  type ActionReceiptStatus,
   ClauseResultSchema,
   type ClauseResult,
   ClauseValueSchema,

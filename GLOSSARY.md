@@ -40,3 +40,9 @@ A self-hosted mode (`wfg setup --self-hosted --own-app`) that uses the 2-click G
 
 ## Local Multiplexer
 An optional per-user Unix domain socket daemon (`$XDG_RUNTIME_DIR/wfg.sock`) managed by `wfg` that multiplexes concurrent local CLI waiters onto one outbound WebSocket per repository owner with make-before-break connection rotation.
+
+## Custom Command
+A named, optionally parameterized `wfg` workflow stored in personal (`commands.yaml`), repository (`.wfg.yaml`), or local override (`.wfg.local.yaml`) YAML files and expanded with AST-token parameter substitution rather than shell interpolation.
+
+## Local Action
+A built-in sequential `then` stage (`label add`, `request-review`, `enqueue`, or terminal `wake`) executed locally by the CLI via `gh` with per-PR `headSha` pinning, explicit `.wfg.yaml` digest trust gating, and a single-attempt intent journal.

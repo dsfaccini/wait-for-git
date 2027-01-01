@@ -97,6 +97,7 @@ export const VerdictSchema = z.enum([
   "CONFLICTING",
   "THREADS_OPEN",
   "PENDING_DEPLOYMENT",
+  "BLOCKED",
   "USAGE_ERROR",
   "TIMEOUT",
   "SUPERSEDED",
@@ -164,6 +165,37 @@ export const ClauseResultSchema = z.object({
 });
 export type ClauseResult = z.infer<typeof ClauseResultSchema>;
 
+export const ActionReceiptKindSchema = z.enum([
+  "label_add",
+  "request_review",
+  "enqueue",
+  "wake",
+]);
+export type ActionReceiptKind = z.infer<typeof ActionReceiptKindSchema>;
+
+export const ActionReceiptStatusSchema = z.enum([
+  "confirmed",
+  "reused",
+  "dry_run",
+  "uncertain",
+  "superseded",
+  "blocked",
+]);
+export type ActionReceiptStatus = z.infer<typeof ActionReceiptStatusSchema>;
+
+export const ActionReceiptSchema = z.object({
+  stageIndex: z.number().int().nonnegative(),
+  prNumber: z.number().int().positive().optional(),
+  kind: ActionReceiptKindSchema,
+  arg: z.string().min(1).max(128).optional(),
+  headSha: z.string().min(1).max(128),
+  intentKey: z.string().min(1).max(128),
+  status: ActionReceiptStatusSchema,
+  preActionCursor: z.string().min(1).max(64).optional(),
+  detail: z.string().min(1).max(512).optional(),
+});
+export type ActionReceipt = z.infer<typeof ActionReceiptSchema>;
+
 export const VerdictOutputSchema = z.object({
   verdict: VerdictSchema,
   exitCode: z.number().int().min(0).max(6),
@@ -180,6 +212,7 @@ export const VerdictOutputSchema = z.object({
   failureHints: z.array(FailureHintSchema).optional(),
   decidedBy: z.array(z.string().min(1).max(64)).max(32).optional(),
   clauses: z.array(ClauseResultSchema).max(32).optional(),
+  actionReceipts: z.array(ActionReceiptSchema).max(16).optional(),
 });
 
 export type VerdictOutput = z.infer<typeof VerdictOutputSchema>;

@@ -177,6 +177,22 @@
         managed by <code>wfg</code> that multiplexes concurrent local CLI waiters onto one outbound
         WebSocket per repository owner with make-before-break connection rotation.
       </p>
+
+      <h2 id="term-custom-command">Custom Command</h2>
+      <p>
+        A named, optionally parameterized <code>wfg</code> workflow stored in personal
+        (<code>commands.yaml</code>), repository (<code>.wfg.yaml</code>), or local override
+        (<code>.wfg.local.yaml</code>) YAML files and expanded with AST-token parameter substitution
+        rather than shell interpolation.
+      </p>
+
+      <h2 id="term-local-action">Local Action</h2>
+      <p>
+        A built-in sequential <code>then</code> stage (<code>label add</code>,
+        <code>request-review</code>, <code>enqueue</code>, or terminal <code>wake</code>) executed
+        locally by the CLI via <code>gh</code> with per-PR <code>headSha</code> pinning, explicit
+        <code>.wfg.yaml</code> digest trust gating, and a single-attempt intent journal.
+      </p>
     </main>
 
     <footer class="site-footer">
