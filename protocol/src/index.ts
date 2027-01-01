@@ -1,4 +1,8 @@
 export {
+  ClauseResultSchema,
+  type ClauseResult,
+  ClauseValueSchema,
+  type ClauseValue,
   EXIT_CODE,
   type ExitCode,
   FailureHintKindSchema,

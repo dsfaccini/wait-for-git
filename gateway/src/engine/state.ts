@@ -307,6 +307,7 @@ export interface RecordedEventEntry {
   readonly actor?: string;
   readonly appSlug?: string;
   readonly actorIsBot: boolean;
+  readonly label?: string;
   readonly marker?: string;
   readonly markers: readonly string[];
   readonly url?: string;
@@ -961,6 +962,7 @@ export function applyWebhookEvent(
     ...(record.event.actor !== undefined ? { actor: record.event.actor } : {}),
     ...(eventAppSlug !== undefined ? { appSlug: eventAppSlug } : {}),
     actorIsBot: record.event.actorIsBot,
+    ...(record.event.label !== undefined ? { label: record.event.label } : {}),
     ...(record.event.marker !== undefined ? { marker: record.event.marker } : {}),
     markers: [...extractMarkersFromRecord(record)],
     ...(record.event.url !== undefined ? { url: record.event.url } : {}),
@@ -2989,6 +2991,7 @@ const RecordedEventEntrySchema: z.ZodType<RecordedEventEntry> = z.object({
   actor: z.string().exactOptional(),
   appSlug: z.string().exactOptional(),
   actorIsBot: z.boolean(),
+  label: z.string().exactOptional(),
   marker: z.string().exactOptional(),
   markers: z.array(z.string()).readonly(),
   url: z.string().exactOptional(),

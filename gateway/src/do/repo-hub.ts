@@ -158,7 +158,11 @@ export interface RepoHubCoreOptions {
     repo: string,
     target: WaitTarget,
     nowMs: number,
-    context?: { readonly armedAtMs?: number },
+    context?: {
+      readonly armedAtMs?: number;
+      readonly compositeStateJson?: string;
+      readonly onCompositeStateChange?: (nextJson: string) => void;
+    },
   ) => PredicateEvaluation;
   readonly onInterestArmed?: (
     socketId: string,
@@ -393,7 +397,11 @@ export class RepoHubCore {
         repo: string,
         target: WaitTarget,
         nowMs: number,
-        context?: { readonly armedAtMs?: number },
+        context?: {
+          readonly armedAtMs?: number;
+          readonly compositeStateJson?: string;
+          readonly onCompositeStateChange?: (nextJson: string) => void;
+        },
       ) => PredicateEvaluation)
     | undefined;
   private readonly onInterestArmed:
@@ -1074,16 +1082,29 @@ export class RepoHubCore {
 
       if (this.evaluateWaitTarget !== undefined) {
         let evalCursorUpdated = lastCursor;
+        const armedRecordsById = new Map(
+          this.loadSocketInterestRecords(attachment.socketId).map((rec) => [
+            rec.interest.id,
+            rec,
+          ]),
+        );
         for (const interest of addedInterests) {
           if (interest.waitTarget === undefined) {
             continue;
           }
           const armedAtMs = armedAtById.get(interest.id);
+          const compositeStateJson = armedRecordsById.get(interest.id)?.compositeStateJson;
           const evaluation = this.evaluateWaitTarget(
             interest.repo,
             interest.waitTarget,
             nowMs,
-            armedAtMs !== undefined ? { armedAtMs } : undefined,
+            {
+              ...(armedAtMs !== undefined ? { armedAtMs } : {}),
+              ...(compositeStateJson !== undefined ? { compositeStateJson } : {}),
+              onCompositeStateChange: (nextJson) => {
+                this.updateCompositeState(attachment.socketId, interest.id, nextJson);
+              },
+            },
           );
           if (evaluation.status === "terminal") {
             this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1196,7 +1217,15 @@ export class RepoHubCore {
               interest.repo,
               interest.waitTarget,
               nowMs,
-              entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
+              {
+                ...(entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : {}),
+                ...(entry.compositeStateJson !== undefined
+                  ? { compositeStateJson: entry.compositeStateJson }
+                  : {}),
+                onCompositeStateChange: (nextJson) => {
+                  this.updateCompositeState(attachment.socketId, interest.id, nextJson);
+                },
+              },
             );
             if (evaluation.status === "terminal") {
               this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1613,7 +1642,15 @@ export class RepoHubCore {
             interest.repo,
             interest.waitTarget,
             nowMs,
-            entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
+            {
+              ...(entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : {}),
+              ...(entry.compositeStateJson !== undefined
+                ? { compositeStateJson: entry.compositeStateJson }
+                : {}),
+              onCompositeStateChange: (nextJson) => {
+                this.updateCompositeState(attachment.socketId, interest.id, nextJson);
+              },
+            },
           );
           if (evaluation.status === "terminal") {
             this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1685,7 +1722,15 @@ export class RepoHubCore {
           interest.repo,
           interest.waitTarget,
           nowMs,
-          entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
+          {
+            ...(entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : {}),
+            ...(entry.compositeStateJson !== undefined
+              ? { compositeStateJson: entry.compositeStateJson }
+              : {}),
+            onCompositeStateChange: (nextJson) => {
+              this.updateCompositeState(attachment.socketId, interest.id, nextJson);
+            },
+          },
         );
         if (evaluation.status === "terminal") {
           this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1882,14 +1927,31 @@ export class RepoHubCore {
     return recipients;
   }
 
+  private updateCompositeState(socketId: string, interestId: string, nextJson: string): void {
+    this.sql.exec(
+      "UPDATE repo_hub_socket_interests SET composite_state_json = ? WHERE socket_id = ? AND interest_id = ?",
+      nextJson,
+      socketId,
+      interestId,
+    );
+  }
+
   private loadSocketInterestRecords(
     socketId: string,
-  ): { readonly interest: Interest; readonly createdAtMs: number | undefined }[] {
+  ): {
+    readonly interest: Interest;
+    readonly createdAtMs: number | undefined;
+    readonly compositeStateJson: string | undefined;
+  }[] {
     const rows = this.sql.exec(
-      "SELECT interest_json, created_at_ms FROM repo_hub_socket_interests WHERE socket_id = ?",
+      "SELECT interest_json, created_at_ms, composite_state_json FROM repo_hub_socket_interests WHERE socket_id = ?",
       socketId,
     );
-    const records: { readonly interest: Interest; readonly createdAtMs: number | undefined }[] = [];
+    const records: {
+      readonly interest: Interest;
+      readonly createdAtMs: number | undefined;
+      readonly compositeStateJson: string | undefined;
+    }[] = [];
     for (const row of rows) {
       const raw = row["interest_json"];
       if (typeof raw !== "string") {
@@ -1904,7 +1966,9 @@ export class RepoHubCore {
         typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)
           ? rawCreatedAt
           : undefined;
-      records.push({ interest: parsed.data, createdAtMs });
+      const rawComposite = row["composite_state_json"];
+      const compositeStateJson = typeof rawComposite === "string" ? rawComposite : undefined;
+      records.push({ interest: parsed.data, createdAtMs, compositeStateJson });
     }
     return records;
   }
@@ -1921,12 +1985,15 @@ export class RepoHubCore {
   ): Map<string, number> {
     const existingRecords = this.loadSocketInterestRecords(socketId);
     const existingCreatedAtBySignature = new Map<string, number>();
+    const existingCompositeBySignature = new Map<string, string>();
     for (const record of existingRecords) {
-      if (record.createdAtMs === undefined) {
-        continue;
-      }
       const sig = `${record.interest.id}\0${record.interest.repo.toLowerCase()}\0${canonicalInterestJson(record.interest)}`;
-      existingCreatedAtBySignature.set(sig, record.createdAtMs);
+      if (record.createdAtMs !== undefined) {
+        existingCreatedAtBySignature.set(sig, record.createdAtMs);
+      }
+      if (record.compositeStateJson !== undefined) {
+        existingCompositeBySignature.set(sig, record.compositeStateJson);
+      }
     }
 
     const keepIds = new Set(
@@ -1946,14 +2013,26 @@ export class RepoHubCore {
     for (const interest of interests) {
       const sig = `${interest.id}\0${interest.repo.toLowerCase()}\0${canonicalInterestJson(interest)}`;
       const createdAtMs = existingCreatedAtBySignature.get(sig) ?? nowMs;
+      let compositeStateJson = existingCompositeBySignature.get(sig) ?? null;
+      if (compositeStateJson === null && interest.waitTarget?.kind === "composite") {
+        compositeStateJson = JSON.stringify({
+          version: 1,
+          armedAtMs: createdAtMs,
+          armedSeq: interest.waitTarget.sinceSeq ?? this.ringBuffer.getLatestSeq(),
+          sequences: {},
+          holdTrueSinceMs: {},
+          deadlineArmedAtMs: {},
+        });
+      }
       armedAtById.set(interest.id, createdAtMs);
       this.sql.exec(
-        "INSERT INTO repo_hub_socket_interests (socket_id, principal_id, interest_id, interest_json, created_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET principal_id = excluded.principal_id, interest_json = excluded.interest_json, created_at_ms = excluded.created_at_ms",
+        "INSERT INTO repo_hub_socket_interests (socket_id, principal_id, interest_id, interest_json, created_at_ms, composite_state_json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET principal_id = excluded.principal_id, interest_json = excluded.interest_json, created_at_ms = excluded.created_at_ms, composite_state_json = excluded.composite_state_json",
         socketId,
         principalId,
         interest.id,
         JSON.stringify(interest),
         createdAtMs,
+        compositeStateJson,
       );
     }
     return armedAtById;

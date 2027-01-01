@@ -282,10 +282,15 @@ export class EventRingBuffer {
       "CREATE INDEX IF NOT EXISTS idx_repo_hub_events_repo_seq ON repo_hub_events (repo, seq DESC)",
     );
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS repo_hub_socket_interests (socket_id TEXT NOT NULL, principal_id TEXT NOT NULL, interest_id TEXT NOT NULL, interest_json TEXT NOT NULL, created_at_ms INTEGER, PRIMARY KEY (socket_id, interest_id))",
+      "CREATE TABLE IF NOT EXISTS repo_hub_socket_interests (socket_id TEXT NOT NULL, principal_id TEXT NOT NULL, interest_id TEXT NOT NULL, interest_json TEXT NOT NULL, created_at_ms INTEGER, composite_state_json TEXT, PRIMARY KEY (socket_id, interest_id))",
     );
     try {
       this.sql.exec("ALTER TABLE repo_hub_socket_interests ADD COLUMN created_at_ms INTEGER");
+    } catch {
+      // Column already exists on migrated Durable Objects.
+    }
+    try {
+      this.sql.exec("ALTER TABLE repo_hub_socket_interests ADD COLUMN composite_state_json TEXT");
     } catch {
       // Column already exists on migrated Durable Objects.
     }
@@ -491,6 +496,7 @@ interface SocketInterestRow {
   readonly interestId: string;
   readonly interestJson: string;
   readonly createdAtMs: number | null;
+  readonly compositeStateJson: string | null;
 }
 
 interface PendingDigestRow {
@@ -759,6 +765,30 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
 
     if (
       normalized ===
+      "INSERT INTO REPO_HUB_SOCKET_INTERESTS (SOCKET_ID, PRINCIPAL_ID, INTEREST_ID, INTEREST_JSON, CREATED_AT_MS, COMPOSITE_STATE_JSON) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(SOCKET_ID, INTEREST_ID) DO UPDATE SET PRINCIPAL_ID = EXCLUDED.PRINCIPAL_ID, INTEREST_JSON = EXCLUDED.INTEREST_JSON, CREATED_AT_MS = EXCLUDED.CREATED_AT_MS, COMPOSITE_STATE_JSON = EXCLUDED.COMPOSITE_STATE_JSON"
+    ) {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      const principalId = expectStringParam(bindings[1], "principal_id");
+      const interestId = expectStringParam(bindings[2], "interest_id");
+      const interestJson = expectStringParam(bindings[3], "interest_json");
+      const rawCreatedAt = bindings[4];
+      const createdAtMs =
+        typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt) ? rawCreatedAt : null;
+      const rawComposite = bindings[5];
+      const compositeStateJson = typeof rawComposite === "string" ? rawComposite : null;
+      this.socketInterests.set(`${socketId}\0${interestId}`, {
+        socketId,
+        principalId,
+        interestId,
+        interestJson,
+        createdAtMs,
+        compositeStateJson,
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
       "INSERT INTO REPO_HUB_SOCKET_INTERESTS (SOCKET_ID, PRINCIPAL_ID, INTEREST_ID, INTEREST_JSON, CREATED_AT_MS) VALUES (?, ?, ?, ?, ?) ON CONFLICT(SOCKET_ID, INTEREST_ID) DO UPDATE SET PRINCIPAL_ID = EXCLUDED.PRINCIPAL_ID, INTEREST_JSON = EXCLUDED.INTEREST_JSON, CREATED_AT_MS = EXCLUDED.CREATED_AT_MS"
     ) {
       const socketId = expectStringParam(bindings[0], "socket_id");
@@ -774,6 +804,7 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
         interestId,
         interestJson,
         createdAtMs,
+        compositeStateJson: null,
       });
       return [];
     }
@@ -792,8 +823,42 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
         interestId,
         interestJson,
         createdAtMs: null,
+        compositeStateJson: null,
       });
       return [];
+    }
+
+    if (
+      normalized ===
+      "UPDATE REPO_HUB_SOCKET_INTERESTS SET COMPOSITE_STATE_JSON = ? WHERE SOCKET_ID = ? AND INTEREST_ID = ?"
+    ) {
+      const rawComposite = bindings[0];
+      const compositeStateJson = typeof rawComposite === "string" ? rawComposite : null;
+      const socketId = expectStringParam(bindings[1], "socket_id");
+      const interestId = expectStringParam(bindings[2], "interest_id");
+      const key = `${socketId}\0${interestId}`;
+      const existing = this.socketInterests.get(key);
+      if (existing !== undefined) {
+        this.socketInterests.set(key, {
+          ...existing,
+          compositeStateJson,
+        });
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT INTEREST_JSON, CREATED_AT_MS, COMPOSITE_STATE_JSON FROM REPO_HUB_SOCKET_INTERESTS WHERE SOCKET_ID = ?"
+    ) {
+      const socketId = expectStringParam(bindings[0], "socket_id");
+      return Array.from(this.socketInterests.values())
+        .filter((row) => row.socketId === socketId)
+        .map((row) => ({
+          interest_json: row.interestJson,
+          created_at_ms: row.createdAtMs,
+          composite_state_json: row.compositeStateJson,
+        }));
     }
 
     if (

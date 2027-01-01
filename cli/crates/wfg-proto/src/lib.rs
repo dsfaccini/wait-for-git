@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod eval;
+pub mod expr;
 pub mod parse;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
@@ -344,6 +345,10 @@ pub struct VerdictOutput {
     pub next_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_hints: Vec<FailureHint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<expr::ClauseResult>,
 }
 
 impl WfgEvent {
@@ -438,6 +443,8 @@ impl VerdictOutput {
             url: None,
             next_hint: None,
             failure_hints: Vec::new(),
+            decided_by: Vec::new(),
+            clauses: Vec::new(),
         }
     }
 
@@ -454,6 +461,9 @@ impl VerdictOutput {
         }
         if let Some(cursor) = &self.cursor {
             parts.push(format!("cursor={cursor}"));
+        }
+        if !self.decided_by.is_empty() {
+            parts.push(format!("decidedBy={}", self.decided_by.join(",")));
         }
         if !self.failing_checks.is_empty() {
             parts.push(format!("failing={}", self.failing_checks.join(",")));
@@ -573,6 +583,7 @@ pub enum WaitTarget {
     Release,
     Deploy,
     Event,
+    Composite,
 }
 
 impl Default for WaitTarget {
@@ -628,6 +639,8 @@ pub struct WaitSpec {
     pub cancel_grace_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quiet: Vec<QuietReq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<Box<expr::CompositeTarget>>,
 }
 
 impl Default for WaitSpec {
@@ -662,6 +675,7 @@ impl Default for WaitSpec {
             event_key: None,
             cancel_grace_secs: 90,
             quiet: Vec::new(),
+            composite: None,
         }
     }
 }
@@ -711,6 +725,11 @@ impl WaitSpec {
                 Some(k) => format!("event:{k}"),
                 None => "event".to_owned(),
             },
+            WaitTarget::Composite => self
+                .composite
+                .as_ref()
+                .and_then(|c| c.label.clone())
+                .unwrap_or_else(|| "composite".to_owned()),
         }
     }
 }
@@ -1072,6 +1091,21 @@ pub enum WireWaitTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         since_seq: Option<u64>,
     },
+    #[serde(rename_all = "camelCase")]
+    Composite {
+        version: u8,
+        expr: expr::CompositeExpr,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follow_head: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        default_pr_number: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 impl WireWaitTarget {
@@ -1203,6 +1237,22 @@ impl WireWaitTarget {
                     check_pos(*n, "prNumber")?;
                 }
                 Ok(())
+            }
+            Self::Composite {
+                version,
+                expr,
+                default_pr_number,
+                ..
+            } => {
+                if *version != 1 {
+                    return Err(ProtoError::InvalidFrame(format!(
+                        "unsupported composite version {version} (expected 1)"
+                    )));
+                }
+                if let Some(n) = default_pr_number {
+                    check_pos(*n, "defaultPrNumber")?;
+                }
+                expr::validate_composite_expr(expr)
             }
         }
     }
@@ -1681,6 +1731,8 @@ mod tests {
             url: Some("https://github.com/owner/repo/pull/42".to_owned()),
             next_hint: None,
             failure_hints: Vec::new(),
+            decided_by: Vec::new(),
+            clauses: Vec::new(),
         };
         let encoded = serde_json::to_value(&out).expect("serialize VerdictOutput");
         assert_eq!(encoded["verdict"], "READY");

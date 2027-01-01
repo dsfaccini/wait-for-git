@@ -21,7 +21,7 @@ import {
   mergeRepoSnapshot,
   type RepoState,
 } from "./engine/index.js";
-import { RepoHubDO, type Env, type RepoHubContextLike } from "./index.js";
+import { RepoHubDO, extractSnapshotHints, type Env, type RepoHubContextLike } from "./index.js";
 import { normalizeGitHubWebhook } from "./webhooks/index.js";
 
 const SHA_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1757,5 +1757,33 @@ describe("GitHub App installation auth and snapshot seeding", () => {
     // Retry alarm must remain scheduled instead of dropping waitTargetCheckAtMs.
     const nextAlarm = await harness.getAlarm();
     expect(nextAlarm).toBe(now + 5_000);
+  });
+
+  it("extracts all referenced PR numbers and headShas from composite targets", () => {
+    const hints = extractSnapshotHints({
+      kind: "composite",
+      version: 1,
+      headSha: SHA_A,
+      expr: {
+        op: "allOf",
+        children: [
+          {
+            op: "leaf",
+            id: "pr10_merged",
+            prNumber: 10,
+            headSha: SHA_B,
+            spec: { predicate: "merged" },
+          },
+          {
+            op: "leaf",
+            id: "pr11_mergeable",
+            prNumber: 11,
+            spec: { predicate: "mergeable" },
+          },
+        ],
+      },
+    });
+    expect(hints.prNumbers).toEqual([10, 11]);
+    expect(hints.headShas).toEqual([SHA_A, SHA_B]);
   });
 });

@@ -34,6 +34,8 @@ import {
 import {
   DEFAULT_MAX_EVENTS,
   applyWebhookEvent,
+  collectCompositeHeadShas,
+  collectCompositePrNumbers,
   compactRepoStateForStorage,
   createRepoState,
   dictGet,
@@ -198,6 +200,11 @@ export function extractSnapshotHints(target: WaitTarget): SnapshotTargetHints {
       };
     case "release":
       return {};
+    case "composite":
+      return {
+        prNumbers: collectCompositePrNumbers(target.expr),
+        headShas: collectCompositeHeadShas(target),
+      };
   }
 }
 
@@ -314,6 +321,16 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
     }
     case "release":
       return false;
+    case "composite": {
+      const prNumbers = collectCompositePrNumbers(target.expr);
+      for (const prNumber of prNumbers) {
+        const pr = dictGet(state.pullRequests, String(prNumber));
+        if (pr === undefined || pr.isPlaceholder === true || pr.headSha.length === 0) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 }
 

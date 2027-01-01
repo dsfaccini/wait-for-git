@@ -79,6 +79,8 @@ fn verdict_from_event(
         url: event.url.clone(),
         next_hint: None,
         failure_hints: Vec::new(),
+        decided_by: Vec::new(),
+        clauses: Vec::new(),
     }
 }
 
@@ -176,6 +178,7 @@ pub fn evaluate_wait_event(spec: &WaitSpec, event: &WfgEvent) -> Option<VerdictO
                 None
             }
         }
+        WaitTarget::Composite => None,
     }
 }
 

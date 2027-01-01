@@ -2758,33 +2758,53 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
                 since_seq,
             })
         }
+        WaitTarget::Composite => {
+            let composite = spec.composite.as_deref()?;
+            Some(WireWaitTarget::Composite {
+                version: composite.version,
+                expr: composite.expr.clone(),
+                head_sha: composite.head_sha.clone(),
+                follow_head: composite.follow_head,
+                default_pr_number: composite.default_pr_number,
+                since_seq: composite.since_seq.or(since_seq),
+                label: composite.label.clone(),
+            })
+        }
     }
 }
 
 fn build_wire_interest(w: &WaiterState) -> WireInterest {
     match &w.subscription {
-        SubscriptionSpec::Wait(spec) => WireInterest {
-            id: w.id.clone(),
-            repo: spec.repo.clone(),
-            pr_numbers: if spec.pr_numbers.is_empty() {
+        SubscriptionSpec::Wait(spec) => {
+            let pr_numbers = if let Some(composite) = spec.composite.as_deref()
+                && spec.target == WaitTarget::Composite
+            {
+                let prs = composite.referenced_prs();
+                if prs.is_empty() { None } else { Some(prs) }
+            } else if spec.pr_numbers.is_empty() {
                 None
             } else {
                 Some(spec.pr_numbers.clone())
-            },
-            run_ids: spec.run_id.map(|id| vec![id]),
-            events: None,
-            since: w.current_cursor(),
-            mode: "realtime".to_owned(),
-            window: "5m".to_owned(),
-            quiet_hours: None,
-            urgent_on: Vec::new(),
-            urgent_bypass_quiet_hours: true,
-            ignore_self: None,
-            ignore_bots: false,
-            ignore_bot_patterns: Vec::new(),
-            max_wakes_per_hour: 12,
-            wait_target: build_wire_wait_target(spec),
-        },
+            };
+            WireInterest {
+                id: w.id.clone(),
+                repo: spec.repo.clone(),
+                pr_numbers,
+                run_ids: spec.run_id.map(|id| vec![id]),
+                events: None,
+                since: w.current_cursor(),
+                mode: "realtime".to_owned(),
+                window: "5m".to_owned(),
+                quiet_hours: None,
+                urgent_on: Vec::new(),
+                urgent_bypass_quiet_hours: true,
+                ignore_self: None,
+                ignore_bots: false,
+                ignore_bot_patterns: Vec::new(),
+                max_wakes_per_hour: 12,
+                wait_target: build_wire_wait_target(spec),
+            }
+        }
         SubscriptionSpec::Watch(spec) => WireInterest {
             id: w.id.clone(),
             repo: spec.repo.clone(),
