@@ -633,7 +633,7 @@ describe("@wfg/site verification", () => {
     const exitCodes = parseProtocolExitCodes(protocolSource);
     const verdicts = parseProtocolVerdicts(protocolSource);
     expect(exitCodes.length).toBe(7);
-    expect(verdicts.length).toBe(22);
+    expect(verdicts.length).toBe(23);
 
     for (const targetFile of ["index.html", "docs/cli/index.html", "docs/cli.md"]) {
       const content = readPublic(targetFile);
@@ -1312,7 +1312,7 @@ describe("@wfg/site verification", () => {
   it("keeps docs/glossary HTML and Markdown in exact H2 and fragment parity with root GLOSSARY.md", () => {
     const rootGlossary = readFileSync(join(REPO_ROOT, "GLOSSARY.md"), "utf8");
     const rootTerms = extractMarkdownH2Headings(rootGlossary);
-    expect(rootTerms.length).toBe(13);
+    expect(rootTerms.length).toBe(15);
 
     const glossaryMd = readPublic("docs/glossary.md");
     const glossaryHtml = readPublic("docs/glossary/index.html");

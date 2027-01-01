@@ -23,14 +23,25 @@ use wfg_proto::{
 };
 use zeroize::Zeroizing;
 
+mod actions;
+mod commands_registry;
 mod config;
 mod docs;
 mod setup;
 
+use actions::{
+    ExecutionOptions, GhCommandRunner, PrStateSnapshot, WaitAndStateBackend, build_dry_run_preview,
+    check_repo_trust, execute_plan, revoke_repo_trust, trust_repo,
+};
+use commands_registry::{
+    CommandRegistry, CommandScope, ExpandedPlan, expand_command, expand_expression, load_registry,
+    register_command, unregister_command, validate_registry,
+};
 use config::{
     Credentials, DEFAULT_GATEWAY_URL, HostPaths, SkillState, check_config_permissions,
-    check_skill_drift, detect_repo_from_git, detect_scro, install_skill_files,
-    load_credentials_file, load_runtime_credentials, save_credentials_file, uninstall_files,
+    check_skill_drift, detect_git_root, detect_repo_from_git, detect_repo_from_git_in, detect_scro,
+    install_skill_files, load_credentials_file, load_runtime_credentials, save_credentials_file,
+    uninstall_files,
 };
 use docs::{find_topic, format_topic_index};
 use setup::{
@@ -54,6 +65,22 @@ enum Command {
     Pr(PrArgs),
     /// Wait on a reactive composite expression across one or more pull requests.
     Expr(ExprArgs),
+    /// Expand and execute a custom command or chained workflow (supporting local actions).
+    Chain(ChainArgs),
+    /// Register or update a custom command in personal, repo (.wfg.yaml), or local (.wfg.local.yaml) scope.
+    Register(RegisterArgs),
+    /// Remove a custom command from personal, repo (.wfg.yaml), or local (.wfg.local.yaml) scope.
+    Unregister(UnregisterArgs),
+    /// List registered custom commands across personal, repo, and local scopes.
+    Commands(CommandsArgs),
+    /// Show the definition, scope, parameters, and trust status of a custom command.
+    Describe(DescribeArgs),
+    /// Expand a custom command into its frozen plan stages without executing.
+    Expand(ExpandArgs),
+    /// Validate all loaded custom command definitions across every scope offline.
+    Validate(ValidateArgs),
+    /// Trust or revoke the current repository's .wfg.yaml digest for mutating local actions.
+    Trust(TrustArgs),
     /// Parse and validate a composite expression offline without contacting the Gateway.
     Check(CheckArgs),
     /// Inspect cached repository or pull request state and current blockers without waiting.
@@ -154,6 +181,162 @@ struct ExprArgs {
     common: CommonWaitFlags,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    Personal,
+    Repo,
+    Local,
+}
+
+impl From<ScopeArg> for CommandScope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::Personal => Self::Personal,
+            ScopeArg::Repo => Self::Repo,
+            ScopeArg::Local => Self::Local,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RegisterArgs {
+    /// Custom command name (lowercase ASCII `[a-z][a-z0-9_-]*`).
+    name: String,
+    /// Expression or chained command body.
+    expression: String,
+    /// Scope to write to (`personal`, `repo`, or `local`). Defaults to `repo` inside a git checkout.
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
+    /// Declare a positional parameter name (repeatable, referenced as `$name`).
+    #[arg(long = "param")]
+    params: Vec<String>,
+    /// Optional human-readable description.
+    #[arg(long)]
+    description: Option<String>,
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct UnregisterArgs {
+    /// Custom command name to remove.
+    name: String,
+    /// Scope to remove from (`personal`, `repo`, or `local`). Defaults to `repo` inside a git checkout.
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CommandsArgs {
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Repository slug override for trust status lookup.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DescribeArgs {
+    /// Custom command name to inspect.
+    name: String,
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Repository slug override for trust status lookup.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExpandArgs {
+    /// Custom command name to expand.
+    name: String,
+    /// Positional parameter values for the command.
+    #[arg(value_name = "ARG")]
+    args: Vec<String>,
+    /// Default pull request number for clauses and actions.
+    #[arg(long)]
+    pr: Option<u64>,
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Repository slug override for trust status lookup.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ValidateArgs {
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TrustArgs {
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    /// Repository slug override (`owner/repo`).
+    #[arg(long)]
+    repo: Option<String>,
+    /// Revoke trust for the repository's `.wfg.yaml`.
+    #[arg(long)]
+    revoke: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ChainArgs {
+    /// Expression, custom command, or chained workflow containing `then` stages.
+    expression: String,
+    /// Default pull request number for clauses and actions without an explicit `pr <n>` prefix.
+    #[arg(long)]
+    pr: Option<u64>,
+    /// Pin execution to a specific commit SHA (returns exit 5 SUPERSEDED on new push or drift).
+    #[arg(long)]
+    head: Option<String>,
+    /// Follow newly pushed head commits (rejected with exit 2 for mutating chains).
+    #[arg(long)]
+    follow_head: bool,
+    /// Ignore occurrence events at or before the specified Sequence Cursor (`seq_<n>`).
+    #[arg(long)]
+    since: Option<String>,
+    /// Preview expanded stages, plan digest, trust state, and permissions without mutating or connecting.
+    #[arg(long)]
+    dry_run: bool,
+    /// Repository root directory override.
+    #[arg(long)]
+    repo_root: Option<String>,
+    #[command(flatten)]
+    common: CommonWaitFlags,
+}
+
 #[derive(Debug, Args)]
 struct CheckArgs {
     /// Reactive composite expression to parse and validate offline.
@@ -244,6 +427,12 @@ struct PrArgs {
     /// Require silence on a stream (`<stream>=<duration>`, e.g. `review=2m`, repeatable).
     #[arg(long)]
     quiet: Vec<String>,
+    /// Preview expanded custom command or chain stages without mutating or connecting.
+    #[arg(long)]
+    dry_run: bool,
+    /// Repository root directory override for `.wfg.yaml` and `.wfg.local.yaml`.
+    #[arg(long)]
+    repo_root: Option<String>,
     #[command(flatten)]
     common: CommonWaitFlags,
 }
@@ -521,6 +710,8 @@ fn build_explain_args_from_pr(args: &PrArgs) -> Result<ExplainArgs, String> {
         || !args.removed.is_empty()
         || !args.await_check.is_empty()
         || matches!(args.until, UntilArg::Complete)
+        || args.dry_run
+        || args.repo_root.is_some()
         || args.common.no_mux
         || args.common.progress
     {
@@ -748,7 +939,7 @@ fn should_parse_pr_second_as_expr(raw: &str) -> bool {
         || raw.contains('(')
         || matches!(
             raw.to_ascii_lowercase().as_str(),
-            "draft" | "mergeable" | "merged"
+            "draft" | "mergeable" | "merged" | "enqueue" | "wake"
         )
 }
 
@@ -2011,6 +2202,14 @@ fn run_mux(args: MuxArgs, paths: &HostPaths) -> ProcessExitCode {
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "pr",
     "expr",
+    "chain",
+    "register",
+    "unregister",
+    "commands",
+    "describe",
+    "expand",
+    "validate",
+    "trust",
     "check",
     "explain",
     "run",
@@ -2041,6 +2240,791 @@ fn preprocess_argv(mut argv: Vec<String>) -> Vec<String> {
         }
     }
     argv
+}
+
+struct LiveWaitBackend<'a> {
+    paths: &'a HostPaths,
+    no_mux: bool,
+    progress: bool,
+}
+
+impl WaitAndStateBackend for LiveWaitBackend<'_> {
+    fn fetch_pr_state(&self, repo: &str, pr: u64) -> Result<Option<PrStateSnapshot>, String> {
+        let (api_key, gateway_url) = load_runtime_credentials(self.paths)?;
+        let url = build_explain_url(&gateway_url, repo, Some(pr), None, &[], None);
+        let body = http_get_json::<serde_json::Value>(
+            &url,
+            Some(api_key.as_str()),
+            Duration::from_secs(15),
+        )
+        .map_err(|e| e.to_string())?;
+        let cursor = body
+            .get("cursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let head_sha = body
+            .get("pr")
+            .and_then(|p| p.get("headSha"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(Some(PrStateSnapshot { head_sha, cursor }))
+    }
+
+    fn run_wait(&self, spec: WaitSpec, since: Option<String>) -> VerdictOutput {
+        let repo = spec.repo.clone();
+        let target = spec.target_label();
+        let (api_key, gateway_url) = match load_runtime_credentials(self.paths) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return VerdictOutput::simple(Verdict::Unavailable, repo, target, Some(msg));
+            }
+        };
+        if self.progress {
+            eprintln!("wfg: waiting on {repo} ({target}) via {gateway_url}");
+        }
+        let connector =
+            match GatewayConnector::new(&gateway_url, api_key.as_str(), Duration::from_secs(10)) {
+                Ok(c) => Arc::new(c),
+                Err(err) => {
+                    return VerdictOutput::simple(
+                        Verdict::Unavailable,
+                        repo,
+                        target,
+                        Some(err.to_string()),
+                    );
+                }
+            };
+        let sock = default_socket_path();
+        let result: std::cell::RefCell<Option<VerdictOutput>> = std::cell::RefCell::new(None);
+        let exit_opt = subscribe_with_fallback_streaming(
+            &sock,
+            SubscriptionSpec::Wait(Box::new(spec)),
+            since,
+            self.no_mux,
+            connector,
+            MuxConfig::default(),
+            |resp| match resp {
+                MuxResponse::Verdict(v) => {
+                    *result.borrow_mut() = Some(*v);
+                }
+                MuxResponse::Error { code, message } => {
+                    let clamped = code.min(6);
+                    let mut out = VerdictOutput::simple(
+                        verdict_for_error_code(clamped),
+                        &repo,
+                        &target,
+                        Some(message),
+                    );
+                    out.exit_code = clamped;
+                    *result.borrow_mut() = Some(out);
+                }
+                MuxResponse::ShuttingDown => {
+                    *result.borrow_mut() = Some(VerdictOutput::simple(
+                        Verdict::Unavailable,
+                        &repo,
+                        &target,
+                        Some("local multiplexer shutting down".to_owned()),
+                    ));
+                }
+                _ => {}
+            },
+        );
+        result.into_inner().unwrap_or_else(|| {
+            let code = exit_opt.unwrap_or(ExitCode::Unavailable);
+            let mut out =
+                VerdictOutput::simple(verdict_for_error_code(code.as_u8()), repo, target, None);
+            out.exit_code = code.as_u8();
+            out
+        })
+    }
+}
+
+fn resolve_repo_root(explicit: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(raw) = explicit {
+        let p = Path::new(raw);
+        let canon = fs::canonicalize(p).map_err(|e| format!("invalid --repo-root '{raw}': {e}"))?;
+        if !canon.is_dir() {
+            return Err(format!("--repo-root '{raw}' is not a directory"));
+        }
+        return Ok(Some(canon));
+    }
+    Ok(detect_git_root(None))
+}
+
+fn resolve_scope(explicit: Option<ScopeArg>, repo_root: Option<&Path>) -> CommandScope {
+    match explicit {
+        Some(s) => s.into(),
+        None if repo_root.is_some() => CommandScope::Repo,
+        None => CommandScope::Personal,
+    }
+}
+
+fn resolve_trust_label(
+    paths: &HostPaths,
+    repo_root: Option<&Path>,
+    repo_override: Option<&str>,
+    yaml_sha256: Option<&str>,
+) -> String {
+    let (Some(root), Some(sha)) = (repo_root, yaml_sha256) else {
+        return "untrusted_missing".to_owned();
+    };
+    let repo = match repo_override {
+        Some(r) => validate_repo_slug(r).ok(),
+        None => detect_repo_from_git_in(Some(root)).ok(),
+    };
+    let Some(repo) = repo else {
+        return "unknown_repo".to_owned();
+    };
+    match check_repo_trust(paths, root, &repo, sha) {
+        Ok(s) => s.as_label().to_owned(),
+        Err(_) => "trust_store_error".to_owned(),
+    }
+}
+
+fn run_register(args: RegisterArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "register", msg, args.json),
+    };
+    let scope = resolve_scope(args.scope, repo_root.as_deref());
+    let written = match register_command(
+        paths,
+        repo_root.as_deref(),
+        scope,
+        &args.name,
+        args.params.clone(),
+        args.description.clone(),
+        &args.expression,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return emit_usage_error("", "register", msg, args.json),
+    };
+
+    if args.json {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "name": args.name,
+            "scope": scope.as_str(),
+            "path": written.display().to_string(),
+            "params": args.params,
+        });
+        println!("{payload}");
+    } else {
+        println!(
+            "REGISTERED {} scope={} path={}",
+            args.name,
+            scope.as_str(),
+            written.display()
+        );
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+fn run_unregister(args: UnregisterArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "unregister", msg, args.json),
+    };
+    let scope = match args.scope {
+        Some(s) => s.into(),
+        None => match load_registry(paths, repo_root.as_deref()) {
+            Ok(reg) => match reg.commands.get(&args.name) {
+                Some(cmd) => cmd.scope,
+                None => {
+                    return emit_usage_error(
+                        "",
+                        "unregister",
+                        format!("command '{}' not found in any scope", args.name),
+                        args.json,
+                    );
+                }
+            },
+            Err(msg) => return emit_usage_error("", "unregister", msg, args.json),
+        },
+    };
+    let (path, removed) = match unregister_command(paths, repo_root.as_deref(), scope, &args.name) {
+        Ok(res) => res,
+        Err(msg) => return emit_usage_error("", "unregister", msg, args.json),
+    };
+    if !removed {
+        return emit_usage_error(
+            "",
+            "unregister",
+            format!(
+                "command '{}' not found in {} scope",
+                args.name,
+                scope.as_str()
+            ),
+            args.json,
+        );
+    }
+    if args.json {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "name": args.name,
+            "scope": scope.as_str(),
+            "path": path.display().to_string(),
+            "removed": true,
+        });
+        println!("{payload}");
+    } else {
+        println!(
+            "UNREGISTERED {} scope={} path={}",
+            args.name,
+            scope.as_str(),
+            path.display()
+        );
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+fn run_commands(args: CommandsArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "commands", msg, args.json),
+    };
+    let registry = match load_registry(paths, repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "commands", msg, args.json),
+    };
+    let repo_trust = if registry.repo_yaml_sha256.is_some() {
+        resolve_trust_label(
+            paths,
+            registry.repo_root.as_deref(),
+            args.repo.as_deref(),
+            registry.repo_yaml_sha256.as_deref(),
+        )
+    } else {
+        "none".to_owned()
+    };
+
+    if args.json {
+        let items: Vec<serde_json::Value> = registry
+            .commands
+            .values()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "scope": c.scope.as_str(),
+                    "sourcePath": c.source_path.display().to_string(),
+                    "params": c.params,
+                    "description": c.description,
+                    "run": c.run,
+                    "trustState": if c.scope == CommandScope::Repo {
+                        repo_trust.as_str()
+                    } else {
+                        "not_required"
+                    },
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "commands": items,
+            "repoTrust": repo_trust,
+            "repoYamlSha256": registry.repo_yaml_sha256,
+        });
+        println!("{payload}");
+    } else if registry.commands.is_empty() {
+        println!("No custom commands registered.");
+    } else {
+        for c in registry.commands.values() {
+            let params = if c.params.is_empty() {
+                String::new()
+            } else {
+                format!(" <{}>", c.params.join("> <"))
+            };
+            let desc = c
+                .description
+                .as_deref()
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            let trust = if c.scope == CommandScope::Repo {
+                format!(" trust={repo_trust}")
+            } else {
+                String::new()
+            };
+            println!("{}{params} [{}]{trust}{desc}", c.name, c.scope.as_str());
+        }
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+fn run_describe(args: DescribeArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "describe", msg, args.json),
+    };
+    let registry = match load_registry(paths, repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "describe", msg, args.json),
+    };
+    let Some(cmd) = registry.commands.get(&args.name) else {
+        return emit_usage_error(
+            "",
+            "describe",
+            format!("unknown command '{}'", args.name),
+            args.json,
+        );
+    };
+    let trust_state = if cmd.scope == CommandScope::Repo {
+        resolve_trust_label(
+            paths,
+            registry.repo_root.as_deref(),
+            args.repo.as_deref(),
+            registry.repo_yaml_sha256.as_deref(),
+        )
+    } else {
+        "not_required".to_owned()
+    };
+
+    if args.json {
+        let payload = serde_json::json!({
+            "name": cmd.name,
+            "scope": cmd.scope.as_str(),
+            "sourcePath": cmd.source_path.display().to_string(),
+            "params": cmd.params,
+            "description": cmd.description,
+            "run": cmd.run,
+            "trustState": trust_state,
+            "repoYamlSha256": if cmd.scope == CommandScope::Repo {
+                registry.repo_yaml_sha256
+            } else {
+                None
+            },
+        });
+        println!("{payload}");
+    } else {
+        println!("{} [{}] trust={trust_state}", cmd.name, cmd.scope.as_str());
+        println!("  source: {}", cmd.source_path.display());
+        if !cmd.params.is_empty() {
+            println!("  params: {}", cmd.params.join(", "));
+        }
+        if let Some(d) = &cmd.description {
+            println!("  description: {d}");
+        }
+        println!("  run: {}", cmd.run);
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+fn run_expand(args: ExpandArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "expand", msg, args.json),
+    };
+    let registry = match load_registry(paths, repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error("", "expand", msg, args.json),
+    };
+    let plan = match expand_command(&registry, &args.name, &args.args, args.pr) {
+        Ok(p) => p,
+        Err(msg) => return emit_usage_error("", "expand", msg, args.json),
+    };
+    let trust_state = if plan.uses_repo_scope {
+        resolve_trust_label(
+            paths,
+            registry.repo_root.as_deref(),
+            args.repo.as_deref(),
+            registry.repo_yaml_sha256.as_deref(),
+        )
+    } else {
+        "not_required".to_owned()
+    };
+    let perms = plan.required_permissions();
+
+    if args.json {
+        let payload = serde_json::json!({
+            "command": args.name,
+            "planDigest": plan.plan_digest,
+            "hasMutations": plan.has_mutations,
+            "usesRepoScope": plan.uses_repo_scope,
+            "trustState": trust_state,
+            "requiredPermissions": perms,
+            "referencedCommands": plan.referenced_commands,
+            "referencedPrs": plan.referenced_prs,
+            "stages": plan.stages,
+        });
+        println!("{payload}");
+    } else {
+        println!(
+            "EXPAND {} stages={} mutations={} repoScope={} trust={} digest={}",
+            args.name,
+            plan.stages.len(),
+            plan.has_mutations,
+            plan.uses_repo_scope,
+            trust_state,
+            &plan.plan_digest[..12.min(plan.plan_digest.len())]
+        );
+        if !perms.is_empty() {
+            println!("  permissions: {}", perms.join(", "));
+        }
+        for stage in &plan.stages {
+            match stage {
+                commands_registry::PlanStage::Wait {
+                    stage_index,
+                    canonical,
+                    ..
+                } => println!("  [{stage_index}] wait: {canonical}"),
+                commands_registry::PlanStage::Action {
+                    stage_index,
+                    pr_number,
+                    action,
+                } => {
+                    let arg = action
+                        .arg_str()
+                        .map(|a| format!(" {a}"))
+                        .unwrap_or_default();
+                    let pr_label = pr_number.map_or_else(String::new, |n| format!(" pr#{n}"));
+                    println!(
+                        "  [{stage_index}] action{pr_label}: {}{arg}",
+                        action.kind_str()
+                    );
+                }
+            }
+        }
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+fn run_validate(args: ValidateArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => {
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "checked": 0,
+                    "errors": [{ "name": "", "scope": "", "error": msg }],
+                });
+                println!("{payload}");
+                return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+            }
+            return emit_usage_error("", "validate", msg, false);
+        }
+    };
+    let registry = match load_registry(paths, repo_root.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => {
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "checked": 0,
+                    "errors": [{ "name": "", "scope": "", "error": msg }],
+                });
+                println!("{payload}");
+                return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+            }
+            return emit_usage_error("", "validate", msg, false);
+        }
+    };
+    let errors = validate_registry(&registry);
+    let ok = errors.is_empty();
+    if args.json {
+        let err_json: Vec<serde_json::Value> = errors
+            .iter()
+            .map(|(name, scope, msg)| {
+                serde_json::json!({
+                    "name": name,
+                    "scope": scope.as_str(),
+                    "error": msg,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "ok": ok,
+            "checked": registry.all_entries.len(),
+            "errors": err_json,
+        });
+        println!("{payload}");
+    } else if ok {
+        println!("VALIDATE_OK checked={}", registry.all_entries.len());
+    } else {
+        for (name, scope, msg) in &errors {
+            eprintln!("error: {name} [{}]: {msg}", scope.as_str());
+        }
+    }
+    if ok {
+        ProcessExitCode::from(ExitCode::Match.as_u8())
+    } else {
+        ProcessExitCode::from(ExitCode::UsageError.as_u8())
+    }
+}
+
+fn run_trust(args: TrustArgs, paths: &HostPaths) -> ProcessExitCode {
+    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return emit_usage_error(
+                "",
+                "trust",
+                "not inside a git repository; pass --repo-root <dir>".to_owned(),
+                args.json,
+            );
+        }
+        Err(msg) => return emit_usage_error("", "trust", msg, args.json),
+    };
+    let repo = match args.repo.as_deref() {
+        Some(raw) => match validate_repo_slug(raw) {
+            Ok(r) => r,
+            Err(e) => return emit_usage_error("", "trust", e.to_string(), args.json),
+        },
+        None => match detect_repo_from_git_in(Some(&repo_root)) {
+            Ok(r) => r,
+            Err(msg) => return emit_usage_error("", "trust", msg, args.json),
+        },
+    };
+
+    if args.revoke {
+        let removed = match revoke_repo_trust(paths, &repo_root, &repo) {
+            Ok(v) => v,
+            Err(msg) => return emit_usage_error(&repo, "trust", msg, args.json),
+        };
+        if args.json {
+            let payload = serde_json::json!({
+                "status": "revoked",
+                "repo": repo,
+                "repoRoot": repo_root.display().to_string(),
+                "removed": removed,
+            });
+            println!("{payload}");
+        } else {
+            println!("TRUST_REVOKED {repo} removed={removed}");
+        }
+        return ProcessExitCode::from(ExitCode::Match.as_u8());
+    }
+
+    // Parse and validate .wfg.yaml once, reusing the exact SHA-256 of the parsed bytes.
+    let registry = match load_registry(paths, Some(&repo_root)) {
+        Ok(r) => r,
+        Err(msg) => return emit_usage_error(&repo, "trust", msg, args.json),
+    };
+    let Some(sha) = registry.repo_yaml_sha256.clone() else {
+        return emit_usage_error(
+            &repo,
+            "trust",
+            format!(
+                "no .wfg.yaml found at {}",
+                repo_root.join(".wfg.yaml").display()
+            ),
+            args.json,
+        );
+    };
+    let repo_errors: Vec<String> = validate_registry(&registry)
+        .into_iter()
+        .filter(|(_, scope, _)| *scope == CommandScope::Repo)
+        .map(|(name, _, msg)| format!("{name}: {msg}"))
+        .collect();
+    if !repo_errors.is_empty() {
+        return emit_usage_error(
+            &repo,
+            "trust",
+            format!(
+                "refusing to trust invalid .wfg.yaml: {}",
+                repo_errors.join("; ")
+            ),
+            args.json,
+        );
+    }
+    let mut mutating_commands = Vec::new();
+    for cmd in registry
+        .all_entries
+        .iter()
+        .filter(|c| c.scope == CommandScope::Repo)
+    {
+        let mut temp_reg = registry.clone();
+        temp_reg.commands.insert(cmd.name.clone(), cmd.clone());
+        let dummy = commands_registry::infer_dummy_args(&cmd.params, &cmd.run);
+        if let Ok(plan) = expand_command(&temp_reg, &cmd.name, &dummy, Some(1))
+            && plan.has_mutations
+            && !mutating_commands.contains(&cmd.name)
+        {
+            mutating_commands.push(cmd.name.clone());
+        }
+    }
+
+    let entry = match trust_repo(paths, &repo_root, &repo, &sha) {
+        Ok(e) => e,
+        Err(msg) => return emit_usage_error(&repo, "trust", msg, args.json),
+    };
+    if args.json {
+        let payload = serde_json::json!({
+            "repoRoot": entry.repo_root,
+            "repo": entry.repo,
+            "wfgYamlSha256": entry.wfg_yaml_sha256,
+            "trustedAt": entry.trusted_at,
+            "mutatingCommands": mutating_commands,
+        });
+        println!("{payload}");
+    } else {
+        let mut_suffix = if mutating_commands.is_empty() {
+            String::new()
+        } else {
+            format!(" mutating={}", mutating_commands.join(","))
+        };
+        println!(
+            "TRUSTED {} sha256={}{mut_suffix}",
+            entry.repo,
+            &entry.wfg_yaml_sha256[..12.min(entry.wfg_yaml_sha256.len())]
+        );
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
+struct RunPlanParams<'a> {
+    repo: &'a str,
+    target_label: &'a str,
+    head: Option<String>,
+    follow_head: bool,
+    since: Option<String>,
+    timeout_raw: &'a str,
+    dry_run: bool,
+    no_mux: bool,
+    progress: bool,
+    json: bool,
+}
+
+fn run_expanded_plan(
+    paths: &HostPaths,
+    registry: &CommandRegistry,
+    plan: &ExpandedPlan,
+    params: RunPlanParams<'_>,
+) -> ProcessExitCode {
+    let RunPlanParams {
+        repo,
+        target_label,
+        head,
+        follow_head,
+        since,
+        timeout_raw,
+        dry_run,
+        no_mux,
+        progress,
+        json,
+    } = params;
+    let timeout_secs = match parse_timeout_secs(timeout_raw) {
+        Ok(s) => s,
+        Err(e) => return emit_usage_error(repo, target_label, e.to_string(), json),
+    };
+    if let Err(msg) = validate_optional_cursor(&since) {
+        return emit_usage_error(repo, target_label, msg, json);
+    }
+    let opts = ExecutionOptions {
+        repo: repo.to_owned(),
+        repo_root: registry.repo_root.as_deref(),
+        repo_yaml_sha256: registry.repo_yaml_sha256.as_deref(),
+        head,
+        follow_head,
+        initial_since: since,
+        timeout_secs,
+        dry_run,
+    };
+
+    if dry_run {
+        let preview = build_dry_run_preview(paths, plan, &opts, target_label);
+        if json {
+            if let Ok(line) = serde_json::to_string(&preview) {
+                println!("{line}");
+            }
+        } else {
+            println!("{}", preview.summary_line());
+            for stage in &preview.stages {
+                match stage {
+                    commands_registry::PlanStage::Wait {
+                        stage_index,
+                        canonical,
+                        ..
+                    } => println!("  [{stage_index}] wait: {canonical}"),
+                    commands_registry::PlanStage::Action {
+                        stage_index,
+                        pr_number,
+                        action,
+                    } => {
+                        let arg = action
+                            .arg_str()
+                            .map(|a| format!(" {a}"))
+                            .unwrap_or_default();
+                        let pr_label = pr_number.map_or_else(String::new, |n| format!(" pr#{n}"));
+                        println!(
+                            "  [{stage_index}] action{pr_label}: {}{arg}",
+                            action.kind_str()
+                        );
+                    }
+                }
+            }
+        }
+        return ProcessExitCode::from(ExitCode::Match.as_u8());
+    }
+
+    // Reject ambiguous --head on multi-PR plans before taking the wait fast path.
+    if opts.head.is_some() && plan.referenced_prs.len() > 1 {
+        return emit_usage_error(
+            repo,
+            target_label,
+            "--head is ambiguous on multi-PR plans; pin a single PR or omit --head for automatic per-PR pinning"
+                .to_owned(),
+            json,
+        );
+    }
+
+    // Pure-wait plans (even multi-stage `then`) collapse into one server-side subscription.
+    if !plan.has_mutations
+        && let Some(expr) = plan.as_single_wait_expr()
+    {
+        let since_seq = match &opts.initial_since {
+            Some(raw) => match parse_cursor(raw) {
+                Ok(n) => Some(n),
+                Err(e) => return emit_usage_error(repo, target_label, e.to_string(), json),
+            },
+            None => None,
+        };
+        let composite = wfg_proto::expr::CompositeTarget {
+            version: 1,
+            expr,
+            head_sha: opts.head.clone(),
+            follow_head: if opts.follow_head { Some(true) } else { None },
+            default_pr_number: if plan.referenced_prs.len() == 1 {
+                Some(plan.referenced_prs[0])
+            } else {
+                None
+            },
+            since_seq,
+            label: Some(target_label.to_owned()),
+        };
+        if let Err(err) = wfg_proto::expr::validate_composite_target(&composite) {
+            return emit_usage_error(repo, target_label, err.to_string(), json);
+        }
+        let spec = WaitSpec {
+            target: WaitTarget::Composite,
+            repo: repo.to_owned(),
+            pr_numbers: plan.referenced_prs.clone(),
+            head: opts.head.clone(),
+            follow_head: opts.follow_head,
+            timeout_secs,
+            since: opts.initial_since.clone(),
+            composite: Some(Box::new(composite)),
+            ..WaitSpec::default()
+        };
+        return execute_subscription(
+            paths,
+            SubscriptionSpec::Wait(Box::new(spec)),
+            opts.initial_since,
+            no_mux,
+            progress,
+            json,
+            None,
+        );
+    }
+
+    let backend = LiveWaitBackend {
+        paths,
+        no_mux,
+        progress,
+    };
+    let gh = GhCommandRunner::default();
+    let out = execute_plan(paths, plan, &opts, target_label, &backend, &gh);
+    ProcessExitCode::from(emit_verdict(&out, json))
 }
 
 fn run_check(args: CheckArgs) -> ProcessExitCode {
@@ -2195,6 +3179,58 @@ fn main() -> ProcessExitCode {
         Command::Setup(args) => run_setup(args, &paths),
         Command::Doctor(args) => run_doctor(args, &paths),
         Command::Mux(args) => run_mux(args, &paths),
+        Command::Register(args) => run_register(args, &paths),
+        Command::Unregister(args) => run_unregister(args, &paths),
+        Command::Commands(args) => run_commands(args, &paths),
+        Command::Describe(args) => run_describe(args, &paths),
+        Command::Expand(args) => run_expand(args, &paths),
+        Command::Validate(args) => run_validate(args, &paths),
+        Command::Trust(args) => run_trust(args, &paths),
+        Command::Chain(args) => {
+            let repo = match resolve_repo(args.common.repo.as_deref()) {
+                Ok(r) => r,
+                Err(msg) => {
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "chain",
+                        msg,
+                        args.common.json,
+                    );
+                }
+            };
+            let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+                Ok(r) => r,
+                Err(msg) => return emit_usage_error(&repo, "chain", msg, args.common.json),
+            };
+            let registry = match load_registry(&paths, repo_root.as_deref()) {
+                Ok(r) => r,
+                Err(msg) => return emit_usage_error(&repo, "chain", msg, args.common.json),
+            };
+            let plan = match expand_expression(&registry, &args.expression, args.pr) {
+                Ok(p) => p,
+                Err(msg) => return emit_usage_error(&repo, "chain", msg, args.common.json),
+            };
+            let target_label = args
+                .pr
+                .map_or_else(|| "chain".to_owned(), |n| format!("pr#{n}:chain"));
+            run_expanded_plan(
+                &paths,
+                &registry,
+                &plan,
+                RunPlanParams {
+                    repo: &repo,
+                    target_label: &target_label,
+                    head: args.head,
+                    follow_head: args.follow_head,
+                    since: args.since,
+                    timeout_raw: &args.common.timeout,
+                    dry_run: args.dry_run,
+                    no_mux: args.common.no_mux,
+                    progress: args.common.progress,
+                    json: args.common.json,
+                },
+            )
+        }
         Command::Check(args) => run_check(args),
         Command::Expr(args) => {
             let repo = match resolve_repo(args.common.repo.as_deref()) {
@@ -2257,6 +3293,127 @@ fn main() -> ProcessExitCode {
                     );
                 }
             };
+            // Dispatch `wfg pr <n> chain '<expr>'` and `wfg pr <n> <custom-cmd> [ARGS...]`
+            // through the 3-scope YAML command registry and frozen plan executor.
+            if let Some((first, rest)) = args.positionals.split_first()
+                && let Ok(num) = first.parse::<u64>()
+                && num > 0
+                && !rest.is_empty()
+            {
+                let second = &rest[0];
+                let cmd_args = &rest[1..];
+                let is_chain = second.eq_ignore_ascii_case("chain") && cmd_args.len() == 1;
+                let is_builtin_mode = cmd_args.is_empty() && parse_pr_mode(second).is_ok();
+                if is_chain {
+                    if let Err(msg) = reject_incompatible_pr_expr_flags(&args) {
+                        return emit_usage_error(&repo, "pr", msg, args.common.json);
+                    }
+                    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
+                    };
+                    let registry = match load_registry(&paths, repo_root.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
+                    };
+                    let plan = match expand_expression(&registry, &cmd_args[0], Some(num)) {
+                        Ok(p) => p,
+                        Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
+                    };
+                    return run_expanded_plan(
+                        &paths,
+                        &registry,
+                        &plan,
+                        RunPlanParams {
+                            repo: &repo,
+                            target_label: &format!("pr#{num}:chain"),
+                            head: args.head,
+                            follow_head: args.follow_head,
+                            since: args.since,
+                            timeout_raw: &args.common.timeout,
+                            dry_run: args.dry_run,
+                            no_mux: args.common.no_mux,
+                            progress: args.common.progress,
+                            json: args.common.json,
+                        },
+                    );
+                }
+                if !is_builtin_mode {
+                    let repo_root = match resolve_repo_root(args.repo_root.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
+                    };
+                    let registry = match load_registry(&paths, repo_root.as_deref()) {
+                        Ok(r) => r,
+                        Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
+                    };
+                    if registry.commands.contains_key(second) {
+                        if let Err(msg) = reject_incompatible_pr_expr_flags(&args) {
+                            return emit_usage_error(&repo, "pr", msg, args.common.json);
+                        }
+                        let plan = match expand_command(&registry, second, cmd_args, Some(num)) {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                return emit_usage_error(&repo, "pr", msg, args.common.json);
+                            }
+                        };
+                        return run_expanded_plan(
+                            &paths,
+                            &registry,
+                            &plan,
+                            RunPlanParams {
+                                repo: &repo,
+                                target_label: &format!("pr#{num}:{second}"),
+                                head: args.head,
+                                follow_head: args.follow_head,
+                                since: args.since,
+                                timeout_raw: &args.common.timeout,
+                                dry_run: args.dry_run,
+                                no_mux: args.common.no_mux,
+                                progress: args.common.progress,
+                                json: args.common.json,
+                            },
+                        );
+                    }
+                    if cmd_args.is_empty() && should_parse_pr_second_as_expr(second) {
+                        if let Err(msg) = reject_incompatible_pr_expr_flags(&args) {
+                            return emit_usage_error(&repo, "pr", msg, args.common.json);
+                        }
+                        let plan = match expand_expression(&registry, second, Some(num)) {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                return emit_usage_error(&repo, "pr", msg, args.common.json);
+                            }
+                        };
+                        return run_expanded_plan(
+                            &paths,
+                            &registry,
+                            &plan,
+                            RunPlanParams {
+                                repo: &repo,
+                                target_label: &format!("pr#{num}:expr"),
+                                head: args.head,
+                                follow_head: args.follow_head,
+                                since: args.since,
+                                timeout_raw: &args.common.timeout,
+                                dry_run: args.dry_run,
+                                no_mux: args.common.no_mux,
+                                progress: args.common.progress,
+                                json: args.common.json,
+                            },
+                        );
+                    }
+                }
+            }
+            if args.dry_run {
+                return emit_usage_error(
+                    &repo,
+                    "pr",
+                    "--dry-run is only supported with custom commands, expressions, or chains"
+                        .to_owned(),
+                    args.common.json,
+                );
+            }
             let spec = match build_pr_spec(&args, repo.clone()) {
                 Ok(s) => s,
                 Err(msg) => return emit_usage_error(&repo, "pr", msg, args.common.json),
@@ -3140,5 +4297,123 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_custom_command_and_chain_subcommands() {
+        let reg_cli = Cli::try_parse_from([
+            "wfg",
+            "register",
+            "request-review",
+            "--scope",
+            "repo",
+            "--param",
+            "reviewer",
+            "--description",
+            "Request review label",
+            "label add $reviewer",
+        ])
+        .expect("parse register");
+        assert!(matches!(reg_cli.command, Command::Register(_)));
+
+        let unreg_cli =
+            Cli::try_parse_from(["wfg", "unregister", "request-review", "--scope", "repo"])
+                .expect("parse unregister");
+        assert!(matches!(unreg_cli.command, Command::Unregister(_)));
+
+        let cmds_cli = Cli::try_parse_from(["wfg", "commands", "--json"]).expect("parse commands");
+        assert!(matches!(cmds_cli.command, Command::Commands(_)));
+
+        let desc_cli =
+            Cli::try_parse_from(["wfg", "describe", "request-review", "--json"]).expect("describe");
+        assert!(matches!(desc_cli.command, Command::Describe(_)));
+
+        let exp_cli = Cli::try_parse_from([
+            "wfg",
+            "expand",
+            "request-review",
+            "review-bot",
+            "--pr",
+            "42",
+            "--json",
+        ])
+        .expect("parse expand");
+        assert!(matches!(exp_cli.command, Command::Expand(_)));
+
+        let val_cli = Cli::try_parse_from(["wfg", "validate", "--json"]).expect("parse validate");
+        assert!(matches!(val_cli.command, Command::Validate(_)));
+
+        let trust_cli =
+            Cli::try_parse_from(["wfg", "trust", "--revoke", "--json"]).expect("parse trust");
+        assert!(matches!(trust_cli.command, Command::Trust(_)));
+
+        let chain_cli = Cli::try_parse_from([
+            "wfg",
+            "chain",
+            "ci green then label add ready",
+            "--pr",
+            "42",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse chain");
+        assert!(matches!(chain_cli.command, Command::Chain(_)));
+
+        let pr_cmd_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "request-review",
+            "review-bot",
+            "--dry-run",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse pr custom command");
+        assert!(matches!(pr_cmd_cli.command, Command::Pr(_)));
+
+        // Single-word enqueue/wake accepted by should_parse_pr_second_as_expr.
+        assert!(should_parse_pr_second_as_expr("enqueue"));
+        assert!(should_parse_pr_second_as_expr("wake"));
+        assert!(!should_parse_pr_second_as_expr("bogus"));
+
+        // `wfg pr 42 explain --dry-run` and `--repo-root` rejected by build_explain_args_from_pr.
+        let explain_dry_cli =
+            Cli::try_parse_from(["wfg", "pr", "42", "explain", "--dry-run"]).expect("parse");
+        if let Command::Pr(a) = explain_dry_cli.command {
+            assert!(build_explain_args_from_pr(&a).is_err());
+        }
+        let explain_root_cli =
+            Cli::try_parse_from(["wfg", "pr", "42", "explain", "--repo-root", "."]).expect("parse");
+        if let Command::Pr(a) = explain_root_cli.command {
+            assert!(build_explain_args_from_pr(&a).is_err());
+        }
+
+        // uninstall --purge removes commands.yaml, trusted-repos.json, intents.json, and state_dir.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let paths = HostPaths::from_roots_with_state(
+            &dir.path().join("home"),
+            &dir.path().join("xdg_cfg"),
+            &dir.path().join("xdg_state"),
+        );
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&paths.config_dir).expect("mkdir cfg");
+        fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod cfg 0700");
+        fs::create_dir_all(&paths.state_dir).expect("mkdir state");
+        fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod state 0700");
+        fs::write(&paths.commands_path, "commands: {}\n").expect("write cmds");
+        fs::write(&paths.trusted_repos_path, "{}").expect("write trust");
+        fs::write(paths.config_dir.join("trusted-repos.json.lock"), "").expect("write trust lock");
+        fs::write(&paths.intents_path, "{}").expect("write intents");
+        fs::write(paths.state_dir.join("intents.json.lock"), "").expect("write intents lock");
+        let (removed, skipped) = uninstall_files(&paths, true);
+        assert!(skipped.is_empty());
+        assert!(!paths.commands_path.exists());
+        assert!(!paths.trusted_repos_path.exists());
+        assert!(!paths.intents_path.exists());
+        assert!(!paths.state_dir.exists());
+        assert!(!removed.is_empty());
     }
 }

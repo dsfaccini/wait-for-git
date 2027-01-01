@@ -81,6 +81,7 @@ fn verdict_from_event(
         failure_hints: Vec::new(),
         decided_by: Vec::new(),
         clauses: Vec::new(),
+        action_receipts: Vec::new(),
     }
 }
 

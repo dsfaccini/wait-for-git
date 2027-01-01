@@ -12,11 +12,13 @@ pub use engine::{
     subscribe_with_fallback, subscribe_with_fallback_streaming,
 };
 pub use security::{
-    SocketLockGuard, append_file_0600, check_not_symlink_target, current_euid, default_socket_path,
-    ensure_secure_dir, install_shutdown_handlers, ping_socket, prepare_bind_socket,
+    FileLockGuard, SocketLockGuard, acquire_file_lock, append_file_0600, check_not_symlink_target,
+    current_euid, default_socket_path, ensure_secure_dir, install_shutdown_handlers, ping_socket,
+    prepare_bind_socket, read_regular_file_0600_bounded, read_regular_file_nofollow,
     read_secure_file_0600, set_socket_permissions_0600, shutdown_requested, socket_identity,
     unlink_if_same_socket, verify_peer_uid, verify_secure_dir, verify_socket_file,
-    write_file_atomic_0600, write_file_atomic_mode,
+    verify_user_owned_dir, write_file_atomic_0600, write_file_atomic_in_user_dir,
+    write_file_atomic_mode,
 };
 pub use transport::{
     GatewayConnector, MAX_WS_MESSAGE_BYTES, MockAction, MockUpstreamConnector, UpstreamConnection,

@@ -57,7 +57,7 @@ RepoHub assigns a monotonic **Sequence Cursor** (`seq_<n>`) to every normalized 
 | `0` | `MATCH` | `READY`, `GREEN`, `COMPLETE`, `QUIET`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY` |
 | `1` | `NEGATIVE_VERDICT` | `CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED` |
 | `2` | `USAGE_ERROR` | Invalid CLI flags or arguments |
-| `3` | `BLOCKED` | `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT` |
+| `3` | `BLOCKED` | `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED` |
 | `4` | `TIMEOUT` | `TIMEOUT` |
 | `5` | `SUPERSEDED` | `SUPERSEDED` |
 | `6` | `UNAVAILABLE` | `UNAVAILABLE` |

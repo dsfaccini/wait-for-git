@@ -44,8 +44,13 @@ impl fmt::Debug for Credentials {
 pub struct HostPaths {
     pub home_dir: PathBuf,
     pub xdg_config_dir: PathBuf,
+    pub xdg_state_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub credentials_path: PathBuf,
+    pub commands_path: PathBuf,
+    pub trusted_repos_path: PathBuf,
+    pub intents_path: PathBuf,
     pub agents_skill_path: PathBuf,
     pub claude_skill_path: PathBuf,
     pub scro_env_paths: Vec<PathBuf>,
@@ -61,13 +66,28 @@ impl HostPaths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
-        Self::from_roots(&home, &xdg_config)
+        let xdg_state = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state"));
+        Self::from_roots_with_state(&home, &xdg_config, &xdg_state)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn from_roots(home: &Path, xdg_config: &Path) -> Self {
+        let xdg_state = home.join(".local").join("state");
+        Self::from_roots_with_state(home, xdg_config, &xdg_state)
     }
 
     #[must_use]
-    pub fn from_roots(home: &Path, xdg_config: &Path) -> Self {
+    pub fn from_roots_with_state(home: &Path, xdg_config: &Path, xdg_state: &Path) -> Self {
         let config_dir = xdg_config.join("wfg");
+        let state_dir = xdg_state.join("wfg");
         let credentials_path = config_dir.join("credentials.json");
+        let commands_path = config_dir.join("commands.yaml");
+        let trusted_repos_path = config_dir.join("trusted-repos.json");
+        let intents_path = state_dir.join("intents.json");
         let agents_skill_path = home
             .join(".agents")
             .join("skills")
@@ -86,8 +106,13 @@ impl HostPaths {
         Self {
             home_dir: home.to_path_buf(),
             xdg_config_dir: xdg_config.to_path_buf(),
+            xdg_state_dir: xdg_state.to_path_buf(),
             config_dir,
+            state_dir,
             credentials_path,
+            commands_path,
+            trusted_repos_path,
+            intents_path,
             agents_skill_path,
             claude_skill_path,
             scro_env_paths,
@@ -392,27 +417,76 @@ pub fn uninstall_files(paths: &HostPaths, purge: bool) -> (Vec<String>, Vec<Stri
                 removed.push(skill_dir.display().to_string());
             }
         }
-        match check_path_chain_not_symlink(&paths.xdg_config_dir, &paths.credentials_path) {
-            Ok(true) => match fs::remove_file(&paths.credentials_path) {
-                Ok(()) => removed.push(paths.credentials_path.display().to_string()),
-                Err(e) => skipped.push(format!("{}: {e}", paths.credentials_path.display())),
-            },
-            Ok(false) => {}
-            Err(err) => skipped.push(format!("{}: {err}", paths.credentials_path.display())),
+        let config_targets = [
+            paths.credentials_path.clone(),
+            paths.commands_path.clone(),
+            paths.trusted_repos_path.clone(),
+            paths.config_dir.join("trusted-repos.json.lock"),
+        ];
+        for file_path in config_targets {
+            match check_path_chain_not_symlink(&paths.xdg_config_dir, &file_path) {
+                Ok(true) => match fs::remove_file(&file_path) {
+                    Ok(()) => removed.push(file_path.display().to_string()),
+                    Err(e) => skipped.push(format!("{}: {e}", file_path.display())),
+                },
+                Ok(false) => {}
+                Err(err) => skipped.push(format!("{}: {err}", file_path.display())),
+            }
+        }
+        let state_targets = [
+            paths.intents_path.clone(),
+            paths.state_dir.join("intents.json.lock"),
+        ];
+        for file_path in state_targets {
+            match check_path_chain_not_symlink(&paths.xdg_state_dir, &file_path) {
+                Ok(true) => match fs::remove_file(&file_path) {
+                    Ok(()) => removed.push(file_path.display().to_string()),
+                    Err(e) => skipped.push(format!("{}: {e}", file_path.display())),
+                },
+                Ok(false) => {}
+                Err(err) => skipped.push(format!("{}: {err}", file_path.display())),
+            }
         }
         if verify_secure_dir(&paths.config_dir).is_ok() && fs::remove_dir(&paths.config_dir).is_ok()
         {
             removed.push(paths.config_dir.display().to_string());
+        }
+        if verify_secure_dir(&paths.state_dir).is_ok() && fs::remove_dir(&paths.state_dir).is_ok() {
+            removed.push(paths.state_dir.display().to_string());
         }
     }
 
     (removed, skipped)
 }
 
-/// Resolve `owner/repo` from `git remote get-url origin` in the current directory.
-pub fn detect_repo_from_git() -> Result<String, String> {
-    let output = StdCommand::new("git")
-        .args(["remote", "get-url", "origin"])
+/// Resolve the canonical git repository top-level directory starting at `start_dir` (or CWD).
+#[must_use]
+pub fn detect_git_root(start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut cmd = StdCommand::new("git");
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    if let Some(dir) = start_dir {
+        cmd.current_dir(dir);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    fs::canonicalize(&path).ok().or(Some(path))
+}
+
+/// Resolve `owner/repo` from `git remote get-url origin` in `dir` (or the current directory).
+pub fn detect_repo_from_git_in(dir: Option<&Path>) -> Result<String, String> {
+    let mut cmd = StdCommand::new("git");
+    cmd.args(["remote", "get-url", "origin"]);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run git remote get-url origin: {e}"))?;
     if !output.status.success() {
@@ -422,6 +496,11 @@ pub fn detect_repo_from_git() -> Result<String, String> {
     }
     let remote = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     parse_github_repo_from_remote(&remote).map_err(|e| e.to_string())
+}
+
+/// Resolve `owner/repo` from `git remote get-url origin` in the current directory.
+pub fn detect_repo_from_git() -> Result<String, String> {
+    detect_repo_from_git_in(None)
 }
 
 #[must_use]

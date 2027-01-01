@@ -11,10 +11,10 @@ Canonical online documentation: https://waitforgit.dev/docs/cli/#exit-codes
 | `0` | `MATCH` | Target condition satisfied or non-empty digest batch ready. |
 | `1` | `NEGATIVE_VERDICT` | Terminal negative verdict (`CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`). |
 | `2` | `USAGE_ERROR` | Invalid flags, duration, repo slug, cursor, quiet hours, or unknown docs topic. |
-| `3` | `BLOCKED` | Action required before progress (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`). |
+| `3` | `BLOCKED` | Action required before progress (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED`). |
 | `4` | `TIMEOUT` | `--timeout` reached before a terminal verdict arrived. |
 | `5` | `SUPERSEDED` | Pinned `--head` commit SHA (`headSha`) was replaced by a newer push. |
-| `6` | `UNAVAILABLE` | Missing/rejected authentication or unreachable Gateway without buffered matches. |
+| `6` | `UNAVAILABLE` | Missing/rejected authentication, unreachable Gateway, or uncertain local action outcome (`ACTION_OUTCOME_UNCERTAIN`). |
 
 ## Verdict Strings (`--json`)
 
@@ -23,10 +23,10 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 - Exit `0`: `READY`, `GREEN`, `COMPLETE`, `QUIET`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY`
 - Exit `1`: `CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`
 - Exit `2`: `USAGE_ERROR`
-- Exit `3`: `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`
+- Exit `3`: `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED` (for example `REPO_COMMANDS_UNTRUSTED`)
 - Exit `4`: `TIMEOUT`
 - Exit `5`: `SUPERSEDED`
-- Exit `6`: `UNAVAILABLE`
+- Exit `6`: `UNAVAILABLE` (including `ACTION_OUTCOME_UNCERTAIN` and `PRE_ACTION_CURSOR_UNAVAILABLE`)
 
 ## One-Shot Wait JSON Fields (`VerdictOutput`)
 
@@ -45,6 +45,7 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 - `failureHints` — optional array of attempt-aware failure hint objects (`name`, `kind`, `conclusion`, optional `runId`, `runAttempt`, `checkRunId`, `appSlug`, `url`, `logCommand`)
 - `decidedBy` — optional array of deciding composite clause IDs (e.g., `["pr42_comment_new"]`)
 - `clauses` — optional array of per-clause evaluation results (`id`, optional `prNumber`, `predicate`, `value`, optional `reason`, `dueAtMs`, `seq`)
+- `actionReceipts` — optional array of local action receipts (`stageIndex`, optional `prNumber`, `kind`, optional `arg`, `headSha`, `intentKey`, `status`, optional `preActionCursor`, optional `detail`)
 
 ## Continuous Watch JSON Fields (`DigestBatch`)
 

@@ -280,6 +280,64 @@ pub struct SocketLockGuard {
     _file: File,
 }
 
+/// Advisory blocking `flock` guard for state files (such as `intents.json`).
+pub struct FileLockGuard {
+    _file: File,
+}
+
+/// Acquire an exclusive blocking advisory `flock` on `lock_path` (mode `0600`,
+/// refusing symlinks and foreign owners). Ensures the parent directory exists
+/// and passes `verify_secure_dir`.
+pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard, MuxError> {
+    let parent = lock_path
+        .parent()
+        .ok_or_else(|| MuxError::Security("lock path has no parent directory".to_owned()))?;
+    ensure_secure_dir(parent)?;
+    let _ = check_not_symlink_target(lock_path)?;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)
+        .map_err(|e| MuxError::Security(format!("open lockfile {}: {e}", lock_path.display())))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat lockfile {}: {e}", lock_path.display())))?;
+    let euid = current_euid();
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(MuxError::Security(format!(
+            "invalid lockfile owner or type at {}",
+            lock_path.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(MuxError::Security(format!(
+            "lockfile {} has insecure mode {mode:04o} (expected 0600)",
+            lock_path.display()
+        )));
+    }
+
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(FileLockGuard { _file: file });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(MuxError::Io(format!(
+            "flock {}: {err}",
+            lock_path.display()
+        )));
+    }
+}
+
 fn lock_socket_sibling(socket_path: &Path) -> Result<SocketLockGuard, MuxError> {
     let file_name = socket_path
         .file_name()
@@ -474,6 +532,95 @@ pub fn read_secure_file_0600(path: &Path) -> Result<Vec<u8>, MuxError> {
     Ok(buf)
 }
 
+/// Open a regular file with `O_NOFOLLOW` (refusing symlinks and non-regular files),
+/// optionally verify it is owned by `current_euid()` and not group- or world-writable,
+/// and read at most `max_bytes` bytes (returning `MuxError::Security` if larger).
+pub fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+    require_owner_and_non_writable: bool,
+) -> Result<Vec<u8>, MuxError> {
+    read_regular_file_checked(path, max_bytes, require_owner_and_non_writable, false)
+}
+
+/// Open a regular file with `O_NOFOLLOW`, verify it is owned by `current_euid()`
+/// and has strict `0600` permissions (`mode & 0o077 == 0`), and read at most
+/// `max_bytes` bytes (returning `MuxError::Security` if larger).
+pub fn read_regular_file_0600_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, MuxError> {
+    read_regular_file_checked(path, max_bytes, true, true)
+}
+
+fn read_regular_file_checked(
+    path: &Path,
+    max_bytes: usize,
+    require_owner_and_non_writable: bool,
+    require_strict_0600: bool,
+) -> Result<Vec<u8>, MuxError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                MuxError::NotFound(format!("file {} not found", path.display()))
+            } else {
+                MuxError::Security(format!("open {}: {e}", path.display()))
+            }
+        })?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(MuxError::Security(format!(
+            "refusing non-regular file {}",
+            path.display()
+        )));
+    }
+    if require_owner_and_non_writable || require_strict_0600 {
+        let euid = current_euid();
+        if meta.uid() != euid {
+            return Err(MuxError::Security(format!(
+                "file {} owned by uid {} (expected {euid})",
+                path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if require_strict_0600 && mode & 0o077 != 0 {
+            return Err(MuxError::Security(format!(
+                "file {} has insecure mode {mode:04o} (expected 0600)",
+                path.display()
+            )));
+        }
+        if mode & 0o022 != 0 {
+            return Err(MuxError::Security(format!(
+                "file {} has insecure mode {mode:04o} (group/world writable)",
+                path.display()
+            )));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(MuxError::Security(format!(
+            "file {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| MuxError::Io(format!("read {}: {e}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(MuxError::Security(format!(
+            "file {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 /// Append bytes to a non-symlink file opened with `O_CREAT | O_APPEND | O_WRONLY | O_NOFOLLOW`
 /// and mode `0600`.
 pub fn append_file_0600(path: &Path, data: &[u8]) -> Result<(), MuxError> {
@@ -521,6 +668,109 @@ pub fn write_file_atomic_mode(path: &Path, contents: &[u8], mode: u32) -> Result
         .parent()
         .ok_or_else(|| MuxError::Security("target path has no parent directory".to_owned()))?;
     ensure_secure_dir(parent)?;
+    let _ = check_not_symlink_target(path)?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("wfg"),
+        std::process::id(),
+        nanos
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| MuxError::Io(format!("create temp file {}: {e}", tmp_path.display())))?;
+
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let guard = TempCleanup(tmp_path.clone());
+
+    file.write_all(contents)
+        .map_err(|e| MuxError::Io(format!("write temp file {}: {e}", tmp_path.display())))?;
+    file.sync_all()
+        .map_err(|e| MuxError::Io(format!("sync temp file {}: {e}", tmp_path.display())))?;
+    drop(file);
+
+    let _ = check_not_symlink_target(path)?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        MuxError::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })?;
+
+    std::mem::forget(guard);
+    Ok(())
+}
+
+/// Verify an existing directory with `O_DIRECTORY | O_NOFOLLOW | O_RDONLY` is owned
+/// by `current_euid()` and not world-writable (`mode & 0o002 == 0`), allowing
+/// standard umask `0002` (`0775`) git working tree roots.
+pub fn verify_user_owned_dir(dir: &Path) -> Result<(), MuxError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                MuxError::NotFound(format!("directory {} not found", dir.display()))
+            } else {
+                MuxError::Security(format!("open directory {}: {e}", dir.display()))
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| MuxError::Security(format!("fstat directory {}: {e}", dir.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(MuxError::Security(format!(
+            "expected directory at {}",
+            dir.display()
+        )));
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return Err(MuxError::Security(format!(
+            "directory {} owned by uid {} (expected {euid})",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o002 != 0 {
+        return Err(MuxError::Security(format!(
+            "directory {} has insecure mode {mode:04o} (world writable)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Atomically write `contents` to `path` with the given Unix permission mode inside
+/// an existing user-owned, non-symlink, non-world-writable directory (such as a git
+/// working tree root under umask `0002`). Refuses symlinks at both parent and target.
+pub fn write_file_atomic_in_user_dir(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> Result<(), MuxError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| MuxError::Security("target path has no parent directory".to_owned()))?;
+    verify_user_owned_dir(parent)?;
     let _ = check_not_symlink_target(path)?;
 
     let nanos = SystemTime::now()
