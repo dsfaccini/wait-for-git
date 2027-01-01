@@ -488,6 +488,10 @@ export class RepoHubDO implements DurableObject {
   private readonly fetchImpl: typeof fetch | undefined;
   private cachedSnapshotFetcher: GitHubSnapshotFetcher | null | undefined = undefined;
   private readonly seedInFlight = new Map<string, Promise<void>>();
+  private readonly seedQueue = new Map<
+    string,
+    { readonly repoKey: string; readonly hints: SnapshotTargetHints }
+  >();
   private readonly seedCompletedAtMs = new Map<string, number>();
   private readonly seedGenerations = new Map<string, number>();
 
@@ -603,6 +607,7 @@ export class RepoHubDO implements DurableObject {
             needsSnapshotSeeding(state, target) &&
             !this.hasFreshSeed(repo.toLowerCase(), target, nowMs)
           ) {
+            this.scheduleSeedTarget(repo.toLowerCase(), target, nowMs);
             return {
               status: "pending",
               reason: "AWAITING_SNAPSHOT_SEED",
@@ -699,12 +704,93 @@ export class RepoHubDO implements DurableObject {
     this.core.invalidateSnapshot(repoKey);
   }
 
+  private launchSeedTask(
+    fetcher: GitHubSnapshotFetcher,
+    cacheKey: string,
+    repoKey: string,
+    hints: SnapshotTargetHints,
+  ): void {
+    const generation = this.seedGenerations.get(repoKey) ?? 0;
+    const installationId = this.installationRegistry.get(repoKey);
+    const fetchHints: SnapshotTargetHints =
+      installationId !== undefined ? { ...hints, installationId } : hints;
+    const seedPromise = (async (): Promise<void> => {
+      const snapshot = await fetcher.fetchSnapshot(repoKey, fetchHints);
+      const merged = mergeRepoSnapshot(this.getOrCreateState(repoKey), snapshot);
+      const doneNowMs = this.nowMs();
+      this.persistState(merged, doneNowMs);
+      if ((this.seedGenerations.get(repoKey) ?? 0) === generation) {
+        this.recordSeedCompleted(cacheKey, doneNowMs);
+      }
+      await this.core.reevaluateRepo(repoKey, doneNowMs);
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.seedInFlight.get(cacheKey) === seedPromise) {
+          this.seedInFlight.delete(cacheKey);
+        }
+        this.drainSeedQueue();
+      });
+    this.seedInFlight.set(cacheKey, seedPromise);
+    this.ctx.waitUntil?.(seedPromise);
+  }
+
+  private drainSeedQueue(): void {
+    const fetcher = this.getSnapshotFetcher();
+    if (fetcher === null) {
+      this.seedQueue.clear();
+      return;
+    }
+    while (this.seedInFlight.size < MAX_CONCURRENT_SEEDS_PER_HUB && this.seedQueue.size > 0) {
+      const firstEntry = this.seedQueue.entries().next().value;
+      if (firstEntry === undefined) {
+        break;
+      }
+      const [cacheKey, queued] = firstEntry;
+      this.seedQueue.delete(cacheKey);
+      if (this.seedInFlight.has(cacheKey)) {
+        continue;
+      }
+      const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
+      if (lastCompleted !== undefined && this.nowMs() - lastCompleted < SEED_CACHE_TTL_MS) {
+        continue;
+      }
+      this.launchSeedTask(fetcher, cacheKey, queued.repoKey, queued.hints);
+    }
+  }
+
+  private scheduleSeedTarget(repoKey: string, target: WaitTarget, nowMs: number): void {
+    const fetcher = this.getSnapshotFetcher();
+    if (fetcher === null) {
+      return;
+    }
+    const hints = extractSnapshotHints(target);
+    const scopeKey = buildSnapshotScopeKey(hints);
+    if (scopeKey.length === 0) {
+      return;
+    }
+    const cacheKey = `${repoKey}::${scopeKey}`;
+    if (this.seedInFlight.has(cacheKey) || this.seedQueue.has(cacheKey)) {
+      return;
+    }
+    const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
+    if (lastCompleted !== undefined && nowMs - lastCompleted < SEED_CACHE_TTL_MS) {
+      return;
+    }
+    if (this.seedInFlight.size >= MAX_CONCURRENT_SEEDS_PER_HUB) {
+      if (this.seedQueue.size < MAX_SEED_CACHE_ENTRIES) {
+        this.seedQueue.set(cacheKey, { repoKey, hints });
+      }
+      return;
+    }
+    this.launchSeedTask(fetcher, cacheKey, repoKey, hints);
+  }
+
   private scheduleSeedingForArmedInterests(
     socketId: string,
     interests: readonly Interest[],
   ): void {
-    const fetcher = this.getSnapshotFetcher();
-    if (fetcher === null) {
+    if (this.getSnapshotFetcher() === null) {
       return;
     }
     const now = this.nowMs();
@@ -720,44 +806,7 @@ export class RepoHubDO implements DurableObject {
       if (!needsSnapshotSeeding(currentState, interest.waitTarget)) {
         continue;
       }
-      const hints = extractSnapshotHints(interest.waitTarget);
-      const scopeKey = buildSnapshotScopeKey(hints);
-      if (scopeKey.length === 0) {
-        continue;
-      }
-      const cacheKey = `${repoKey}::${scopeKey}`;
-      if (this.seedInFlight.has(cacheKey)) {
-        continue;
-      }
-      if (this.seedInFlight.size >= MAX_CONCURRENT_SEEDS_PER_HUB) {
-        break;
-      }
-      const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
-      if (lastCompleted !== undefined && now - lastCompleted < SEED_CACHE_TTL_MS) {
-        continue;
-      }
-      const generation = this.seedGenerations.get(repoKey) ?? 0;
-      const installationId = this.installationRegistry.get(repoKey);
-      const fetchHints: SnapshotTargetHints =
-        installationId !== undefined ? { ...hints, installationId } : hints;
-      const seedPromise = (async (): Promise<void> => {
-        const snapshot = await fetcher.fetchSnapshot(repoKey, fetchHints);
-        const merged = mergeRepoSnapshot(this.getOrCreateState(repoKey), snapshot);
-        const doneNowMs = this.nowMs();
-        this.persistState(merged, doneNowMs);
-        if ((this.seedGenerations.get(repoKey) ?? 0) === generation) {
-          this.recordSeedCompleted(cacheKey, doneNowMs);
-        }
-        await this.core.reevaluateRepo(repoKey, doneNowMs);
-      })()
-        .catch(() => undefined)
-        .finally(() => {
-          if (this.seedInFlight.get(cacheKey) === seedPromise) {
-            this.seedInFlight.delete(cacheKey);
-          }
-        });
-      this.seedInFlight.set(cacheKey, seedPromise);
-      this.ctx.waitUntil?.(seedPromise);
+      this.scheduleSeedTarget(repoKey, interest.waitTarget, now);
     }
   }
 

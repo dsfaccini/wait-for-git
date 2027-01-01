@@ -1500,4 +1500,98 @@ describe("GitHub App installation auth and snapshot seeding", () => {
       truncFetcher.fetchSnapshot("acme/app", { headShas: [SHA_A] }),
     ).rejects.toThrow(/truncated at page limit/);
   });
+
+  it("drains queued snapshot seeds past the concurrency cap without stalling waiters", async () => {
+    const harness = createTestDoHarness({
+      env: { GITHUB_APP_ID: "123456", GITHUB_APP_PRIVATE_KEY: RSA_2048_PKCS8_PEM },
+      fetchImpl: async (input) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        if (url.pathname === "/app/installations/101/access_tokens") {
+          return Response.json({
+            token: "ghs_readonly_test_token_123456",
+            expires_at: TOKEN_EXPIRES_ISO,
+            permissions: { metadata: "read", checks: "read", pull_requests: "read", statuses: "read" },
+          });
+        }
+        const prMatch = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(url.pathname);
+        if (prMatch !== null) {
+          const prNum = Number(prMatch[1]);
+          return Response.json({
+            number: prNum,
+            state: "open",
+            draft: false,
+            merged: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            updated_at: BASE_ISO,
+            labels: [],
+            head: { sha: SHA_A },
+            base: { ref: "main" },
+          });
+        }
+        if (url.pathname === `/repos/acme/app/commits/${SHA_A}/check-runs`) {
+          return Response.json({
+            total_count: 1,
+            check_runs: [
+              {
+                id: 5001,
+                name: "ci / test",
+                head_sha: SHA_A,
+                status: "completed",
+                conclusion: "success",
+                completed_at: BASE_ISO,
+              },
+            ],
+          });
+        }
+        if (url.pathname === `/repos/acme/app/commits/${SHA_A}/status`) {
+          return Response.json({ total_count: 0, statuses: [] });
+        }
+        if (/^\/repos\/acme\/app\/pulls\/\d+\/reviews$/.test(url.pathname)) {
+          return Response.json([]);
+        }
+        if (url.pathname === "/graphql") {
+          return Response.json({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    totalCount: 0,
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [],
+                  },
+                },
+              },
+            },
+          });
+        }
+        return Response.json({ message: "not found" }, { status: 404 });
+      },
+    });
+
+    const sock = await harness.connectSocket("s-queue");
+    await harness.hub.webSocketMessage(
+      sock.socket,
+      JSON.stringify({
+        type: "interest.sync",
+        interests: Array.from({ length: 8 }, (_, idx) => ({
+          id: `w-q-${String(idx + 1)}`,
+          repo: "acme/app",
+          waitTarget: { kind: "pr_ready", prNumber: 100 + idx },
+        })),
+      }),
+    );
+    await harness.flushWaitUntil();
+
+    const verdicts = sock.sent
+      .map((raw) => VerdictFrameSchema.safeParse(JSON.parse(raw)))
+      .filter((parsed) => parsed.success)
+      .map((parsed) => parsed.data);
+    expect(verdicts.length).toBe(8);
+    expect(verdicts.every((v) => v.verdict.verdict === "READY" && v.verdict.exitCode === 0)).toBe(
+      true,
+    );
+  });
 });
