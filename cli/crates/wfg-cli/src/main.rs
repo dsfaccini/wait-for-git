@@ -649,6 +649,11 @@ fn build_composite_spec(
     if default_pr == Some(0) {
         return Err("PR number must be positive".to_owned());
     }
+    if let Some(ref sha) = head
+        && sha.trim().is_empty()
+    {
+        return Err("--head must not be empty".to_owned());
+    }
     let timeout_secs = parse_timeout_secs(timeout_raw).map_err(|e| e.to_string())?;
     let since_seq = match &since {
         Some(raw) => Some(parse_cursor(raw).map_err(|e| e.to_string())?),
@@ -666,6 +671,12 @@ fn build_composite_spec(
     )
     .map_err(|e| e.to_string())?;
     let pr_numbers = composite.referenced_prs();
+    if head.is_some() && default_pr.is_none() && pr_numbers.len() > 1 {
+        return Err(
+            "--head is ambiguous on multi-PR expressions without --pr; pin a single PR expression or pass --pr <n>"
+                .to_owned(),
+        );
+    }
     Ok(WaitSpec {
         target: WaitTarget::Composite,
         repo,
@@ -677,6 +688,59 @@ fn build_composite_spec(
         composite: Some(Box::new(composite)),
         ..WaitSpec::default()
     })
+}
+
+fn reject_incompatible_pr_expr_flags(args: &PrArgs) -> Result<(), String> {
+    let mut bad: Vec<&str> = Vec::new();
+    if !args.prs.is_empty() {
+        bad.push("--prs");
+    }
+    if args.prs_file.is_some() {
+        bad.push("--prs-file");
+    }
+    if !args.ignore.is_empty() {
+        bad.push("--ignore");
+    }
+    if !args.await_check.is_empty() {
+        bad.push("--await-check");
+    }
+    if args.fail_fast {
+        bad.push("--fail-fast");
+    }
+    if args.allow_threads {
+        bad.push("--allow-threads");
+    }
+    if !args.quiet.is_empty() {
+        bad.push("--quiet");
+    }
+    if args.reviewer.is_some() {
+        bad.push("--reviewer");
+    }
+    if args.marker.is_some() {
+        bad.push("--marker");
+    }
+    if !args.exclude_author.is_empty() {
+        bad.push("--exclude-author");
+    }
+    if !args.added.is_empty() {
+        bad.push("--added");
+    }
+    if !args.removed.is_empty() {
+        bad.push("--removed");
+    }
+    if matches!(args.until, UntilArg::Complete) {
+        bad.push("--until complete");
+    }
+    if args.cancel_grace != "90s" {
+        bad.push("--cancel-grace");
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "flag(s) {} cannot be combined with a composite expression; encode them inside the expression instead",
+            bad.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn should_parse_pr_second_as_expr(raw: &str) -> bool {
@@ -720,6 +784,7 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
                 pr_numbers.push(num);
                 mode = parsed_mode;
             } else if should_parse_pr_second_as_expr(second) {
+                reject_incompatible_pr_expr_flags(args)?;
                 return build_composite_spec(
                     second,
                     Some(num),
@@ -740,6 +805,7 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
             if num == 0 {
                 return Err("PR number must be positive".to_owned());
             }
+            reject_incompatible_pr_expr_flags(args)?;
             return build_composite_spec(
                 third,
                 Some(num),
@@ -3017,5 +3083,62 @@ mod tests {
         let not_rewritten = preprocess_argv(vec!["wfg".to_owned(), "bogus".to_owned()]);
         assert_eq!(not_rewritten[1], "bogus");
         assert!(Cli::try_parse_from(not_rewritten).is_err());
+
+        // Incompatible flags rejected in composite mode.
+        let bad_flag_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ci green and threads resolved",
+            "--fail-fast",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse");
+        let Command::Pr(bad_flag_args) = bad_flag_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bad_flag_args, "acme/app".to_owned()).is_err());
+
+        let bad_cancel_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ci green and threads resolved",
+            "--cancel-grace",
+            "30s",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse");
+        let Command::Pr(bad_cancel_args) = bad_cancel_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bad_cancel_args, "acme/app".to_owned()).is_err());
+
+        assert!(
+            build_composite_spec(
+                "pr 10 merged and pr 11 mergeable",
+                None,
+                Some(String::new()),
+                false,
+                None,
+                "1h",
+                "acme/app".to_owned(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_composite_spec(
+                "pr 10 merged and pr 11 mergeable",
+                None,
+                Some("abc123".to_owned()),
+                false,
+                None,
+                "1h",
+                "acme/app".to_owned(),
+            )
+            .is_err()
+        );
     }
 }

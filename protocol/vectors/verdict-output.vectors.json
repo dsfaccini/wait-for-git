@@ -322,6 +322,37 @@
         "pendingChecks": [],
         "reason": "upstream unavailable"
       }
+    },
+    {
+      "name": "composite_decided_by_and_clauses",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:expr",
+        "cursor": "seq_63",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "comment received",
+        "decidedBy": ["pr42_comment_new"],
+        "clauses": [
+          {
+            "id": "pr42_ci_failed",
+            "prNumber": 42,
+            "predicate": "ci_failed",
+            "value": "false",
+            "reason": "ALL_CHECKS_GREEN"
+          },
+          {
+            "id": "pr42_comment_new",
+            "prNumber": 42,
+            "predicate": "comment_new",
+            "value": "true",
+            "reason": "comment by bob",
+            "seq": 63
+          }
+        ]
+      }
     }
   ],
   "invalid": [
@@ -402,6 +433,24 @@
             "kind": "check_run",
             "conclusion": "failure",
             "url": "javascript:alert(1)"
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_clause_value",
+      "payload": {
+        "verdict": "READY",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:expr",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "clauses": [
+          {
+            "id": "pr42_draft",
+            "predicate": "draft",
+            "value": "maybe"
           }
         ]
       }

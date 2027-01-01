@@ -478,4 +478,232 @@ describe("evaluateCompositePredicate", () => {
       expect(failAfter.output.reason).toBe("STAGE_DEADLINE_EXCEEDED");
     }
   });
+
+  it("keeps unknown dominant in either and across pending/empty CI leaves", () => {
+    // not (draft or mergeable) with draft=false, mergeable=UNKNOWN -> unknown (pending)
+    const unknownMergeState = makeSeededState([
+      { number: 42, headSha: SHA_1, draft: false, mergeable: "UNKNOWN" },
+    ]);
+    const resUnknownOr = evaluatePredicate(
+      unknownMergeState,
+      {
+        kind: "composite",
+        version: 1,
+        expr: {
+          op: "negate",
+          child: {
+            op: "either",
+            children: [
+              { op: "leaf", id: "l_draft", prNumber: 42, spec: { predicate: "draft" } },
+              { op: "leaf", id: "l_mergeable", prNumber: 42, spec: { predicate: "mergeable" } },
+            ],
+          },
+        },
+      },
+      BASE_MS,
+    );
+    expect(resUnknownOr.status).toBe("pending");
+
+    // not ci failed on 0-check PR -> unknown (pending)
+    const noChecksState = makeSeededState([{ number: 42, headSha: SHA_1 }]);
+    const resNoChecks = evaluatePredicate(
+      noChecksState,
+      {
+        kind: "composite",
+        version: 1,
+        expr: {
+          op: "negate",
+          child: { op: "leaf", id: "l_ci_failed", prNumber: 42, spec: { predicate: "ci_failed" } },
+        },
+      },
+      BASE_MS,
+    );
+    expect(resNoChecks.status).toBe("pending");
+
+    // not ci failed and not ci green on pending check PR -> unknown (pending)
+    const pendingCiState = applyNormalized(
+      noChecksState,
+      "check_run",
+      "del-pend-1",
+      {
+        action: "queued",
+        repository: { full_name: "acme/app" },
+        sender: { login: "github-actions[bot]", type: "Bot" },
+        check_run: {
+          id: 202,
+          name: "build",
+          head_sha: SHA_1,
+          status: "in_progress",
+          conclusion: null,
+          started_at: isoAt(-2_000),
+          pull_requests: [{ number: 42 }],
+        },
+      },
+      isoAt(-2_000),
+    );
+    expect(
+      evaluatePredicate(
+        pendingCiState,
+        {
+          kind: "composite",
+          version: 1,
+          expr: {
+            op: "negate",
+            child: { op: "leaf", id: "l_ci_failed", prNumber: 42, spec: { predicate: "ci_failed" } },
+          },
+        },
+        BASE_MS,
+      ).status,
+    ).toBe("pending");
+    expect(
+      evaluatePredicate(
+        pendingCiState,
+        {
+          kind: "composite",
+          version: 1,
+          expr: {
+            op: "negate",
+            child: { op: "leaf", id: "l_ci_green", prNumber: 42, spec: { predicate: "ci_green" } },
+          },
+        },
+        BASE_MS,
+      ).status,
+    ).toBe("pending");
+  });
+
+  it("handles not merged on closed-unmerged PR and closed/not closed on merged PR", () => {
+    const closedUnmerged = makeSeededState([
+      { number: 42, headSha: SHA_1, state: "CLOSED", merged: false },
+    ]);
+    const notMergedRes = evaluatePredicate(
+      closedUnmerged,
+      {
+        kind: "composite",
+        version: 1,
+        expr: {
+          op: "negate",
+          child: { op: "leaf", id: "l_merged", prNumber: 42, spec: { predicate: "merged" } },
+        },
+      },
+      BASE_MS,
+    );
+    expect(notMergedRes.status).toBe("terminal");
+    if (notMergedRes.status === "terminal") {
+      expect(notMergedRes.output.verdict).toBe("READY");
+      expect(notMergedRes.output.exitCode).toBe(EXIT_CODE.MATCH);
+      expect(notMergedRes.output.reason).toBe("NOT_MERGED");
+    }
+
+    const mergedPr = makeSeededState([
+      { number: 42, headSha: SHA_1, state: "MERGED", merged: true },
+    ]);
+    const closedTrue = evaluatePredicate(
+      mergedPr,
+      {
+        kind: "composite",
+        version: 1,
+        expr: { op: "leaf", id: "l_closed", prNumber: 42, spec: { predicate: "closed" } },
+      },
+      BASE_MS,
+    );
+    expect(closedTrue.status).toBe("terminal");
+    if (closedTrue.status === "terminal") {
+      expect(closedTrue.output.verdict).toBe("READY");
+      expect(closedTrue.output.reason).toBe("MERGED");
+    }
+    const notClosedFalse = evaluatePredicate(
+      mergedPr,
+      {
+        kind: "composite",
+        version: 1,
+        expr: {
+          op: "negate",
+          child: { op: "leaf", id: "l_closed", prNumber: 42, spec: { predicate: "closed" } },
+        },
+      },
+      BASE_MS,
+    );
+    expect(notClosedFalse.status).toBe("pending");
+  });
+
+  it("preserves holdFor state across simulated WebSocket rotation", async () => {
+    let now = BASE_MS;
+    const state = makeSeededState([{ number: 42, headSha: SHA_1, draft: true }]);
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const sentNew: string[] = [];
+    let attOld: unknown = null;
+    let attNew: unknown = null;
+    const sockOld: HibernatableSocketLike = {
+      send: () => undefined,
+      close: () => undefined,
+      serializeAttachment: (att: SocketAttachment) => {
+        attOld = att;
+      },
+      deserializeAttachment: () => attOld,
+    };
+    const sockNew: HibernatableSocketLike = {
+      send: (msg) => {
+        sentNew.push(msg);
+      },
+      close: () => undefined,
+      serializeAttachment: (att: SocketAttachment) => {
+        attNew = att;
+      },
+      deserializeAttachment: () => attNew,
+    };
+    let liveSockets: HibernatableSocketLike[] = [sockOld];
+    let alarm: number | null = null;
+    const core = new RepoHubCore(
+      sql,
+      { getWebSockets: () => liveSockets },
+      {
+        setAlarm: async (ts) => {
+          alarm = ts;
+        },
+        getAlarm: async () => alarm,
+        deleteAlarm: async () => {
+          alarm = null;
+        },
+      },
+      {
+        nowMs: () => now,
+        evaluateWaitTarget: (_repo, target, evalNowMs, context) =>
+          evaluatePredicate(state, target, evalNowMs, context),
+      },
+    );
+
+    const holdTarget: CompositeTarget = {
+      kind: "composite",
+      version: 1,
+      expr: {
+        op: "holdFor",
+        id: "hold_rot",
+        durationMs: 20_000,
+        child: { op: "leaf", id: "l_draft", prNumber: 42, spec: { predicate: "draft" } },
+      },
+    };
+    const syncFrame = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        { id: "w-rot", repo: "acme/app", mode: "realtime", waitTarget: holdTarget },
+      ],
+    });
+
+    await core.attachSocket(sockOld, { socketId: "old-sock", principalId: "user-1", nowMs: now });
+    await core.handleClientMessage(sockOld, syncFrame, now);
+    expect(alarm).toBe(BASE_MS + 20_000);
+
+    // Simulate WebSocket rotation at +12s.
+    now = BASE_MS + 12_000;
+    core.detachSocket("old-sock", now);
+    liveSockets = [sockNew];
+    await core.attachSocket(sockNew, { socketId: "new-sock", principalId: "user-1", nowMs: now });
+    await core.handleClientMessage(sockNew, syncFrame, now);
+
+    // Must preserve original armed due time (+20s), not reset to +32s.
+    expect(alarm).toBe(BASE_MS + 20_000);
+    now = BASE_MS + 20_000;
+    expect(core.evaluatePendingWaitTargets(now)).toBe(1);
+    expect(sentNew.some((f) => f.includes('"verdict":"READY"'))).toBe(true);
+  });
 });

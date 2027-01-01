@@ -51,6 +51,7 @@ export {
   SequenceCursorStateSchema,
   collectCompositeHeadShas,
   collectCompositePrNumbers,
+  collectLeafNodes,
   evaluateCompositePredicate,
   type CompositeEvalState,
   type SequenceCursorState,

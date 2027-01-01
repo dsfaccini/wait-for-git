@@ -1241,7 +1241,9 @@ impl WireWaitTarget {
             Self::Composite {
                 version,
                 expr,
+                head_sha,
                 default_pr_number,
+                label,
                 ..
             } => {
                 if *version != 1 {
@@ -1251,6 +1253,20 @@ impl WireWaitTarget {
                 }
                 if let Some(n) = default_pr_number {
                     check_pos(*n, "defaultPrNumber")?;
+                }
+                if let Some(sha) = head_sha
+                    && (sha.is_empty() || sha.len() > 128)
+                {
+                    return Err(ProtoError::InvalidFrame(
+                        "composite headSha must be 1..=128 characters".to_owned(),
+                    ));
+                }
+                if let Some(lbl) = label
+                    && (lbl.is_empty() || lbl.len() > 256)
+                {
+                    return Err(ProtoError::InvalidFrame(
+                        "composite label must be 1..=256 characters".to_owned(),
+                    ));
                 }
                 expr::validate_composite_expr(expr)
             }

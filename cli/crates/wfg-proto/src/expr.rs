@@ -1041,6 +1041,114 @@ pub fn validate_composite_expr(expr: &CompositeExpr) -> Result<(), ProtoError> {
     Ok(())
 }
 
+fn validate_bounded_string(value: &str, max_len: usize, field: &str) -> Result<(), ProtoError> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(ProtoError::InvalidFrame(format!(
+            "{field} must be 1..={max_len} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_bounded_list(
+    items: &[String],
+    max_items: usize,
+    max_len: usize,
+    field: &str,
+) -> Result<(), ProtoError> {
+    if items.len() > max_items {
+        return Err(ProtoError::InvalidFrame(format!(
+            "{field} may contain at most {max_items} entries"
+        )));
+    }
+    for item in items {
+        validate_bounded_string(item, max_len, field)?;
+    }
+    Ok(())
+}
+
+fn validate_leaf_spec(spec: &CompositeLeafPredicate) -> Result<(), ProtoError> {
+    match spec {
+        CompositeLeafPredicate::CiGreen {
+            except,
+            await_check,
+            ..
+        } => {
+            if let Some(list) = except {
+                validate_bounded_list(list, 16, 256, "except")?;
+            }
+            if let Some(list) = await_check {
+                validate_bounded_list(list, 16, 256, "awaitCheck")?;
+            }
+        }
+        CompositeLeafPredicate::CiFailed { except }
+        | CompositeLeafPredicate::CiComplete { except, .. } => {
+            if let Some(list) = except {
+                validate_bounded_list(list, 16, 256, "except")?;
+            }
+        }
+        CompositeLeafPredicate::ReviewApproved {
+            author,
+            exclude_author,
+            marker,
+        }
+        | CompositeLeafPredicate::ReviewChangesRequested {
+            author,
+            exclude_author,
+            marker,
+        }
+        | CompositeLeafPredicate::ReviewSubmitted {
+            author,
+            exclude_author,
+            marker,
+            ..
+        }
+        | CompositeLeafPredicate::CommentNew {
+            author,
+            exclude_author,
+            marker,
+        } => {
+            if let Some(a) = author {
+                validate_bounded_string(a, 128, "author")?;
+            }
+            if let Some(list) = exclude_author {
+                validate_bounded_list(list, 16, 128, "excludeAuthor")?;
+            }
+            if let Some(m) = marker {
+                validate_bounded_string(m, 256, "marker")?;
+            }
+        }
+        CompositeLeafPredicate::Quiet {
+            seconds,
+            exclude_author,
+            ..
+        } => {
+            if !(MIN_QUIET_SECS..=MAX_QUIET_SECS).contains(seconds) {
+                return Err(ProtoError::InvalidFrame(
+                    "quiet seconds must be in 1..=86400".to_owned(),
+                ));
+            }
+            if let Some(list) = exclude_author {
+                validate_bounded_list(list, 16, 128, "excludeAuthor")?;
+            }
+        }
+        CompositeLeafPredicate::LabelPresent { label }
+        | CompositeLeafPredicate::LabelAbsent { label }
+        | CompositeLeafPredicate::LabelAdded { label }
+        | CompositeLeafPredicate::LabelRemoved { label } => {
+            validate_bounded_string(label, 128, "label")?;
+        }
+        CompositeLeafPredicate::ThreadsResolved
+        | CompositeLeafPredicate::ThreadsOpen
+        | CompositeLeafPredicate::Draft
+        | CompositeLeafPredicate::Mergeable
+        | CompositeLeafPredicate::Merged
+        | CompositeLeafPredicate::Closed
+        | CompositeLeafPredicate::Queue => {}
+    }
+    Ok(())
+}
+
 fn validate_node(
     node: &CompositeExpr,
     depth: usize,
@@ -1060,32 +1168,28 @@ fn validate_node(
         CompositeExpr::Leaf {
             id,
             pr_number,
+            head_sha,
             spec,
             ..
         } => {
-            if id.is_empty() || id.len() > 64 {
-                return Err(ProtoError::InvalidFrame(
-                    "composite leaf id must be 1..=64 characters".to_owned(),
-                ));
-            }
+            validate_bounded_string(id, 64, "composite leaf id")?;
             if *pr_number == 0 {
                 return Err(ProtoError::InvalidFrame(
                     "composite leaf prNumber must be > 0".to_owned(),
                 ));
+            }
+            if let Some(sha) = head_sha {
+                validate_bounded_string(sha, 128, "composite leaf headSha")?;
             }
             if !seen_ids.insert(id.clone()) {
                 return Err(ProtoError::InvalidFrame(format!(
                     "duplicate composite node id '{id}'"
                 )));
             }
+            validate_leaf_spec(spec)?;
             *leaf_count += 1;
             distinct_prs.insert(*pr_number);
-            if let CompositeLeafPredicate::Quiet { seconds, .. } = spec {
-                if !(MIN_QUIET_SECS..=MAX_QUIET_SECS).contains(seconds) {
-                    return Err(ProtoError::InvalidFrame(
-                        "quiet seconds must be in 1..=86400".to_owned(),
-                    ));
-                }
+            if matches!(spec, CompositeLeafPredicate::Quiet { .. }) {
                 *timer_count += 1;
             }
             if inside_negate && spec.is_occurrence_only() {
@@ -1235,6 +1339,12 @@ pub fn validate_composite_target(target: &CompositeTarget) -> Result<(), ProtoEr
         return Err(ProtoError::InvalidFrame(
             "composite defaultPrNumber must be > 0".to_owned(),
         ));
+    }
+    if let Some(sha) = &target.head_sha {
+        validate_bounded_string(sha, 128, "composite headSha")?;
+    }
+    if let Some(label) = &target.label {
+        validate_bounded_string(label, 256, "composite label")?;
     }
     validate_composite_expr(&target.expr)
 }
@@ -1794,5 +1904,77 @@ mod tests {
                 .unwrap_or_else(|e| panic!("reparse failed '{formatted}': {e}"));
             assert_eq!(format_expr(&reparsed), formatted);
         }
+    }
+
+    #[test]
+    fn rejects_oversized_fields_and_lists_and_empty_head_sha() {
+        let seventeen_globs: Vec<String> = (0..17).map(|i| format!("chk-{i}")).collect();
+        let bad_except = CompositeExpr::Leaf {
+            id: "l1".to_owned(),
+            pr_number: 1,
+            head_sha: None,
+            follow_head: None,
+            spec: CompositeLeafPredicate::CiGreen {
+                except: Some(seventeen_globs),
+                await_check: None,
+                fail_fast: None,
+                startup_grace_ms: None,
+                cancel_grace_ms: None,
+            },
+        };
+        assert!(validate_composite_expr(&bad_except).is_err());
+
+        let empty_sha = CompositeTarget {
+            version: 1,
+            expr: CompositeExpr::Leaf {
+                id: "l1".to_owned(),
+                pr_number: 1,
+                head_sha: Some(String::new()),
+                follow_head: None,
+                spec: CompositeLeafPredicate::Draft,
+            },
+            head_sha: None,
+            follow_head: None,
+            default_pr_number: None,
+            since_seq: None,
+            label: None,
+        };
+        assert!(validate_composite_target(&empty_sha).is_err());
+
+        let oversized_label = CompositeTarget {
+            version: 1,
+            expr: CompositeExpr::Leaf {
+                id: "l1".to_owned(),
+                pr_number: 1,
+                head_sha: None,
+                follow_head: None,
+                spec: CompositeLeafPredicate::LabelPresent {
+                    label: "x".repeat(129),
+                },
+            },
+            head_sha: None,
+            follow_head: None,
+            default_pr_number: None,
+            since_seq: None,
+            label: None,
+        };
+        assert!(validate_composite_target(&oversized_label).is_err());
+
+        let oversized_target_label = CompositeTarget {
+            version: 1,
+            expr: CompositeExpr::Leaf {
+                id: "l1".to_owned(),
+                pr_number: 1,
+                head_sha: None,
+                follow_head: None,
+                spec: CompositeLeafPredicate::Draft,
+            },
+            head_sha: None,
+            follow_head: None,
+            default_pr_number: None,
+            since_seq: None,
+            label: Some("t".repeat(257)),
+        };
+        assert!(validate_composite_target(&oversized_target_label).is_err());
     }
 }

@@ -194,7 +194,7 @@ function minOptional(a: number | undefined, b: number | undefined): number | und
   return a < b ? a : b;
 }
 
-function collectLeafNodes(
+export function collectLeafNodes(
   expr: CompositeExpr,
   out: Extract<CompositeExpr, { readonly op: "leaf" }>[] = [],
 ): Extract<CompositeExpr, { readonly op: "leaf" }>[] {
@@ -321,6 +321,10 @@ function makeTerminalOutput(
   };
 }
 
+function capSha(sha: string): string {
+  return sha.length > 40 ? sha.slice(0, 40) : sha;
+}
+
 function checkHeadPinSupersession(
   state: RepoState,
   target: CompositeTarget,
@@ -333,15 +337,20 @@ function checkHeadPinSupersession(
         ? [target.defaultPrNumber]
         : collectCompositePrNumbers(target.expr);
     for (const prNumber of pinnedPrs) {
+      const prLeaves = leaves.filter((leaf) => leaf.prNumber === prNumber);
+      if (prLeaves.length > 0 && prLeaves.every((leaf) => leaf.followHead === true)) {
+        continue;
+      }
       const pr = dictGet(state.pullRequests, String(prNumber));
       if (pr !== undefined && pr.isPlaceholder !== true && pr.headSha.length > 0) {
         if (pr.headSha !== target.headSha) {
+          const reason = `head moved from ${capSha(target.headSha)} to ${capSha(pr.headSha)}`;
           const clause: ClauseResult = {
             id: `head_pr${prNumber}`,
             prNumber,
             predicate: "head_sha_pin",
             value: "false",
-            reason: `head moved from ${target.headSha} to ${pr.headSha}`,
+            reason,
           };
           return makeTerminalOutput(
             state,
@@ -368,12 +377,13 @@ function checkHeadPinSupersession(
     const pr = dictGet(state.pullRequests, String(leaf.prNumber));
     if (pr !== undefined && pr.isPlaceholder !== true && pr.headSha.length > 0) {
       if (pr.headSha !== leaf.headSha) {
+        const reason = `head moved from ${capSha(leaf.headSha)} to ${capSha(pr.headSha)}`;
         const clause: ClauseResult = {
           id: leaf.id,
           prNumber: leaf.prNumber,
           predicate: leaf.spec.predicate,
           value: "false",
-          reason: `head moved from ${leaf.headSha} to ${pr.headSha}`,
+          reason,
         };
         return makeTerminalOutput(
           state,
@@ -537,6 +547,17 @@ function evaluateLeaf(
           ...(url !== undefined ? { url } : {}),
         });
       }
+      if (ci.status === "pending") {
+        return leafResult(leaf, "unknown", {
+          reason: ci.reason,
+          pendingChecks: ci.pendingChecks,
+          failingChecks: ci.failingChecks,
+          failureHints: ci.failureHints,
+          ...(ci.nextCheckAtMs !== undefined ? { nextCheckAtMs: ci.nextCheckAtMs } : {}),
+          headSha,
+          ...(url !== undefined ? { url } : {}),
+        });
+      }
       if (ci.status === "failed" && leaf.spec.failFast === true) {
         return leafResult(leaf, "false", {
           reason: ci.reason,
@@ -570,7 +591,7 @@ function evaluateLeaf(
       const shaData = collectShaCiData(state, pr.headSha);
       const items = resolveEffectiveItemsForSha(shaData.workflowRuns, shaData.checkRuns);
       if (items.length === 0 && shaData.statuses.length === 0) {
-        return leafResult(leaf, "false", {
+        return leafResult(leaf, "unknown", {
           reason: "NO_CHECKS",
           headSha,
           ...(url !== undefined ? { url } : {}),
@@ -597,7 +618,14 @@ function evaluateLeaf(
           ...(url !== undefined ? { url } : {}),
         });
       }
-      return leafResult(leaf, "false", {
+      if (ci.status === "green") {
+        return leafResult(leaf, "false", {
+          reason: ci.reason,
+          headSha,
+          ...(url !== undefined ? { url } : {}),
+        });
+      }
+      return leafResult(leaf, "unknown", {
         reason: ci.reason,
         pendingChecks: ci.pendingChecks,
         ...(ci.nextCheckAtMs !== undefined ? { nextCheckAtMs: ci.nextCheckAtMs } : {}),
@@ -945,12 +973,18 @@ function evaluateLeaf(
       });
     }
 
-    case "closed":
-      return leafResult(leaf, pr.state === "CLOSED" ? "true" : "false", {
-        reason: pr.state === "CLOSED" ? "CLOSED" : "OPEN",
+    case "closed": {
+      const isClosedOrMerged = pr.state === "CLOSED" || pr.state === "MERGED" || pr.merged;
+      return leafResult(leaf, isClosedOrMerged ? "true" : "false", {
+        reason: isClosedOrMerged
+          ? pr.merged || pr.state === "MERGED"
+            ? "MERGED"
+            : "CLOSED"
+          : "OPEN",
         headSha,
         ...(url !== undefined ? { url } : {}),
       });
+    }
 
     case "queue": {
       const removalReason = getMergeQueueRemovalReason(state, pr);
@@ -1120,8 +1154,10 @@ function evaluateNode(
 
     case "either": {
       const collectedClauses: ClauseResult[] = [];
+      const pendingChecks: string[] = [];
+      const failingChecks: string[] = [];
+      const failureHints: FailureHint[] = [];
       let nextCheckAtMs: number | undefined;
-      let hasFalse = false;
       let hasUnknown = false;
       let firstTerminalNegative: TerminalOutcome | undefined;
       let firstTerminalDecided: readonly string[] = [];
@@ -1160,6 +1196,20 @@ function evaluateNode(
           };
         }
         if (res.terminalNegative !== undefined) {
+          if (res.terminalNegative.verdict === "USAGE_ERROR") {
+            return {
+              truth: "false",
+              terminalNegative: res.terminalNegative,
+              reason: res.terminalNegative.reason,
+              decidedBy: dedupeStrings(res.decidedBy),
+              clauses: collectedClauses,
+              pendingChecks: res.pendingChecks,
+              failingChecks: res.failingChecks,
+              failureHints: dedupeFailureHints(res.failureHints),
+              ...(res.headSha !== undefined ? { headSha: res.headSha } : {}),
+              ...(res.url !== undefined ? { url: res.url } : {}),
+            };
+          }
           if (firstTerminalNegative === undefined) {
             firstTerminalNegative = res.terminalNegative;
             firstTerminalDecided = res.decidedBy;
@@ -1167,13 +1217,22 @@ function evaluateNode(
           continue;
         }
         nonTerminalCount += 1;
+        for (const check of res.pendingChecks) {
+          if (!pendingChecks.includes(check)) {
+            pendingChecks.push(check);
+          }
+        }
+        for (const check of res.failingChecks) {
+          if (!failingChecks.includes(check)) {
+            failingChecks.push(check);
+          }
+        }
+        failureHints.push(...res.failureHints);
         nextCheckAtMs = minOptional(nextCheckAtMs, res.nextCheckAtMs);
         if (firstReason === undefined && res.reason !== undefined) {
           firstReason = res.reason;
         }
-        if (res.truth === "false") {
-          hasFalse = true;
-        } else if (res.truth === "unknown") {
+        if (res.truth === "unknown") {
           hasUnknown = true;
         }
       }
@@ -1196,13 +1255,13 @@ function evaluateNode(
       }
 
       return {
-        truth: hasFalse ? "false" : hasUnknown ? "unknown" : "false",
+        truth: hasUnknown ? "unknown" : "false",
         reason: firstReason ?? "AWAITING_BRANCH",
         decidedBy: [],
         clauses: collectedClauses,
-        pendingChecks: [],
-        failingChecks: [],
-        failureHints: [],
+        pendingChecks,
+        failingChecks,
+        failureHints: dedupeFailureHints(failureHints),
         ...(nextCheckAtMs !== undefined ? { nextCheckAtMs } : {}),
       };
     }
@@ -1229,6 +1288,18 @@ function evaluateNode(
               : flipped === "false"
                 ? "CLOSED"
                 : (res.reason ?? "UNKNOWN_STATE"),
+        };
+      }
+      if (
+        node.child.op === "leaf" &&
+        node.child.spec.predicate === "merged" &&
+        res.terminalNegative?.verdict === "CLOSED_UNMERGED"
+      ) {
+        const { terminalNegative: _ignored, ...rest } = res;
+        return {
+          ...rest,
+          truth: "true",
+          reason: "NOT_MERGED",
         };
       }
       if (res.terminalNegative !== undefined) {
@@ -1294,10 +1365,16 @@ function evaluateNode(
             if (nextStage !== undefined) {
               clearNestedNodeState(evalState, nextStage, `${path}.s${nextIndex}`);
             }
+            let maxMatchedSeq: number | undefined;
+            for (const clause of res.clauses) {
+              if (clause.seq !== undefined && (maxMatchedSeq === undefined || clause.seq > maxMatchedSeq)) {
+                maxMatchedSeq = clause.seq;
+              }
+            }
             cursor = {
               stageIndex: nextIndex,
               stageArmedAtMs: nowMs,
-              stageSinceSeq: state.lastSeq,
+              stageSinceSeq: maxMatchedSeq ?? state.lastSeq,
             };
             setKey(evalState.sequences, path, cursor);
             continue;

@@ -140,6 +140,68 @@
         "action": "published",
         "sinceSeq": 10
       }
+    },
+    {
+      "name": "composite_all_of_multi_pr",
+      "payload": {
+        "kind": "composite",
+        "version": 1,
+        "headSha": "1111111111111111111111111111111111111111",
+        "label": "pr#10:expr",
+        "expr": {
+          "op": "allOf",
+          "children": [
+            {
+              "op": "leaf",
+              "id": "pr10_merged",
+              "prNumber": 10,
+              "spec": { "predicate": "merged" }
+            },
+            {
+              "op": "leaf",
+              "id": "pr11_mergeable",
+              "prNumber": 11,
+              "spec": { "predicate": "mergeable" }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "composite_sequence_with_deadline_and_hold",
+      "payload": {
+        "kind": "composite",
+        "version": 1,
+        "defaultPrNumber": 42,
+        "expr": {
+          "op": "sequence",
+          "stages": [
+            {
+              "op": "deadline",
+              "id": "deadline_1",
+              "withinMs": 60000,
+              "otherwise": "wake",
+              "child": {
+                "op": "leaf",
+                "id": "pr42_ci_green",
+                "prNumber": 42,
+                "spec": { "predicate": "ci_green", "except": ["Gate: *"] }
+              }
+            },
+            {
+              "op": "holdFor",
+              "id": "hold_1",
+              "durationMs": 5000,
+              "child": {
+                "op": "leaf",
+                "id": "pr42_comment_new",
+                "prNumber": 42,
+                "spec": { "predicate": "comment_new", "marker": "ping" }
+              }
+            }
+          ]
+        }
+      }
     }
   ],
   "invalid": [
@@ -202,6 +264,46 @@
         "kind": "pr_quiet",
         "prNumber": 42,
         "quiet": []
+      }
+    },
+    {
+      "name": "composite_negate_occurrence_only",
+      "payload": {
+        "kind": "composite",
+        "version": 1,
+        "expr": {
+          "op": "negate",
+          "child": {
+            "op": "leaf",
+            "id": "pr42_comment_new",
+            "prNumber": 42,
+            "spec": { "predicate": "comment_new" }
+          }
+        }
+      }
+    },
+    {
+      "name": "composite_duplicate_id",
+      "payload": {
+        "kind": "composite",
+        "version": 1,
+        "expr": {
+          "op": "allOf",
+          "children": [
+            {
+              "op": "leaf",
+              "id": "dup",
+              "prNumber": 1,
+              "spec": { "predicate": "draft" }
+            },
+            {
+              "op": "leaf",
+              "id": "dup",
+              "prNumber": 2,
+              "spec": { "predicate": "merged" }
+            }
+          ]
+        }
       }
     }
   ]

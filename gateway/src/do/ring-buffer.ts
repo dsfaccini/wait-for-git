@@ -295,6 +295,9 @@ export class EventRingBuffer {
       // Column already exists on migrated Durable Objects.
     }
     this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_composite_states (subscription_key TEXT PRIMARY KEY, interest_sig TEXT NOT NULL, state_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    );
+    this.sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_pending_digests (interest_id TEXT NOT NULL, seq INTEGER NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (interest_id, seq))",
     );
     this.sql.exec(
@@ -563,6 +566,15 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
   private readonly waitChecks = new Map<
     string,
     { readonly socketId: string; readonly interestId: string; readonly checkAtMs: number }
+  >();
+  private readonly compositeStates = new Map<
+    string,
+    {
+      readonly subscriptionKey: string;
+      readonly interestSig: string;
+      readonly stateJson: string;
+      readonly updatedAtMs: number;
+    }
   >();
 
   public transactionSync<T>(fn: () => T): T {
@@ -1296,6 +1308,62 @@ export class InMemoryRepoHubSqlAdapter implements SqlStorageAdapter {
       for (const key of Array.from(this.waitChecks.keys())) {
         if (key.startsWith(prefix)) {
           this.waitChecks.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (
+      normalized ===
+      "SELECT INTEREST_SIG, STATE_JSON, UPDATED_AT_MS FROM REPO_HUB_COMPOSITE_STATES WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const row = this.compositeStates.get(subscriptionKey);
+      return row === undefined
+        ? []
+        : [
+            {
+              interest_sig: row.interestSig,
+              state_json: row.stateJson,
+              updated_at_ms: row.updatedAtMs,
+            },
+          ];
+    }
+
+    if (
+      normalized ===
+      "INSERT INTO REPO_HUB_COMPOSITE_STATES (SUBSCRIPTION_KEY, INTEREST_SIG, STATE_JSON, UPDATED_AT_MS) VALUES (?, ?, ?, ?) ON CONFLICT(SUBSCRIPTION_KEY) DO UPDATE SET INTEREST_SIG = EXCLUDED.INTEREST_SIG, STATE_JSON = EXCLUDED.STATE_JSON, UPDATED_AT_MS = EXCLUDED.UPDATED_AT_MS"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      const interestSig = expectStringParam(bindings[1], "interest_sig");
+      const stateJson = expectStringParam(bindings[2], "state_json");
+      const updatedAtMs = expectNumberParam(bindings[3], "updated_at_ms");
+      this.compositeStates.set(subscriptionKey, {
+        subscriptionKey,
+        interestSig,
+        stateJson,
+        updatedAtMs,
+      });
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_COMPOSITE_STATES WHERE SUBSCRIPTION_KEY = ?"
+    ) {
+      const subscriptionKey = expectStringParam(bindings[0], "subscription_key");
+      this.compositeStates.delete(subscriptionKey);
+      return [];
+    }
+
+    if (
+      normalized ===
+      "DELETE FROM REPO_HUB_COMPOSITE_STATES WHERE UPDATED_AT_MS < ?"
+    ) {
+      const cutoffMs = expectNumberParam(bindings[0], "cutoff_ms");
+      for (const [key, row] of this.compositeStates.entries()) {
+        if (row.updatedAtMs < cutoffMs) {
+          this.compositeStates.delete(key);
         }
       }
       return [];

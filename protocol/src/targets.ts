@@ -357,40 +357,46 @@ export type CompositeExpr =
       readonly child: CompositeExpr;
     };
 
-export const CompositeExprSchema: z.ZodType<CompositeExpr> = z.lazy(() =>
-  z.discriminatedUnion("op", [
-    z
-      .object({
-        op: z.literal("leaf"),
-        id: z.string().min(1).max(64),
-        prNumber: z.number().int().positive(),
-        headSha: z.string().min(1).max(128).optional(),
-        followHead: z.boolean().optional(),
-        spec: CompositeLeafPredicateSchema,
-      })
-      .strict(),
+const CompositeLeafSchema = z
+  .object({
+    op: z.literal("leaf"),
+    id: z.string().min(1).max(64),
+    prNumber: z.number().int().positive(),
+    headSha: z.string().min(1).max(128).optional(),
+    followHead: z.boolean().optional(),
+    spec: CompositeLeafPredicateSchema,
+  })
+  .strict();
+
+export function createCompositeExprSchema(remainingDepth: number): z.ZodType<CompositeExpr> {
+  if (remainingDepth <= 1) {
+    return CompositeLeafSchema;
+  }
+  const childSchema = createCompositeExprSchema(remainingDepth - 1);
+  return z.discriminatedUnion("op", [
+    CompositeLeafSchema,
     z
       .object({
         op: z.literal("allOf"),
-        children: z.array(CompositeExprSchema).min(2).max(COMPOSITE_MAX_LEAVES),
+        children: z.array(childSchema).min(2).max(COMPOSITE_MAX_LEAVES),
       })
       .strict(),
     z
       .object({
         op: z.literal("either"),
-        children: z.array(CompositeExprSchema).min(2).max(COMPOSITE_MAX_LEAVES),
+        children: z.array(childSchema).min(2).max(COMPOSITE_MAX_LEAVES),
       })
       .strict(),
     z
       .object({
         op: z.literal("negate"),
-        child: CompositeExprSchema,
+        child: childSchema,
       })
       .strict(),
     z
       .object({
         op: z.literal("sequence"),
-        stages: z.array(CompositeExprSchema).min(2).max(8),
+        stages: z.array(childSchema).min(2).max(8),
       })
       .strict(),
     z
@@ -402,7 +408,7 @@ export const CompositeExprSchema: z.ZodType<CompositeExpr> = z.lazy(() =>
           .int()
           .min(COMPOSITE_MIN_DURATION_MS)
           .max(COMPOSITE_MAX_DURATION_MS),
-        child: CompositeExprSchema,
+        child: childSchema,
       })
       .strict(),
     z
@@ -415,11 +421,14 @@ export const CompositeExprSchema: z.ZodType<CompositeExpr> = z.lazy(() =>
           .min(COMPOSITE_MIN_DURATION_MS)
           .max(COMPOSITE_MAX_DURATION_MS),
         otherwise: z.enum(["wake", "fail"]),
-        child: CompositeExprSchema,
+        child: childSchema,
       })
       .strict(),
-  ]),
-);
+  ]);
+}
+
+export const CompositeExprSchema: z.ZodType<CompositeExpr> =
+  createCompositeExprSchema(COMPOSITE_MAX_DEPTH);
 
 export interface CompositeValidationIssue {
   readonly path: readonly (string | number)[];

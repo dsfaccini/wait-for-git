@@ -256,4 +256,22 @@ describe("CompositeTargetSchema and VerdictOutput explanation fields", () => {
     });
     expect(res.success).toBe(false);
   });
+
+  it("rejects 1200-level deep nesting without overflowing the stack", () => {
+    let deep: CompositeExpr = {
+      op: "leaf",
+      id: "leaf_deep",
+      prNumber: 1,
+      spec: { predicate: "draft" },
+    };
+    for (let i = 0; i < 1_200; i += 1) {
+      deep = { op: "negate", child: deep };
+    }
+    const res = CompositeTargetSchema.safeParse({
+      kind: "composite",
+      version: 1,
+      expr: deep,
+    });
+    expect(res.success).toBe(false);
+  });
 });

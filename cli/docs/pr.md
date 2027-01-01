@@ -8,10 +8,21 @@ Canonical online documentation: https://waitforgit.dev/docs/cli/#pr
 
 ```sh
 wfg pr [<number>] [ready|ci|quiet|review|comment|label|queue|closed|explain] [OPTIONS]
+wfg pr <number> '<expression>' [OPTIONS]
+wfg pr <number> chain '<expression>' [OPTIONS]
+wfg expr '<expression>' [--pr <number>] [OPTIONS]
+wfg '<expression>' [OPTIONS]
+wfg check '<expression>' [--pr <number>] [--json]
 wfg pr --prs 42,43 ready [OPTIONS]
 wfg pr --prs-file prs.txt ready [OPTIONS]
 wfg explain [--repo <owner/name>] [--pr <number>] [--head <sha>] [--ignore <glob>] [--quiet <stream>=<duration>] [--json]
 ```
+
+## Reactive Composite Expressions
+
+Use `wfg expr`, `wfg pr <number> '<expression>'`, `wfg pr <number> chain '<expression>'`, or shorthand `wfg '<expression>'` to combine predicates across one or more PRs (`and`, `or`, `not`, `then`, `for <duration>`, `within <duration> [otherwise wake|fail]`). Run `wfg check '<expression>' [--pr <n>] [--json]` to parse and validate offline without contacting the Gateway. JSON `VerdictOutput` responses include optional `decidedBy` and `clauses` fields identifying which clauses decided the outcome.
+
+Incompatible single-mode flags (`--ignore`, `--fail-fast`, `--allow-threads`, `--quiet`, `--reviewer`, `--marker`, `--exclude-author`, `--added`, `--removed`, `--until complete`, `--cancel-grace`, `--prs`, `--prs-file`) are rejected with exit `2` in composite mode; express them inside the expression instead.
 
 With `--prs` or `--prs-file`, `wfg` waits until all listed PRs pass, or fails fast on the first negative or blocked PR. If omitted, the mode defaults to `ready` and `--repo` is resolved from `git remote get-url origin`.
 
