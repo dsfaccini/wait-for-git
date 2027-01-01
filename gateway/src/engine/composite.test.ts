@@ -693,12 +693,47 @@ describe("evaluateCompositePredicate", () => {
     await core.handleClientMessage(sockOld, syncFrame, now);
     expect(alarm).toBe(BASE_MS + 20_000);
 
-    // Simulate WebSocket rotation at +12s.
+    // Sibling waiter sync on same socket with updated `since` cursor must not reset holdFor.
+    now = BASE_MS + 5_000;
+    const siblingSyncFrame = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "w-rot",
+          repo: "acme/app",
+          since: "seq_5",
+          mode: "realtime",
+          waitTarget: holdTarget,
+        },
+        {
+          id: "w-sibling",
+          repo: "acme/app",
+          mode: "realtime",
+          waitTarget: { kind: "pr_closed", prNumber: 99 },
+        },
+      ],
+    });
+    await core.handleClientMessage(sockOld, siblingSyncFrame, now);
+    expect(alarm).toBe(BASE_MS + 20_000);
+
+    // Simulate WebSocket rotation at +12s with advanced `since` cursor from wfg-mux.
     now = BASE_MS + 12_000;
     core.detachSocket("old-sock", now);
     liveSockets = [sockNew];
     await core.attachSocket(sockNew, { socketId: "new-sock", principalId: "user-1", nowMs: now });
-    await core.handleClientMessage(sockNew, syncFrame, now);
+    const rotatedSyncFrame = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "w-rot",
+          repo: "acme/app",
+          since: "seq_12",
+          mode: "realtime",
+          waitTarget: holdTarget,
+        },
+      ],
+    });
+    await core.handleClientMessage(sockNew, rotatedSyncFrame, now);
 
     // Must preserve original armed due time (+20s), not reset to +32s.
     expect(alarm).toBe(BASE_MS + 20_000);

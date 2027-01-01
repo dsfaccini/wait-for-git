@@ -354,7 +354,6 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
               break;
             case "review_approved":
             case "review_changes_requested":
-            case "review_submitted":
               if (Object.keys(pr.reviews).length === 0) {
                 return true;
               }

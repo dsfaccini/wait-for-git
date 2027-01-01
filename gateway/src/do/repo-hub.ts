@@ -281,6 +281,19 @@ function canonicalInterestJson(interest: Interest): string {
   return JSON.stringify(canonicalizeValue(interest));
 }
 
+function canonicalInterestIdentityJson(interest: Interest): string {
+  if (interest.waitTarget !== undefined) {
+    return JSON.stringify(
+      canonicalizeValue({
+        id: interest.id,
+        repo: interest.repo.toLowerCase(),
+        waitTarget: interest.waitTarget,
+      }),
+    );
+  }
+  return canonicalInterestJson(interest);
+}
+
 function deduplicateInterests(interests: readonly Interest[]): Interest[] {
   const map = new Map<string, Interest>();
   for (const interest of interests) {
@@ -741,7 +754,7 @@ export class RepoHubCore {
         for (const item of existingInterests) {
           existingByKey.set(
             `${item.id}\0${item.repo.toLowerCase()}`,
-            canonicalInterestJson(item),
+            canonicalInterestIdentityJson(item),
           );
         }
         const nextByPairKey = new Map<string, Interest>();
@@ -759,7 +772,7 @@ export class RepoHubCore {
         nextInterests = deduped;
         addedInterests = deduped.filter((item) => {
           const prevCanonical = existingByKey.get(`${item.id}\0${item.repo.toLowerCase()}`);
-          return prevCanonical !== canonicalInterestJson(item);
+          return prevCanonical !== canonicalInterestIdentityJson(item);
         });
       } else if (frame.type === "interest.add") {
         const dedupedIncoming = deduplicateInterests(frame.interests);
@@ -855,7 +868,7 @@ export class RepoHubCore {
               item.id === removed.id &&
               item.repo.toLowerCase() === removed.repo.toLowerCase() &&
               item.waitTarget?.kind === "composite" &&
-              canonicalInterestJson(item) === canonicalInterestJson(removed),
+              canonicalInterestIdentityJson(item) === canonicalInterestIdentityJson(removed),
           );
           if (!replacedBySameComposite) {
             this.deletePersistedCompositeState(removedSubKey);
@@ -2010,6 +2023,7 @@ export class RepoHubCore {
   private loadPersistedCompositeState(
     subscriptionKey: string,
     interestSig: string,
+    nowMs: number,
   ): string | null {
     const rows = this.sql.exec(
       "SELECT interest_sig, state_json, updated_at_ms FROM repo_hub_composite_states WHERE subscription_key = ?",
@@ -2021,7 +2035,16 @@ export class RepoHubCore {
     }
     const storedSig = row["interest_sig"];
     const stateJson = row["state_json"];
-    if (typeof storedSig !== "string" || typeof stateJson !== "string") {
+    const updatedAtMs = row["updated_at_ms"];
+    if (
+      typeof storedSig !== "string" ||
+      typeof stateJson !== "string" ||
+      typeof updatedAtMs !== "number" ||
+      !Number.isFinite(updatedAtMs)
+    ) {
+      return null;
+    }
+    if (nowMs - updatedAtMs >= RepoHubCore.COMPOSITE_STATE_TTL_MS) {
       return null;
     }
     return storedSig === interestSig ? stateJson : null;
@@ -2064,7 +2087,7 @@ export class RepoHubCore {
     );
     this.savePersistedCompositeState(
       buildSubscriptionKey(principalId, interest.id, interest.repo),
-      canonicalInterestJson(interest),
+      canonicalInterestIdentityJson(interest),
       nextJson,
       nowMs,
     );
@@ -2122,7 +2145,7 @@ export class RepoHubCore {
     const existingCreatedAtBySignature = new Map<string, number>();
     const existingCompositeBySignature = new Map<string, string>();
     for (const record of existingRecords) {
-      const sig = `${record.interest.id}\0${record.interest.repo.toLowerCase()}\0${canonicalInterestJson(record.interest)}`;
+      const sig = `${record.interest.id}\0${record.interest.repo.toLowerCase()}\0${canonicalInterestIdentityJson(record.interest)}`;
       if (record.createdAtMs !== undefined) {
         existingCreatedAtBySignature.set(sig, record.createdAtMs);
       }
@@ -2146,14 +2169,14 @@ export class RepoHubCore {
     );
     const armedAtById = new Map<string, number>();
     for (const interest of interests) {
-      const canonicalSig = canonicalInterestJson(interest);
+      const canonicalSig = canonicalInterestIdentityJson(interest);
       const sig = `${interest.id}\0${interest.repo.toLowerCase()}\0${canonicalSig}`;
       let createdAtMs = existingCreatedAtBySignature.get(sig) ?? nowMs;
       let compositeStateJson = existingCompositeBySignature.get(sig) ?? null;
       if (interest.waitTarget?.kind === "composite") {
         const subKey = buildSubscriptionKey(principalId, interest.id, interest.repo);
         if (compositeStateJson === null) {
-          const restored = this.loadPersistedCompositeState(subKey, canonicalSig);
+          const restored = this.loadPersistedCompositeState(subKey, canonicalSig, nowMs);
           if (restored !== null) {
             compositeStateJson = restored;
             try {
