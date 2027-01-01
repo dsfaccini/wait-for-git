@@ -21,7 +21,7 @@ import {
   mergeRepoSnapshot,
   type RepoState,
 } from "./engine/index.js";
-import { RepoHubDO, type Env, type RepoHubContextLike } from "./index.js";
+import { RepoHubDO, extractSnapshotHints, needsSnapshotSeeding, type Env, type RepoHubContextLike } from "./index.js";
 import { normalizeGitHubWebhook } from "./webhooks/index.js";
 
 const SHA_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1757,5 +1757,153 @@ describe("GitHub App installation auth and snapshot seeding", () => {
     // Retry alarm must remain scheduled instead of dropping waitTargetCheckAtMs.
     const nextAlarm = await harness.getAlarm();
     expect(nextAlarm).toBe(now + 5_000);
+  });
+
+  it("extracts all referenced PR numbers and headShas from composite targets", () => {
+    const hints = extractSnapshotHints({
+      kind: "composite",
+      version: 1,
+      headSha: SHA_A,
+      expr: {
+        op: "allOf",
+        children: [
+          {
+            op: "leaf",
+            id: "pr10_merged",
+            prNumber: 10,
+            headSha: SHA_B,
+            spec: { predicate: "merged" },
+          },
+          {
+            op: "leaf",
+            id: "pr11_mergeable",
+            prNumber: 11,
+            spec: { predicate: "mergeable" },
+          },
+        ],
+      },
+    });
+    expect(hints.prNumbers).toEqual([10, 11]);
+    expect(hints.headShas).toEqual([SHA_A, SHA_B]);
+  });
+
+  it("checks leaf-aware needsSnapshotSeeding for composite targets and withholds evaluation before seeding", async () => {
+    const barePrState = createRepoState("acme/app", {
+      repo: "acme/app",
+      capturedAt: BASE_ISO,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "UNKNOWN",
+          headSha: SHA_A,
+          labels: [],
+          updatedAt: BASE_ISO,
+          reviews: [],
+          threads: [],
+          comments: [],
+        },
+      ],
+    });
+    expect(
+      needsSnapshotSeeding(barePrState, {
+        kind: "composite",
+        version: 1,
+        expr: { op: "leaf", id: "l1", prNumber: 42, spec: { predicate: "ci_green" } },
+      }),
+    ).toBe(true);
+    expect(
+      needsSnapshotSeeding(barePrState, {
+        kind: "composite",
+        version: 1,
+        expr: { op: "leaf", id: "l2", prNumber: 42, spec: { predicate: "threads_resolved" } },
+      }),
+    ).toBe(true);
+    expect(
+      needsSnapshotSeeding(barePrState, {
+        kind: "composite",
+        version: 1,
+        expr: { op: "leaf", id: "l3", prNumber: 42, spec: { predicate: "mergeable" } },
+      }),
+    ).toBe(true);
+    expect(
+      needsSnapshotSeeding(barePrState, {
+        kind: "composite",
+        version: 1,
+        expr: { op: "leaf", id: "l4", prNumber: 42, spec: { predicate: "review_approved" } },
+      }),
+    ).toBe(true);
+
+    // Ensure RepoHubDO withholds sequence state mutation while waiting for initial snapshot seed.
+    const now = BASE_TIME_MS;
+    const seedGate = createDeferred<void>();
+    const harness = createTestDoHarness({
+      nowMs: () => now,
+      snapshotFetcher: {
+        fetchSnapshot: async () => {
+          await seedGate.promise;
+          return {
+            repo: "acme/app",
+            capturedAt: BASE_ISO,
+            pullRequests: [
+              {
+                number: 42,
+                state: "OPEN",
+                draft: false,
+                merged: false,
+                mergeable: "MERGEABLE",
+                headSha: SHA_A,
+                labels: [],
+                unresolvedThreads: 0,
+                updatedAt: BASE_ISO,
+                reviews: [],
+                threads: [],
+                comments: [],
+              },
+            ],
+            checkRuns: [
+              {
+                id: 1,
+                name: "ci",
+                headSha: SHA_A,
+                status: "completed",
+                conclusion: "success",
+                updatedAt: BASE_ISO,
+              },
+            ],
+          };
+        },
+      },
+    });
+    const sock = await harness.connectSocket("s-seq-seed");
+    await harness.sendSync(sock, "w-seq-seed", "acme/app", {
+      kind: "composite",
+      version: 1,
+      expr: {
+        op: "sequence",
+        stages: [
+          { op: "leaf", id: "s1", prNumber: 42, spec: { predicate: "ci_green" } },
+          { op: "leaf", id: "s2", prNumber: 42, spec: { predicate: "comment_new" } },
+        ],
+      },
+    });
+    const rowsBefore = harness.ctx.storage.sql
+      .exec(
+        "SELECT composite_state_json FROM repo_hub_socket_interests WHERE socket_id = ? AND interest_id = ?",
+        "s-seq-seed",
+        "w-seq-seed",
+      )
+      .toArray();
+    expect(rowsBefore.length).toBe(1);
+    const rawState = String(rowsBefore[0]?.["composite_state_json"] ?? "{}");
+    const parsedBefore = z
+      .object({ sequences: z.record(z.string(), z.unknown()) })
+      .parse(JSON.parse(rawState));
+    expect(Object.keys(parsedBefore.sequences).length).toBe(0);
+
+    seedGate.resolve();
+    await harness.flushWaitUntil();
   });
 });

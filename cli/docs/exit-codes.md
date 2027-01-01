@@ -43,6 +43,8 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 - `url` — optional GitHub URL
 - `nextHint` — optional follow-up command hint
 - `failureHints` — optional array of attempt-aware failure hint objects (`name`, `kind`, `conclusion`, optional `runId`, `runAttempt`, `checkRunId`, `appSlug`, `url`, `logCommand`)
+- `decidedBy` — optional array of deciding composite clause IDs (e.g., `["pr42_comment_new"]`)
+- `clauses` — optional array of per-clause evaluation results (`id`, optional `prNumber`, `predicate`, `value`, optional `reason`, `dueAtMs`, `seq`)
 
 ## Continuous Watch JSON Fields (`DigestBatch`)
 

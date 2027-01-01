@@ -18,6 +18,7 @@ import {
   type Verdict,
   type WaitTarget,
 } from "@wfg/protocol";
+import { evaluateCompositePredicate } from "./composite.js";
 import { z } from "zod";
 import {
   compareIsoTimestamps,
@@ -37,6 +38,8 @@ const PLACEHOLDER_UPDATED_AT = "1970-01-01T00:00:00.000Z";
 
 export interface EvaluatePredicateContext {
   readonly armedAtMs?: number;
+  readonly compositeStateJson?: string;
+  readonly onCompositeStateChange?: (nextJson: string) => void;
 }
 
 export interface ExplainPullRequestOptions {
@@ -286,7 +289,7 @@ function isNonPassingConclusion(conclusion: string | null): boolean {
   return conclusion !== null && !PASSING_CONCLUSIONS.includes(conclusion);
 }
 
-function resolveEffectiveItemsForSha(
+export function resolveEffectiveItemsForSha(
   workflowRuns: readonly WorkflowRunRecord[],
   checkRuns: readonly CheckRunRecord[],
 ): readonly CheckLikeItem[] {
@@ -578,7 +581,7 @@ function pending(
   };
 }
 
-function getMergeQueueRemovalReason(
+export function getMergeQueueRemovalReason(
   state: RepoState,
   pr: PullRequestRecord,
 ): string | undefined {
@@ -667,7 +670,7 @@ function getPendingDeploymentsForRun(
   return found;
 }
 
-function getUnresolvedThreadCount(pr: PullRequestRecord): number {
+export function getUnresolvedThreadCount(pr: PullRequestRecord): number {
   const threadEntries = Object.values(pr.threads);
   const enumeratedUnresolved = threadEntries.filter((thread) => !thread.isResolved).length;
   if (pr.unresolvedThreadsCount !== undefined) {
@@ -676,7 +679,7 @@ function getUnresolvedThreadCount(pr: PullRequestRecord): number {
   return enumeratedUnresolved;
 }
 
-function getLatestDecisiveReviewsByAuthor(
+export function getLatestDecisiveReviewsByAuthor(
   reviews: readonly ReviewRecord[],
 ): readonly ReviewRecord[] {
   const byAuthor = new Map<string, ReviewRecord[]>();
@@ -715,7 +718,7 @@ function getLatestDecisiveReviewsByAuthor(
   return results;
 }
 
-function hasUnresolvedChangesRequested(reviews: readonly ReviewRecord[]): boolean {
+export function hasUnresolvedChangesRequested(reviews: readonly ReviewRecord[]): boolean {
   const orderedByAuthor = new Map<string, ReviewRecord[]>();
   for (const review of reviews) {
     if (review.state === "PENDING") {
@@ -747,7 +750,7 @@ function hasUnresolvedChangesRequested(reviews: readonly ReviewRecord[]): boolea
   return false;
 }
 
-function matchesActorFilter(
+export function matchesActorFilter(
   actor: string | undefined,
   includeAuthor: string | undefined,
   excludeAuthors: readonly string[] | undefined,
@@ -774,7 +777,7 @@ function normalizeMarkerToken(value: string): string {
   return trimmed;
 }
 
-function matchesMarkerFilter(
+export function matchesMarkerFilter(
   markers: readonly string[],
   requiredMarker: string | undefined,
 ): boolean {
@@ -797,7 +800,7 @@ interface CiEvaluationOutcome {
   readonly nextCheckAtMs?: number;
 }
 
-function evaluateCiCollection(params: {
+export function evaluateCiCollection(params: {
   readonly repo: string;
   readonly items: readonly CheckLikeItem[];
   readonly statuses: readonly CommitStatusRecord[];
@@ -1036,7 +1039,7 @@ function evaluateCiCollection(params: {
   };
 }
 
-function collectShaCiData(
+export function collectShaCiData(
   state: RepoState,
   headSha: string,
 ): {
@@ -1192,7 +1195,7 @@ function findLatestQuietActivityMs(
   return latest;
 }
 
-function evaluateQuietRequirements(
+export function evaluateQuietRequirements(
   state: RepoState,
   pr: PullRequestRecord,
   quietReqs: readonly QuietReq[] | undefined,
@@ -1272,6 +1275,8 @@ function formatTargetLabel(target: WaitTarget): string {
       return target.environment !== undefined ? `deploy:${target.environment}` : "deploy";
     case "event":
       return target.action !== undefined ? `event:${target.eventType}.${target.action}` : `event:${target.eventType}`;
+    case "composite":
+      return target.label ?? "composite";
   }
 }
 
@@ -2551,5 +2556,8 @@ export function evaluatePredicate(
         ...(matched.url !== undefined ? { url: matched.url } : {}),
       });
     }
+
+    case "composite":
+      return evaluateCompositePredicate(state, target, nowMs, context);
   }
 }

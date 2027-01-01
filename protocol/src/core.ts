@@ -150,6 +150,20 @@ export const FailureHintSchema = z.object({
 
 export type FailureHint = z.infer<typeof FailureHintSchema>;
 
+export const ClauseValueSchema = z.enum(["true", "false", "unknown"]);
+export type ClauseValue = z.infer<typeof ClauseValueSchema>;
+
+export const ClauseResultSchema = z.object({
+  id: z.string().min(1).max(64),
+  prNumber: z.number().int().positive().optional(),
+  predicate: z.string().min(1).max(128),
+  value: ClauseValueSchema,
+  reason: z.string().min(1).max(256).optional(),
+  dueAtMs: z.number().int().nonnegative().optional(),
+  seq: z.number().int().nonnegative().optional(),
+});
+export type ClauseResult = z.infer<typeof ClauseResultSchema>;
+
 export const VerdictOutputSchema = z.object({
   verdict: VerdictSchema,
   exitCode: z.number().int().min(0).max(6),
@@ -164,6 +178,8 @@ export const VerdictOutputSchema = z.object({
   url: SafeHttpUrlSchema.optional(),
   nextHint: z.string().optional(),
   failureHints: z.array(FailureHintSchema).optional(),
+  decidedBy: z.array(z.string().min(1).max(64)).max(32).optional(),
+  clauses: z.array(ClauseResultSchema).max(32).optional(),
 });
 
 export type VerdictOutput = z.infer<typeof VerdictOutputSchema>;

@@ -46,3 +46,13 @@ export {
   type ExplainPullRequestOptions,
   type PrExplain,
 } from "./predicates.js";
+export {
+  CompositeEvalStateSchema,
+  SequenceCursorStateSchema,
+  collectCompositeHeadShas,
+  collectCompositePrNumbers,
+  collectLeafNodes,
+  evaluateCompositePredicate,
+  type CompositeEvalState,
+  type SequenceCursorState,
+} from "./composite.js";

@@ -60,6 +60,7 @@ const VerdictLineSchema = z.object({
   repo: z.string(),
   target: z.string(),
   headSha: z.string().optional(),
+  decidedBy: z.array(z.string()).optional(),
 });
 
 const DigestLineSchema = z.object({
@@ -1068,5 +1069,135 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
     expect(quietVerdict.verdict).toBe("QUIET");
     expect(quietVerdict.exitCode).toBe(0);
     expect(quietVerdict.target).toBe("pr#42:quiet");
+
+    // 6. Reactive composite expressions end-to-end across Rust CLI -> TS Gateway.
+    const compositePrProc = spawnWfg([
+      "pr",
+      "42",
+      'ci green except "Gate: *" and threads resolved',
+      "--repo",
+      "acme/app",
+      "--timeout",
+      "15s",
+      "--json",
+    ]);
+    const compositePrExit = await compositePrProc.waitForExit(15_000);
+    expect(compositePrExit, `composite pr stderr=${compositePrProc.stderr()}`).toBe(0);
+    const compositePrVerdict = VerdictLineSchema.parse(
+      JSON.parse(compositePrProc.stdout().trim()),
+    );
+    expect(compositePrVerdict.verdict).toBe("READY");
+    expect(compositePrVerdict.exitCode).toBe(0);
+
+    // Multi-PR shorthand: wfg 'pr 10 merged and pr 11 mergeable'
+    await sendSignedWebhook(baseUrl, "pull_request", "del-pr10-open", {
+      action: "opened",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "alice", type: "User" },
+      pull_request: {
+        number: 10,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: true,
+        head: { sha: SHA_1 },
+        updated_at: new Date().toISOString(),
+      },
+    });
+    await sendSignedWebhook(baseUrl, "pull_request", "del-pr11-open", {
+      action: "opened",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "alice", type: "User" },
+      pull_request: {
+        number: 11,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: true,
+        head: { sha: SHA_1 },
+        updated_at: new Date().toISOString(),
+      },
+    });
+    armedHistory = [];
+    const multiPrProc = spawnWfg([
+      "pr 10 merged and pr 11 mergeable",
+      "--repo",
+      "acme/app",
+      "--timeout",
+      "15s",
+      "--json",
+    ]);
+    await waitForArmed((interests) =>
+      interests.some(
+        (item) =>
+          item.repo === "acme/app" &&
+          item.waitTarget?.kind === "composite" &&
+          item.prNumbers?.includes(10) &&
+          item.prNumbers?.includes(11),
+      ),
+    );
+    await sendSignedWebhook(baseUrl, "pull_request", "del-pr10-merged", {
+      action: "closed",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "alice", type: "User" },
+      pull_request: {
+        number: 10,
+        state: "closed",
+        draft: false,
+        merged: true,
+        mergeable: true,
+        head: { sha: SHA_1 },
+        updated_at: new Date().toISOString(),
+      },
+    });
+    const multiPrExit = await multiPrProc.waitForExit(15_000);
+    expect(multiPrExit, `multi pr stderr=${multiPrProc.stderr()}`).toBe(0);
+    const multiPrVerdict = VerdictLineSchema.parse(JSON.parse(multiPrProc.stdout().trim()));
+    expect(multiPrVerdict.verdict).toBe("READY");
+    expect(multiPrVerdict.decidedBy).toContain("pr10_merged");
+    expect(multiPrVerdict.decidedBy).toContain("pr11_mergeable");
+
+    // Disjunction with decidedBy identifying the winning clause
+    armedHistory = [];
+    const orProc = spawnWfg([
+      "pr",
+      "42",
+      "ci failed or comment new",
+      "--repo",
+      "acme/app",
+      "--timeout",
+      "15s",
+      "--json",
+    ]);
+    await waitForArmed((interests) =>
+      interests.some(
+        (item) => item.repo === "acme/app" && item.waitTarget?.kind === "composite",
+      ),
+    );
+    await sendSignedWebhook(baseUrl, "issue_comment", "del-or-comment", {
+      action: "created",
+      installation: { id: 101 },
+      repository: { full_name: "acme/app" },
+      sender: { login: "bob", type: "User" },
+      issue: {
+        number: 42,
+        pull_request: { url: "https://api.github.com/repos/acme/app/pulls/42" },
+      },
+      comment: {
+        id: 888,
+        user: { login: "bob", type: "User" },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        body: "ping",
+      },
+    });
+    const orExit = await orProc.waitForExit(15_000);
+    expect(orExit, `or stderr=${orProc.stderr()}`).toBe(0);
+    const orVerdict = VerdictLineSchema.parse(JSON.parse(orProc.stdout().trim()));
+    expect(orVerdict.verdict).toBe("READY");
+    expect(orVerdict.decidedBy).toEqual(["pr42_comment_new"]);
   }, 120_000);
 });

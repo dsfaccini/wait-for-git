@@ -34,6 +34,9 @@ import {
 import {
   DEFAULT_MAX_EVENTS,
   applyWebhookEvent,
+  collectCompositeHeadShas,
+  collectCompositePrNumbers,
+  collectLeafNodes,
   compactRepoStateForStorage,
   createRepoState,
   dictGet,
@@ -198,6 +201,11 @@ export function extractSnapshotHints(target: WaitTarget): SnapshotTargetHints {
       };
     case "release":
       return {};
+    case "composite":
+      return {
+        prNumbers: collectCompositePrNumbers(target.expr),
+        headShas: collectCompositeHeadShas(target),
+      };
   }
 }
 
@@ -314,6 +322,49 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
     }
     case "release":
       return false;
+    case "composite": {
+      const leaves = collectLeafNodes(target.expr);
+      for (const leaf of leaves) {
+        const pr = dictGet(state.pullRequests, String(leaf.prNumber));
+        if (pr === undefined || pr.isPlaceholder === true || pr.headSha.length === 0) {
+          return true;
+        }
+        if (pr.state === "OPEN" && !pr.merged) {
+          switch (leaf.spec.predicate) {
+            case "ci_green":
+            case "ci_failed":
+            case "ci_complete":
+              if (!hasAnySignalForSha(state, pr.headSha)) {
+                return true;
+              }
+              break;
+            case "threads_resolved":
+            case "threads_open":
+              if (
+                pr.unresolvedThreadsCount === undefined &&
+                Object.keys(pr.threads).length === 0
+              ) {
+                return true;
+              }
+              break;
+            case "mergeable":
+              if (pr.mergeable === "UNKNOWN") {
+                return true;
+              }
+              break;
+            case "review_approved":
+            case "review_changes_requested":
+              if (Object.keys(pr.reviews).length === 0) {
+                return true;
+              }
+              break;
+            default:
+              break;
+          }
+        }
+      }
+      return false;
+    }
   }
 }
 
@@ -621,15 +672,31 @@ export class RepoHubDO implements DurableObject {
         },
         evaluateWaitTarget: (repo, target, nowMs, context) => {
           const state = this.getOrCreateState(repo);
+          const repoKey = repo.toLowerCase();
+          if (
+            target.kind === "composite" &&
+            this.getSnapshotFetcher() !== null &&
+            needsSnapshotSeeding(state, target) &&
+            !this.hasFreshSeed(repoKey, target, nowMs)
+          ) {
+            this.scheduleSeedTarget(repoKey, target, nowMs);
+            return {
+              status: "pending",
+              reason: "AWAITING_SNAPSHOT_SEED",
+              pendingChecks: [],
+              failingChecks: [],
+              nextCheckAtMs: nowMs + SEED_RETRY_BACKOFF_MS,
+            };
+          }
           const evaluation = evaluatePredicate(state, target, nowMs, context);
           if (
             evaluation.status === "terminal" &&
             isPositiveMatchVerdict(evaluation.output.verdict) &&
             this.getSnapshotFetcher() !== null &&
             needsSnapshotSeeding(state, target) &&
-            !this.hasFreshSeed(repo.toLowerCase(), target, nowMs)
+            !this.hasFreshSeed(repoKey, target, nowMs)
           ) {
-            this.scheduleSeedTarget(repo.toLowerCase(), target, nowMs);
+            this.scheduleSeedTarget(repoKey, target, nowMs);
             return {
               status: "pending",
               reason: "AWAITING_SNAPSHOT_SEED",

@@ -52,6 +52,10 @@ struct Cli {
 enum Command {
     /// Wait on one or more pull requests.
     Pr(PrArgs),
+    /// Wait on a reactive composite expression across one or more pull requests.
+    Expr(ExprArgs),
+    /// Parse and validate a composite expression offline without contacting the Gateway.
+    Check(CheckArgs),
     /// Inspect cached repository or pull request state and current blockers without waiting.
     Explain(ExplainArgs),
     /// Wait on a GitHub Actions workflow run.
@@ -128,6 +132,38 @@ struct CommonWaitFlags {
     /// Bypass the Local Multiplexer daemon and connect directly to the Gateway.
     #[arg(long)]
     no_mux: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExprArgs {
+    /// Reactive composite expression (e.g. `pr 10 merged and pr 11 mergeable`).
+    expression: String,
+    /// Default pull request number for clauses without an explicit `pr <n>` prefix.
+    #[arg(long)]
+    pr: Option<u64>,
+    /// Pin the wait to a specific commit SHA (returns exit 5 SUPERSEDED on new push).
+    #[arg(long)]
+    head: Option<String>,
+    /// Follow newly pushed head commits instead of exiting 5 SUPERSEDED.
+    #[arg(long)]
+    follow_head: bool,
+    /// Ignore occurrence events at or before the specified Sequence Cursor (`seq_<n>`).
+    #[arg(long)]
+    since: Option<String>,
+    #[command(flatten)]
+    common: CommonWaitFlags,
+}
+
+#[derive(Debug, Args)]
+struct CheckArgs {
+    /// Reactive composite expression to parse and validate offline.
+    expression: String,
+    /// Default pull request number for clauses without an explicit `pr <n>` prefix.
+    #[arg(long)]
+    pr: Option<u64>,
+    /// Emit structured JSON analysis on stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -601,6 +637,121 @@ fn validate_optional_cursor(since: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn build_composite_spec(
+    expression: &str,
+    default_pr: Option<u64>,
+    head: Option<String>,
+    follow_head: bool,
+    since: Option<String>,
+    timeout_raw: &str,
+    repo: String,
+) -> Result<WaitSpec, String> {
+    if default_pr == Some(0) {
+        return Err("PR number must be positive".to_owned());
+    }
+    if let Some(ref sha) = head
+        && sha.trim().is_empty()
+    {
+        return Err("--head must not be empty".to_owned());
+    }
+    let timeout_secs = parse_timeout_secs(timeout_raw).map_err(|e| e.to_string())?;
+    let since_seq = match &since {
+        Some(raw) => Some(parse_cursor(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let composite = wfg_proto::expr::compile_composite_target(
+        expression,
+        wfg_proto::expr::CompileOptions {
+            default_pr_number: default_pr,
+            head_sha: head.clone(),
+            follow_head,
+            since_seq,
+            label: default_pr.map(|n| format!("pr#{n}:expr")),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let pr_numbers = composite.referenced_prs();
+    if head.is_some() && default_pr.is_none() && pr_numbers.len() > 1 {
+        return Err(
+            "--head is ambiguous on multi-PR expressions without --pr; pin a single PR expression or pass --pr <n>"
+                .to_owned(),
+        );
+    }
+    Ok(WaitSpec {
+        target: WaitTarget::Composite,
+        repo,
+        pr_numbers,
+        head,
+        follow_head,
+        timeout_secs,
+        since,
+        composite: Some(Box::new(composite)),
+        ..WaitSpec::default()
+    })
+}
+
+fn reject_incompatible_pr_expr_flags(args: &PrArgs) -> Result<(), String> {
+    let mut bad: Vec<&str> = Vec::new();
+    if !args.prs.is_empty() {
+        bad.push("--prs");
+    }
+    if args.prs_file.is_some() {
+        bad.push("--prs-file");
+    }
+    if !args.ignore.is_empty() {
+        bad.push("--ignore");
+    }
+    if !args.await_check.is_empty() {
+        bad.push("--await-check");
+    }
+    if args.fail_fast {
+        bad.push("--fail-fast");
+    }
+    if args.allow_threads {
+        bad.push("--allow-threads");
+    }
+    if !args.quiet.is_empty() {
+        bad.push("--quiet");
+    }
+    if args.reviewer.is_some() {
+        bad.push("--reviewer");
+    }
+    if args.marker.is_some() {
+        bad.push("--marker");
+    }
+    if !args.exclude_author.is_empty() {
+        bad.push("--exclude-author");
+    }
+    if !args.added.is_empty() {
+        bad.push("--added");
+    }
+    if !args.removed.is_empty() {
+        bad.push("--removed");
+    }
+    if matches!(args.until, UntilArg::Complete) {
+        bad.push("--until complete");
+    }
+    if args.cancel_grace != "90s" {
+        bad.push("--cancel-grace");
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "flag(s) {} cannot be combined with a composite expression; encode them inside the expression instead",
+            bad.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn should_parse_pr_second_as_expr(raw: &str) -> bool {
+    raw.chars().any(|c| c.is_ascii_whitespace())
+        || raw.contains('(')
+        || matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "draft" | "mergeable" | "merged"
+        )
+}
+
 fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
     if args.prs.contains(&0) {
         return Err("PR number must be positive".to_owned());
@@ -629,8 +780,41 @@ fn build_pr_spec(args: &PrArgs, repo: String) -> Result<WaitSpec, String> {
             if num == 0 {
                 return Err("PR number must be positive".to_owned());
             }
-            pr_numbers.push(num);
-            mode = parse_pr_mode(second)?;
+            if let Ok(parsed_mode) = parse_pr_mode(second) {
+                pr_numbers.push(num);
+                mode = parsed_mode;
+            } else if should_parse_pr_second_as_expr(second) {
+                reject_incompatible_pr_expr_flags(args)?;
+                return build_composite_spec(
+                    second,
+                    Some(num),
+                    args.head.clone(),
+                    args.follow_head,
+                    args.since.clone(),
+                    &args.common.timeout,
+                    repo,
+                );
+            } else {
+                return Err(parse_pr_mode(second).expect_err("already failed"));
+            }
+        }
+        [first, second, third] if second.eq_ignore_ascii_case("chain") => {
+            let num: u64 = first
+                .parse()
+                .map_err(|_| format!("invalid PR number '{first}'"))?;
+            if num == 0 {
+                return Err("PR number must be positive".to_owned());
+            }
+            reject_incompatible_pr_expr_flags(args)?;
+            return build_composite_spec(
+                third,
+                Some(num),
+                args.head.clone(),
+                args.follow_head,
+                args.since.clone(),
+                &args.common.timeout,
+                repo,
+            );
         }
         _ => return Err("too many positional arguments for `wfg pr`".to_owned()),
     }
@@ -1824,8 +2008,101 @@ fn run_mux(args: MuxArgs, paths: &HostPaths) -> ProcessExitCode {
     }
 }
 
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "pr",
+    "expr",
+    "check",
+    "explain",
+    "run",
+    "status",
+    "issue",
+    "release",
+    "deploy",
+    "event",
+    "watch",
+    "mux",
+    "setup",
+    "doctor",
+    "update",
+    "uninstall",
+    "skill",
+    "docs",
+    "help",
+];
+
+fn preprocess_argv(mut argv: Vec<String>) -> Vec<String> {
+    if argv.len() >= 2 {
+        let first = &argv[1];
+        if !first.starts_with('-')
+            && !KNOWN_SUBCOMMANDS.contains(&first.as_str())
+            && (first.chars().any(|c| c.is_ascii_whitespace()) || first.contains('('))
+        {
+            argv.insert(1, "expr".to_owned());
+        }
+    }
+    argv
+}
+
+fn run_check(args: CheckArgs) -> ProcessExitCode {
+    if args.pr == Some(0) {
+        if args.json {
+            let payload = serde_json::json!({
+                "ok": false,
+                "error": "PR number must be positive",
+            });
+            println!("{payload}");
+        } else {
+            eprintln!("error: PR number must be positive");
+        }
+        return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+    }
+    let expr = match wfg_proto::expr::parse_expr(&args.expression, args.pr) {
+        Ok(e) => e,
+        Err(err) => {
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                println!("{payload}");
+            } else {
+                eprintln!("error: {err}");
+            }
+            return ProcessExitCode::from(ExitCode::UsageError.as_u8());
+        }
+    };
+    let analysis = wfg_proto::expr::analyze_expr(&expr);
+    if args.json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "canonical": analysis.canonical,
+            "referencedPrs": analysis.referenced_prs,
+            "leafIds": analysis.leaf_ids,
+            "timers": analysis.timers,
+            "depth": analysis.depth,
+            "leafCount": analysis.leaf_count,
+            "distinctTargets": analysis.distinct_targets,
+            "estimatedSnapshotReads": analysis.estimated_snapshot_reads,
+            "expr": expr,
+        });
+        println!("{payload}");
+    } else {
+        println!(
+            "OK {} prs={:?} leaves={} depth={} timers={} reads={}",
+            analysis.canonical,
+            analysis.referenced_prs,
+            analysis.leaf_count,
+            analysis.depth,
+            analysis.timers.len(),
+            analysis.estimated_snapshot_reads
+        );
+    }
+    ProcessExitCode::from(ExitCode::Match.as_u8())
+}
+
 fn main() -> ProcessExitCode {
-    let cli = Cli::parse();
+    let argv = preprocess_argv(std::env::args().collect());
+    let cli = Cli::parse_from(argv);
     let paths = HostPaths::from_env();
 
     match cli.command {
@@ -1918,6 +2195,41 @@ fn main() -> ProcessExitCode {
         Command::Setup(args) => run_setup(args, &paths),
         Command::Doctor(args) => run_doctor(args, &paths),
         Command::Mux(args) => run_mux(args, &paths),
+        Command::Check(args) => run_check(args),
+        Command::Expr(args) => {
+            let repo = match resolve_repo(args.common.repo.as_deref()) {
+                Ok(r) => r,
+                Err(msg) => {
+                    return emit_usage_error(
+                        args.common.repo.as_deref().unwrap_or(""),
+                        "expr",
+                        msg,
+                        args.common.json,
+                    );
+                }
+            };
+            let spec = match build_composite_spec(
+                &args.expression,
+                args.pr,
+                args.head,
+                args.follow_head,
+                args.since.clone(),
+                &args.common.timeout,
+                repo.clone(),
+            ) {
+                Ok(s) => s,
+                Err(msg) => return emit_usage_error(&repo, "expr", msg, args.common.json),
+            };
+            execute_subscription(
+                &paths,
+                SubscriptionSpec::Wait(Box::new(spec)),
+                args.since,
+                args.common.no_mux,
+                args.common.progress,
+                args.common.json,
+                None,
+            )
+        }
         Command::Explain(args) => run_explain(args, &paths),
         Command::Pr(args) => {
             if is_pr_explain_invocation(&args) {
@@ -2715,5 +3027,118 @@ mod tests {
             panic!("expected Pr command");
         };
         assert!(build_explain_args_from_pr(&multi_args).is_err());
+    }
+
+    #[test]
+    fn parses_composite_pr_expr_chain_shorthand_and_rejects_bogus() {
+        let cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            r#"ci green except "Gate: *" and threads resolved"#,
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse pr expr");
+        let Command::Pr(pr_args) = cli.command else {
+            panic!("expected Pr command");
+        };
+        let spec = build_pr_spec(&pr_args, "acme/app".to_owned()).expect("build composite");
+        assert_eq!(spec.target, WaitTarget::Composite);
+        assert_eq!(spec.pr_numbers, vec![42]);
+
+        let chain_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "chain",
+            "ci green then comment new",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse pr chain");
+        let Command::Pr(chain_args) = chain_cli.command else {
+            panic!("expected Pr command");
+        };
+        let chain_spec = build_pr_spec(&chain_args, "acme/app".to_owned()).expect("build chain");
+        assert_eq!(chain_spec.target, WaitTarget::Composite);
+
+        let bogus_cli = Cli::try_parse_from(["wfg", "pr", "42", "bogus", "--repo", "acme/app"])
+            .expect("parse pr bogus");
+        let Command::Pr(bogus_args) = bogus_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bogus_args, "acme/app".to_owned()).is_err());
+
+        let rewritten = preprocess_argv(vec![
+            "wfg".to_owned(),
+            "pr 10 merged and pr 11 mergeable".to_owned(),
+            "--repo".to_owned(),
+            "acme/app".to_owned(),
+        ]);
+        assert_eq!(rewritten[1], "expr");
+        let expr_cli = Cli::try_parse_from(rewritten).expect("parse rewritten shorthand");
+        assert!(matches!(expr_cli.command, Command::Expr(_)));
+
+        let not_rewritten = preprocess_argv(vec!["wfg".to_owned(), "bogus".to_owned()]);
+        assert_eq!(not_rewritten[1], "bogus");
+        assert!(Cli::try_parse_from(not_rewritten).is_err());
+
+        // Incompatible flags rejected in composite mode.
+        let bad_flag_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ci green and threads resolved",
+            "--fail-fast",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse");
+        let Command::Pr(bad_flag_args) = bad_flag_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bad_flag_args, "acme/app".to_owned()).is_err());
+
+        let bad_cancel_cli = Cli::try_parse_from([
+            "wfg",
+            "pr",
+            "42",
+            "ci green and threads resolved",
+            "--cancel-grace",
+            "30s",
+            "--repo",
+            "acme/app",
+        ])
+        .expect("parse");
+        let Command::Pr(bad_cancel_args) = bad_cancel_cli.command else {
+            panic!("expected Pr command");
+        };
+        assert!(build_pr_spec(&bad_cancel_args, "acme/app".to_owned()).is_err());
+
+        assert!(
+            build_composite_spec(
+                "pr 10 merged and pr 11 mergeable",
+                None,
+                Some(String::new()),
+                false,
+                None,
+                "1h",
+                "acme/app".to_owned(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_composite_spec(
+                "pr 10 merged and pr 11 mergeable",
+                None,
+                Some("abc123".to_owned()),
+                false,
+                None,
+                "1h",
+                "acme/app".to_owned(),
+            )
+            .is_err()
+        );
     }
 }
