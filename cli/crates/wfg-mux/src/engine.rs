@@ -2489,6 +2489,7 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
     let ignore = non_empty_vec(&spec.ignore);
     let await_check = non_empty_vec(&spec.await_check);
     let exclude_author = non_empty_vec(&spec.exclude_author);
+    let quiet = (!spec.quiet.is_empty()).then(|| spec.quiet.clone());
     let since_seq = spec.since.as_deref().and_then(|c| parse_cursor(c).ok());
 
     match spec.target {
@@ -2515,6 +2516,8 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
                 cancel_grace_ms,
                 ignore,
                 await_check,
+                quiet,
+                exclude_author,
             })
         }
         WaitTarget::Pr(PrMode::Ci) => {
@@ -2537,6 +2540,26 @@ fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
                 cancel_grace_ms,
                 ignore,
                 await_check,
+                quiet,
+                exclude_author,
+            })
+        }
+        WaitTarget::Pr(PrMode::Quiet) => {
+            if spec.pr_numbers.is_empty() || spec.quiet.is_empty() {
+                return None;
+            }
+            let pr_numbers = if spec.pr_numbers.len() > 1 {
+                Some(spec.pr_numbers.clone())
+            } else {
+                None
+            };
+            Some(WireWaitTarget::PrQuiet {
+                pr_number: spec.pr_numbers[0],
+                pr_numbers,
+                head_sha: spec.head.clone(),
+                follow_head: spec.follow_head.then_some(true),
+                quiet: spec.quiet.clone(),
+                exclude_author,
             })
         }
         WaitTarget::Pr(PrMode::Review) => {
@@ -3445,6 +3468,32 @@ mod tests {
                 assert_eq!(fail_fast, Some(true));
             }
             other => panic!("expected extended PrCi target, got {other:?}"),
+        }
+
+        match build_wire_wait_target(&WaitSpec {
+            target: WaitTarget::Pr(PrMode::Quiet),
+            pr_numbers: vec![42],
+            head: Some("abc".to_owned()),
+            quiet: vec![wfg_proto::QuietReq {
+                stream: wfg_proto::QuietStream::Review,
+                seconds: 120,
+            }],
+            exclude_author: vec!["dependabot[bot]".to_owned()],
+            ..WaitSpec::default()
+        }) {
+            Some(WireWaitTarget::PrQuiet {
+                pr_number,
+                head_sha,
+                quiet,
+                exclude_author,
+                ..
+            }) => {
+                assert_eq!(pr_number, 42);
+                assert_eq!(head_sha.as_deref(), Some("abc"));
+                assert_eq!(quiet.len(), 1);
+                assert_eq!(exclude_author, Some(vec!["dependabot[bot]".to_owned()]));
+            }
+            other => panic!("expected PrQuiet target, got {other:?}"),
         }
 
         match build_wire_wait_target(&WaitSpec {

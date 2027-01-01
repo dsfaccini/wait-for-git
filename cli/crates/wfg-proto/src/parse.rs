@@ -6,6 +6,8 @@ pub const MIN_SETTLE_SECS: u64 = 0;
 pub const MAX_SETTLE_SECS: u64 = 3600;
 pub const MIN_WINDOW_SECS: u64 = 60;
 pub const MAX_WINDOW_SECS: u64 = 30 * 60;
+pub const MIN_QUIET_SECS: u64 = 1;
+pub const MAX_QUIET_SECS: u64 = 86_400;
 
 /// Parse a duration string composed of non-negative integer segments with
 /// explicit `s`, `m`, `h`, or `d` suffixes (for example `30s`, `5m`, `1h30m`, `2d`).
@@ -94,6 +96,37 @@ pub fn parse_window_secs(input: &str) -> Result<u64, ProtoError> {
         });
     }
     Ok(secs)
+}
+
+pub fn parse_quiet_stream(input: &str) -> Result<crate::QuietStream, ProtoError> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "review" => Ok(crate::QuietStream::Review),
+        "comments" => Ok(crate::QuietStream::Comments),
+        "checks" => Ok(crate::QuietStream::Checks),
+        "all" => Ok(crate::QuietStream::All),
+        other => Err(ProtoError::InvalidFrame(format!(
+            "invalid quiet stream '{other}' (expected review|comments|checks|all)"
+        ))),
+    }
+}
+
+pub fn parse_quiet_req(input: &str) -> Result<crate::QuietReq, ProtoError> {
+    let trimmed = input.trim();
+    let (stream_raw, dur_raw) = trimmed.split_once('=').ok_or_else(|| {
+        ProtoError::InvalidFrame(format!(
+            "invalid --quiet value '{input}' (expected <stream>=<duration>, e.g. review=2m)"
+        ))
+    })?;
+    let stream = parse_quiet_stream(stream_raw)?;
+    let seconds = parse_duration_secs(dur_raw)?;
+    if !(MIN_QUIET_SECS..=MAX_QUIET_SECS).contains(&seconds) {
+        return Err(ProtoError::DurationOutOfRange {
+            input: dur_raw.to_owned(),
+            min_secs: MIN_QUIET_SECS,
+            max_secs: MAX_QUIET_SECS,
+        });
+    }
+    Ok(crate::QuietReq { stream, seconds })
 }
 
 fn is_valid_github_segment(seg: &str) -> bool {
@@ -512,5 +545,23 @@ mod tests {
         ] {
             assert!(validate_machine_key(bad).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_quiet_reqs_and_rejects_invalid_streams_or_bounds() {
+        let req = parse_quiet_req("review=2m").expect("valid quiet req");
+        assert_eq!(req.stream, crate::QuietStream::Review);
+        assert_eq!(req.seconds, 120);
+
+        let all = parse_quiet_req("all=24h").expect("valid max quiet req");
+        assert_eq!(all.stream, crate::QuietStream::All);
+        assert_eq!(all.seconds, 86_400);
+
+        assert!(parse_quiet_req("comments=1s").is_ok());
+        assert!(parse_quiet_req("checks=30s").is_ok());
+        assert!(parse_quiet_req("review=0s").is_err());
+        assert!(parse_quiet_req("review=25h").is_err());
+        assert!(parse_quiet_req("deploys=2m").is_err());
+        assert!(parse_quiet_req("review").is_err());
     }
 }

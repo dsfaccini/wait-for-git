@@ -27,7 +27,12 @@ import {
   InMemoryMachineKeyStore,
   type GitHubAuthClient,
 } from "./auth/index.js";
-import type { HibernatableSocketLike, Interest, SocketAttachment } from "./do/index.js";
+import type {
+  AlarmScheduler,
+  HibernatableSocketLike,
+  Interest,
+  SocketAttachment,
+} from "./do/index.js";
 import {
   LocalGatewayHub,
   RepoInstallationRegistry,
@@ -241,6 +246,7 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
   let childEnv: NodeJS.ProcessEnv = {};
   let server: Server | null = null;
   let wss: WebSocketServer | null = null;
+  let alarmTimer: ReturnType<typeof setTimeout> | null = null;
   let baseUrl = "";
   let activeWsClients = new Set<WebSocket>();
   let spawnedProcesses: RunningProcess[] = [];
@@ -366,7 +372,37 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
 
     keyStore = new InMemoryMachineKeyStore();
     installationRegistry = new RepoInstallationRegistry();
+    let scheduledAlarmMs: number | null = null;
+    const clearAlarmTimer = (): void => {
+      if (alarmTimer !== null) {
+        clearTimeout(alarmTimer);
+        alarmTimer = null;
+      }
+    };
+    const timerAlarms: AlarmScheduler = {
+      async setAlarm(timestampMs: number): Promise<void> {
+        clearAlarmTimer();
+        scheduledAlarmMs = timestampMs;
+        const delayMs = Math.max(0, Math.min(timestampMs - Date.now(), 2_147_483_647));
+        alarmTimer = setTimeout(() => {
+          alarmTimer = null;
+          scheduledAlarmMs = null;
+          void hub.onAlarm(Date.now()).catch((err: unknown) => {
+            wsDebugLog.push(`ALARM_ERR: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }, delayMs);
+        alarmTimer.unref();
+      },
+      async getAlarm(): Promise<number | null> {
+        return scheduledAlarmMs;
+      },
+      async deleteAlarm(): Promise<void> {
+        clearAlarmTimer();
+        scheduledAlarmMs = null;
+      },
+    };
     hub = new LocalGatewayHub(installationRegistry, {
+      alarms: timerAlarms,
       onInterestArmed: (_socketId, _ids, interests) => {
         armedHistory.push(interests);
         const remaining: ArmedWaiter[] = [];
@@ -425,7 +461,8 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
           deduplicated: res.outcome.appendResult.deduplicated,
         };
       },
-      queryRepoState: async (repo, target, nowMs) => hub.queryState(repo, target, nowMs),
+      queryRepoState: async (repo, target, nowMs, explain) =>
+        hub.queryState(repo, target, nowMs, explain),
       handleWebSocketUpgrade: async (request, record) => {
         socketAuthByRequest.set(request, {
           ownerUserId: record.ownerUserId,
@@ -539,6 +576,10 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
   });
 
   afterAll(async () => {
+    if (alarmTimer !== null) {
+      clearTimeout(alarmTimer);
+      alarmTimer = null;
+    }
     if (muxStarted) {
       const stopProc = spawnWfg(["mux", "stop"]);
       await stopProc.waitForExit(5_000).catch(() => undefined);
@@ -959,5 +1000,73 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
     const isolatedVerdict = VerdictLineSchema.parse(JSON.parse(isolatedLines[0] ?? "{}"));
     expect(isolatedVerdict.verdict).toBe("UNAVAILABLE");
     expect(isolatedVerdict.exitCode).toBe(6);
+
+    // 5. wfg explain --pr 42 --json, wfg pr 42 explain, and wfg pr 42 quiet
+    const explainProc = spawnWfg([
+      "explain",
+      "--repo",
+      "acme/app",
+      "--pr",
+      "42",
+      "--json",
+    ]);
+    const explainExitCode = await explainProc.waitForExit(15_000);
+    expect(explainExitCode, `explain stderr=${explainProc.stderr()}`).toBe(0);
+    const explainJson = z
+      .object({
+        repo: z.string(),
+        pr: z.object({
+          number: z.number().int().positive(),
+          evaluatedVerdict: z.string(),
+          headSha: z.string(),
+        }),
+      })
+      .parse(JSON.parse(explainProc.stdout().trim()));
+    expect(explainJson.repo).toBe("acme/app");
+    expect(explainJson.pr.number).toBe(42);
+    expect(explainJson.pr.headSha).toBe(SHA_1);
+
+    const prExplainProc = spawnWfg([
+      "pr",
+      "42",
+      "explain",
+      "--repo",
+      "acme/app",
+    ]);
+    const prExplainExitCode = await prExplainProc.waitForExit(15_000);
+    expect(prExplainExitCode, `pr explain stderr=${prExplainProc.stderr()}`).toBe(0);
+    expect(prExplainProc.stdout()).toContain("PR acme/app#42");
+
+    armedHistory = [];
+    const quietProc = spawnWfg([
+      "pr",
+      "42",
+      "quiet",
+      "--repo",
+      "acme/app",
+      "--quiet",
+      "comments=1s",
+      "--timeout",
+      "15s",
+      "--json",
+    ]);
+    await waitForArmed((interests) =>
+      interests.some(
+        (item) => item.repo === "acme/app" && item.waitTarget?.kind === "pr_quiet",
+      ),
+    );
+    await hub.onAlarm(Date.now() + 2_000);
+    const quietExitCode = await quietProc.waitForExit(15_000);
+    expect(quietExitCode, `quiet stderr=${quietProc.stderr()}`).toBe(0);
+    const quietLines = quietProc
+      .stdout()
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(quietLines.length).toBe(1);
+    const quietVerdict = VerdictLineSchema.parse(JSON.parse(quietLines[0] ?? "{}"));
+    expect(quietVerdict.verdict).toBe("QUIET");
+    expect(quietVerdict.exitCode).toBe(0);
+    expect(quietVerdict.target).toBe("pr#42:quiet");
   }, 120_000);
 });

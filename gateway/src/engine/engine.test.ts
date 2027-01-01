@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { EXIT_CODE } from "@wfg/protocol";
+import { EXIT_CODE, type WaitTarget } from "@wfg/protocol";
 import { normalizeGitHubWebhook } from "../webhooks/normalize.js";
 import {
   applyWebhookEvent,
   createRepoState,
   evaluatePredicate,
+  explainPullRequest,
   getTriggerFamily,
   matchGlob,
   normalizeCheckRun,
@@ -3315,6 +3316,590 @@ describe("PR 10 dogfood predicate parity", () => {
     ).toMatchObject({
       status: "terminal",
       output: { verdict: "READY", exitCode: 0 },
+    });
+  });
+
+  it("enforces quiet silence windows with armedAtMs baseline, activity resets, excludeAuthor, and multi-stream requirements", () => {
+    const oldCommentIso = new Date(T0_MS - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const armedAtMs = T0_MS;
+    const base = reduceRepoState(createRepoState(REPO), [
+      mustNormalize("q-pr", "pull_request", {
+        action: "opened",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 91,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_1, ref: "feat/quiet" },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: oldCommentIso,
+          html_url: "https://github.com/acme/widgets/pull/91",
+        },
+      }, oldCommentIso),
+      mustNormalize("q-old-comment", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        sender: { login: "alice", type: "User" },
+        issue: {
+          number: 91,
+          pull_request: { url: "https://api.github.com/repos/acme/widgets/pulls/91" },
+        },
+        comment: {
+          id: 5001,
+          user: { login: "alice", type: "User" },
+          created_at: oldCommentIso,
+          updated_at: oldCommentIso,
+          body: "old comment",
+        },
+      }, oldCommentIso),
+      mustNormalize("q-check-ok", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 9101,
+          name: "ci/build",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          updated_at: oldCommentIso,
+          completed_at: oldCommentIso,
+          pull_requests: [{ number: 91 }],
+        },
+      }, oldCommentIso),
+    ]);
+
+    // Armed baseline: even with week-old comment, quiet 120s must wait until armedAtMs + 120s.
+    expect(
+      evaluatePredicate(
+        base,
+        { kind: "pr_quiet", prNumber: 91, quiet: [{ stream: "comments", seconds: 120 }] },
+        armedAtMs + 30_000,
+        { armedAtMs },
+      ),
+    ).toMatchObject({
+      status: "pending",
+      reason: "QUIET_WINDOW_PENDING",
+      nextCheckAtMs: armedAtMs + 120_000,
+    });
+
+    // Once armedAtMs + 120s elapses with no new activity, emits QUIET exit 0.
+    expect(
+      evaluatePredicate(
+        base,
+        { kind: "pr_quiet", prNumber: 91, quiet: [{ stream: "comments", seconds: 120 }] },
+        armedAtMs + 120_000,
+        { armedAtMs },
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "QUIET",
+        exitCode: 0,
+        target: "pr#91:quiet",
+        reason: "QUIET_WINDOW_ELAPSED",
+      },
+    });
+
+    // Excluded bot comment does not reset the clock; human review resets review stream.
+    const botIso = new Date(armedAtMs + 100_000).toISOString();
+    const withBotComment = applyWebhookEvent(
+      base,
+      mustNormalize("q-bot-comment", "issue_comment", {
+        action: "created",
+        repository: { full_name: REPO },
+        sender: { login: "dependabot[bot]", type: "Bot" },
+        issue: {
+          number: 91,
+          pull_request: { url: "https://api.github.com/repos/acme/widgets/pulls/91" },
+        },
+        comment: {
+          id: 5002,
+          user: { login: "dependabot[bot]", type: "Bot" },
+          created_at: botIso,
+          updated_at: botIso,
+          body: "bot bump",
+        },
+      }, botIso),
+    );
+    expect(
+      evaluatePredicate(
+        withBotComment,
+        {
+          kind: "pr_quiet",
+          prNumber: 91,
+          quiet: [{ stream: "comments", seconds: 120 }],
+          excludeAuthor: ["dependabot[bot]"],
+        },
+        armedAtMs + 120_000,
+        { armedAtMs },
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "QUIET", exitCode: 0 },
+    });
+
+    const revIso = new Date(armedAtMs + 60_000).toISOString();
+    const withReview = applyWebhookEvent(
+      withBotComment,
+      mustNormalize("q-review", "pull_request_review", {
+        action: "submitted",
+        repository: { full_name: REPO },
+        sender: { login: "bob", type: "User" },
+        pull_request: { number: 91, head: { sha: SHA_1 } },
+        review: {
+          id: 7701,
+          user: { login: "bob", type: "User" },
+          state: "commented",
+          submitted_at: revIso,
+          commit_id: SHA_1,
+        },
+      }, revIso),
+    );
+
+    // Multi-stream: review stream resets deadline to revIso + 120s even though comments stream is quiet.
+    expect(
+      evaluatePredicate(
+        withReview,
+        {
+          kind: "pr_ready",
+          prNumber: 91,
+          quiet: [
+            { stream: "comments", seconds: 120 },
+            { stream: "review", seconds: 120 },
+          ],
+          excludeAuthor: ["dependabot[bot]"],
+        },
+        armedAtMs + 150_000,
+        { armedAtMs },
+      ),
+    ).toMatchObject({
+      status: "pending",
+      reason: "QUIET_WINDOW_PENDING",
+      nextCheckAtMs: armedAtMs + 180_000,
+    });
+
+    // All quiet after review deadline -> pr_ready returns READY.
+    expect(
+      evaluatePredicate(
+        withReview,
+        {
+          kind: "pr_ready",
+          prNumber: 91,
+          quiet: [
+            { stream: "comments", seconds: 120 },
+            { stream: "review", seconds: 120 },
+          ],
+          excludeAuthor: ["dependabot[bot]"],
+        },
+        armedAtMs + 180_000,
+        { armedAtMs },
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "READY", exitCode: 0 },
+    });
+
+    // Stateless evaluation (no armedAtMs) uses latest check activity for checks stream.
+    const checkIso = new Date(armedAtMs + 200_000).toISOString();
+    const withCheckEvent = applyWebhookEvent(
+      withReview,
+      mustNormalize("q-check-new", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 9102,
+          name: "ci/lint",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "success",
+          app: { slug: "github-actions" },
+          started_at: checkIso,
+          completed_at: checkIso,
+          updated_at: checkIso,
+          pull_requests: [{ number: 91 }],
+        },
+      }, checkIso),
+    );
+    expect(
+      evaluatePredicate(
+        withCheckEvent,
+        { kind: "pr_quiet", prNumber: 91, quiet: [{ stream: "checks", seconds: 60 }] },
+        armedAtMs + 230_000,
+      ),
+    ).toMatchObject({
+      status: "pending",
+      reason: "QUIET_WINDOW_PENDING",
+      nextCheckAtMs: armedAtMs + 260_000,
+    });
+    expect(
+      evaluatePredicate(
+        withCheckEvent,
+        { kind: "pr_quiet", prNumber: 91, quiet: [{ stream: "all", seconds: 60 }] },
+        armedAtMs + 260_000,
+      ),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "QUIET", exitCode: 0 },
+    });
+  });
+
+  it("emits attempt-aware failureHints and nextHint, and populates explainPullRequest even when blocked by conflicts", () => {
+    const attempt1Iso = "2026-12-26T16:00:00.000Z";
+    const attempt2Iso = "2026-12-26T16:05:00.000Z";
+    const state = reduceRepoState(createRepoState(REPO), [
+      mustNormalize("fh-pr", "pull_request", {
+        action: "opened",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 92,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          head: { sha: SHA_1, ref: "feat/hints" },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: attempt1Iso,
+          html_url: "https://github.com/acme/widgets/pull/92",
+        },
+      }, attempt1Iso),
+      mustNormalize("fh-wf-1", "workflow_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        workflow_run: {
+          id: 2002,
+          workflow_id: 10,
+          name: "CI",
+          event: "pull_request",
+          head_sha: SHA_1,
+          head_branch: "feat/hints",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 1,
+          created_at: attempt1Iso,
+          updated_at: attempt1Iso,
+          run_started_at: attempt1Iso,
+          html_url: "https://github.com/acme/widgets/actions/runs/2002",
+        },
+      }, attempt1Iso),
+      mustNormalize("fh-wf-2", "workflow_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        workflow_run: {
+          id: 2002,
+          workflow_id: 10,
+          name: "CI",
+          event: "pull_request",
+          head_sha: SHA_1,
+          head_branch: "feat/hints",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 2,
+          created_at: attempt1Iso,
+          updated_at: attempt2Iso,
+          run_started_at: attempt2Iso,
+          html_url: "https://github.com/acme/widgets/actions/runs/2002",
+        },
+      }, attempt2Iso),
+      mustNormalize("fh-job-a1", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 3001,
+          name: "unit-tests",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          app: { slug: "github-actions" },
+          started_at: attempt1Iso,
+          completed_at: attempt1Iso,
+          updated_at: attempt1Iso,
+          html_url: "https://github.com/acme/widgets/actions/runs/2002/job/3001",
+          check_suite: { id: 50 },
+          pull_requests: [{ number: 92 }],
+        },
+      }, attempt1Iso),
+      mustNormalize("fh-job-a2", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 3002,
+          name: "unit-tests",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          app: { slug: "github-actions" },
+          started_at: attempt2Iso,
+          completed_at: attempt2Iso,
+          updated_at: attempt2Iso,
+          html_url: "https://github.com/acme/widgets/actions/runs/2002/job/3002",
+          check_suite: { id: 50 },
+          pull_requests: [{ number: 92 }],
+        },
+      }, attempt2Iso),
+      mustNormalize("fh-standalone", "check_run", {
+        action: "completed",
+        repository: { full_name: REPO },
+        check_run: {
+          id: 4001,
+          name: "external-lint",
+          head_sha: SHA_1,
+          status: "completed",
+          conclusion: "failure",
+          app: { slug: "lint-bot" },
+          started_at: attempt2Iso,
+          completed_at: attempt2Iso,
+          updated_at: attempt2Iso,
+          html_url: "https://github.com/acme/widgets/runs/4001",
+          pull_requests: [{ number: 92 }],
+        },
+      }, attempt2Iso),
+      mustNormalize("fh-status", "status", {
+        repository: { full_name: REPO },
+        sha: SHA_1,
+        context: "deploy/preview",
+        state: "error",
+        target_url: "https://preview.example.com/build/92",
+        updated_at: attempt2Iso,
+      }, attempt2Iso),
+    ]);
+
+    const ciFail = evaluatePredicate(state, { kind: "pr_ci", prNumber: 92 }, T0_MS + 600_000);
+    expect(ciFail.status).toBe("terminal");
+    if (ciFail.status === "terminal") {
+      expect(ciFail.output.verdict).toBe("CI_FAILED");
+      expect(ciFail.output.failureHints).toBeDefined();
+      const hints = ciFail.output.failureHints ?? [];
+      const jobHint = hints.find((h) => h.name === "unit-tests");
+      expect(jobHint).toMatchObject({
+        kind: "check_run",
+        runId: 2002,
+        runAttempt: 2,
+        checkRunId: 3002,
+        appSlug: "github-actions",
+        logCommand: `gh run view 2002 --repo ${REPO} --attempt 2 --log-failed`,
+      });
+      expect(hints.some((h) => h.checkRunId === 3001)).toBe(false);
+      const standaloneHint = hints.find((h) => h.name === "external-lint");
+      expect(standaloneHint).toMatchObject({
+        kind: "check_run",
+        checkRunId: 4001,
+        appSlug: "lint-bot",
+        logCommand: `gh api repos/${REPO}/check-runs/4001`,
+      });
+      const statusHint = hints.find((h) => h.name === "deploy/preview");
+      expect(statusHint).toMatchObject({
+        kind: "commit_status",
+        conclusion: "error",
+        url: "https://preview.example.com/build/92",
+      });
+      expect(ciFail.output.nextHint).toBe(
+        `gh run view 2002 --repo ${REPO} --attempt 2 --log-failed`,
+      );
+    }
+
+    // Attempt 2 workflow run failure emits --attempt 2 logCommand for the winning check_run.
+    const runFail = evaluatePredicate(state, { kind: "run", runId: 2002 }, T0_MS + 600_000);
+    expect(runFail).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "CI_FAILED",
+        nextHint: `gh run view 2002 --repo ${REPO} --attempt 2 --log-failed`,
+        failureHints: [
+          expect.objectContaining({
+            name: "unit-tests",
+            kind: "check_run",
+            runId: 2002,
+            runAttempt: 2,
+            checkRunId: 3002,
+            logCommand: `gh run view 2002 --repo ${REPO} --attempt 2 --log-failed`,
+          }),
+        ],
+      },
+    });
+
+    // Status failure emits commit_status hint.
+    const statusFail = evaluatePredicate(
+      state,
+      { kind: "status", ref: SHA_1, context: "deploy/preview" },
+      T0_MS + 600_000,
+    );
+    expect(statusFail).toMatchObject({
+      status: "terminal",
+      output: {
+        verdict: "CI_FAILED",
+        failureHints: [
+          {
+            name: "deploy/preview",
+            kind: "commit_status",
+            conclusion: "error",
+            url: "https://preview.example.com/build/92",
+          },
+        ],
+      },
+    });
+
+    // explainPullRequest surfaces CI failures even when pr_ready short-circuits on CONFLICTING.
+    const conflictingState = applyWebhookEvent(
+      state,
+      mustNormalize("fh-conflict", "pull_request", {
+        action: "edited",
+        repository: { full_name: REPO },
+        pull_request: {
+          number: 92,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: false,
+          head: { sha: SHA_1, ref: "feat/hints" },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: attempt2Iso,
+        },
+      }, attempt2Iso),
+    );
+    const explained = explainPullRequest(conflictingState, 92, {}, T0_MS + 600_000);
+    expect(explained.evaluatedVerdict).toBe("CONFLICTING");
+    expect(explained.failingChecks).toContain("external-lint");
+    expect(explained.failingChecks).toContain("deploy/preview");
+    expect(explained.failureHints.some((h) => h.name === "external-lint")).toBe(true);
+    expect(explained.latestActivityAt).toBe(attempt2Iso);
+  });
+
+  it("ignores stale-SHA check events and consistently filters excludeAuthor on checks quiet stream", () => {
+    const armedAtMs = T0_MS + 10_000;
+    const oldShaCheckIso = new Date(armedAtMs + 5_000).toISOString();
+    const excludedAppCheckIso = new Date(armedAtMs + 15_000).toISOString();
+    const baseState = createRepoState(REPO, {
+      repo: REPO,
+      capturedAt: new Date(T0_MS).toISOString(),
+      pullRequests: [
+        {
+          number: 95,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_2,
+          labels: [],
+          updatedAt: new Date(T0_MS).toISOString(),
+        },
+      ],
+    });
+
+    // Delayed check_run webhook for older superseded SHA_1 carrying PR 95 must NOT reset SHA_2 quiet clock.
+    const withStaleShaCheck = applyWebhookEvent(
+      baseState,
+      mustNormalize(
+        "quiet-stale-sha",
+        "check_run",
+        {
+          action: "completed",
+          repository: { full_name: REPO },
+          sender: { login: "alice", type: "User" },
+          check_run: {
+            id: 9501,
+            name: "old-build",
+            head_sha: SHA_1,
+            status: "completed",
+            conclusion: "cancelled",
+            updated_at: oldShaCheckIso,
+            pull_requests: [{ number: 95 }],
+          },
+        },
+        oldShaCheckIso,
+      ),
+    );
+
+    const quietCheckTarget: WaitTarget = {
+      kind: "pr_quiet",
+      prNumber: 95,
+      quiet: [{ stream: "checks", seconds: 60 }],
+      excludeAuthor: ["noisy-app"],
+    };
+
+    // At armedAtMs + 60s, the stale SHA_1 check_run did NOT push dueAtMs forward.
+    expect(
+      evaluatePredicate(withStaleShaCheck, quietCheckTarget, armedAtMs + 60_000, { armedAtMs }),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "QUIET", exitCode: 0 },
+    });
+
+    // A check_run from excluded appSlug on current SHA_2 (even with a non-excluded sender) must NOT reset quiet clock.
+    const withExcludedAppCheck = applyWebhookEvent(
+      withStaleShaCheck,
+      mustNormalize(
+        "quiet-excluded-app",
+        "check_run",
+        {
+          action: "completed",
+          repository: { full_name: REPO },
+          sender: { login: "alice", type: "User" },
+          check_run: {
+            id: 9502,
+            name: "noisy-check",
+            head_sha: SHA_2,
+            status: "completed",
+            conclusion: "success",
+            app: { slug: "noisy-app" },
+            updated_at: excludedAppCheckIso,
+            pull_requests: [{ number: 95 }],
+          },
+        },
+        excludedAppCheckIso,
+      ),
+    );
+
+    expect(
+      evaluatePredicate(withExcludedAppCheck, quietCheckTarget, armedAtMs + 60_000, { armedAtMs }),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "QUIET", exitCode: 0 },
+    });
+
+    // Excluding by sender login also excludes workflow_run activity on SHA_2.
+    const quietExcludeAlice: WaitTarget = {
+      kind: "pr_quiet",
+      prNumber: 95,
+      quiet: [{ stream: "checks", seconds: 60 }],
+      excludeAuthor: ["alice"],
+    };
+    const withExcludedSenderWorkflow = applyWebhookEvent(
+      baseState,
+      mustNormalize(
+        "quiet-excluded-sender-wf",
+        "workflow_run",
+        {
+          action: "completed",
+          repository: { full_name: REPO },
+          sender: { login: "alice", type: "User" },
+          workflow_run: {
+            id: 9503,
+            name: "CI",
+            event: "pull_request",
+            head_sha: SHA_2,
+            status: "completed",
+            conclusion: "success",
+            created_at: excludedAppCheckIso,
+            updated_at: excludedAppCheckIso,
+            run_attempt: 1,
+            pull_requests: [{ number: 95 }],
+          },
+        },
+        excludedAppCheckIso,
+      ),
+    );
+    expect(
+      evaluatePredicate(withExcludedSenderWorkflow, quietExcludeAlice, armedAtMs + 60_000, {
+        armedAtMs,
+      }),
+    ).toMatchObject({
+      status: "terminal",
+      output: { verdict: "QUIET", exitCode: 0 },
     });
   });
 });

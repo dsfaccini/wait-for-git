@@ -1,5 +1,4 @@
 import {
-  PredicateEvaluationSchema,
   WaitTargetSchema,
   WfgEventSchema,
   type Verdict,
@@ -39,6 +38,7 @@ import {
   createRepoState,
   dictGet,
   evaluatePredicate,
+  explainPullRequest,
   matchGlob,
   mergeRepoSnapshot,
   parseRepoState,
@@ -48,8 +48,10 @@ import {
 import {
   OwnerWebhookQuotaExceededError,
   RepoInstallationRegistry,
+  RepoStateQueryResultSchema,
   authorizeMachineKeyRepo,
   createGatewayHandler,
+  parseStateExplainQueryParams,
   summarizeRepoState,
   toHubIncomingEvent,
   type BudgetCheckOutcome,
@@ -135,10 +137,16 @@ const MAX_SEEDED_REPO_INSTALLATIONS = 200;
 const MAX_SEED_CACHE_ENTRIES = 256;
 const MAX_CONCURRENT_SEEDS_PER_HUB = 6;
 const SEED_CACHE_TTL_MS = 15_000;
+const SEED_RETRY_BACKOFF_MS = 5_000;
 const OWNER_SEGMENT_REGEX = /^[a-z0-9_.-]+$/;
 
 function isPositiveMatchVerdict(verdict: Verdict): boolean {
-  return verdict === "READY" || verdict === "GREEN" || verdict === "COMPLETE";
+  return (
+    verdict === "READY" ||
+    verdict === "GREEN" ||
+    verdict === "COMPLETE" ||
+    verdict === "QUIET"
+  );
 }
 
 function dedupeSortedNumbers(values: readonly number[]): number[] {
@@ -153,6 +161,7 @@ export function extractSnapshotHints(target: WaitTarget): SnapshotTargetHints {
   switch (target.kind) {
     case "pr_ready":
     case "pr_ci":
+    case "pr_quiet":
       return {
         prNumbers: dedupeSortedNumbers([target.prNumber, ...(target.prNumbers ?? [])]),
         headShas: target.headSha !== undefined ? dedupeSortedStrings([target.headSha]) : [],
@@ -248,6 +257,16 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
               return true;
             }
           }
+        }
+      }
+      return false;
+    }
+    case "pr_quiet": {
+      const prNumbers = dedupeSortedNumbers([target.prNumber, ...(target.prNumbers ?? [])]);
+      for (const prNumber of prNumbers) {
+        const pr = dictGet(state.pullRequests, String(prNumber));
+        if (pr === undefined || pr.isPlaceholder === true) {
+          return true;
         }
       }
       return false;
@@ -490,7 +509,7 @@ export class RepoHubDO implements DurableObject {
   private readonly injectedSnapshotFetcher: GitHubSnapshotFetcher | undefined;
   private readonly fetchImpl: typeof fetch | undefined;
   private cachedSnapshotFetcher: GitHubSnapshotFetcher | null | undefined = undefined;
-  private readonly seedInFlight = new Map<string, Promise<void>>();
+  private readonly seedInFlight = new Map<string, Promise<boolean>>();
   private readonly seedQueue = new Map<
     string,
     { readonly repoKey: string; readonly hints: SnapshotTargetHints }
@@ -600,9 +619,9 @@ export class RepoHubDO implements DurableObject {
           };
           return authorizeMachineKeyRepo(syntheticRecord, repo, this.installationRegistry);
         },
-        evaluateWaitTarget: (repo, target, nowMs) => {
+        evaluateWaitTarget: (repo, target, nowMs, context) => {
           const state = this.getOrCreateState(repo);
-          const evaluation = evaluatePredicate(state, target, nowMs);
+          const evaluation = evaluatePredicate(state, target, nowMs, context);
           if (
             evaluation.status === "terminal" &&
             isPositiveMatchVerdict(evaluation.output.verdict) &&
@@ -616,6 +635,7 @@ export class RepoHubDO implements DurableObject {
               reason: "AWAITING_SNAPSHOT_SEED",
               pendingChecks: [],
               failingChecks: [],
+              nextCheckAtMs: nowMs + SEED_RETRY_BACKOFF_MS,
             };
           }
           return evaluation;
@@ -712,12 +732,12 @@ export class RepoHubDO implements DurableObject {
     cacheKey: string,
     repoKey: string,
     hints: SnapshotTargetHints,
-  ): void {
+  ): Promise<boolean> {
     const generation = this.seedGenerations.get(repoKey) ?? 0;
     const installationId = this.installationRegistry.get(repoKey);
     const fetchHints: SnapshotTargetHints =
       installationId !== undefined ? { ...hints, installationId } : hints;
-    const seedPromise = (async (): Promise<void> => {
+    const seedPromise = (async (): Promise<boolean> => {
       const snapshot = await fetcher.fetchSnapshot(repoKey, fetchHints);
       const merged = mergeRepoSnapshot(this.getOrCreateState(repoKey), snapshot);
       const doneNowMs = this.nowMs();
@@ -726,8 +746,9 @@ export class RepoHubDO implements DurableObject {
         this.recordSeedCompleted(cacheKey, doneNowMs);
       }
       await this.core.reevaluateRepo(repoKey, doneNowMs);
+      return true;
     })()
-      .catch(() => undefined)
+      .catch(() => false)
       .finally(() => {
         if (this.seedInFlight.get(cacheKey) === seedPromise) {
           this.seedInFlight.delete(cacheKey);
@@ -736,6 +757,7 @@ export class RepoHubDO implements DurableObject {
       });
     this.seedInFlight.set(cacheKey, seedPromise);
     this.ctx.waitUntil?.(seedPromise);
+    return seedPromise;
   }
 
   private drainSeedQueue(): void {
@@ -1241,28 +1263,97 @@ export class RepoHubDO implements DurableObject {
       if (repo === null || repo.length === 0) {
         return Response.json({ error: "invalid_repo" }, { status: 400 });
       }
+      const parsedExplain = parseStateExplainQueryParams(url.searchParams);
+      if (!parsedExplain.ok) {
+        return Response.json({ error: parsedExplain.error }, { status: 400 });
+      }
+      let target: WaitTarget | undefined;
+      const rawTarget = url.searchParams.get("target");
+      if (rawTarget !== null) {
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(rawTarget);
+        } catch {
+          return Response.json({ error: "invalid_target" }, { status: 400 });
+        }
+        const parsedTarget = WaitTargetSchema.safeParse(decoded);
+        if (!parsedTarget.success) {
+          return Response.json({ error: "invalid_target" }, { status: 400 });
+        }
+        target = parsedTarget.data;
+      }
+
       const key = repo.toLowerCase();
-      const state = this.getOrCreateState(key);
+      const nowMs = this.nowMs();
+      let state = this.getOrCreateState(key);
+      let seeded = false;
+      const explain = parsedExplain.explain;
+
+      if (explain?.prNumber !== undefined) {
+        const explainTarget: WaitTarget = {
+          kind: "pr_ready",
+          prNumber: explain.prNumber,
+          ...(explain.headSha !== undefined ? { headSha: explain.headSha } : {}),
+          ...(explain.ignore !== undefined && explain.ignore.length > 0
+            ? { ignore: [...explain.ignore] }
+            : {}),
+          ...(explain.quiet !== undefined && explain.quiet.length > 0
+            ? { quiet: [...explain.quiet] }
+            : {}),
+        };
+        const fetcher = this.getSnapshotFetcher();
+        if (
+          fetcher !== null &&
+          needsSnapshotSeeding(state, explainTarget) &&
+          !this.hasFreshSeed(key, explainTarget, nowMs)
+        ) {
+          const hints = extractSnapshotHints(explainTarget);
+          const scopeKey = buildSnapshotScopeKey(hints);
+          const cacheKey = `${key}::${scopeKey}`;
+          const existingSeed = this.seedInFlight.get(cacheKey);
+          if (existingSeed !== undefined) {
+            seeded = await existingSeed;
+            state = this.getOrCreateState(key);
+          } else if (
+            scopeKey.length > 0 &&
+            this.seedInFlight.size < MAX_CONCURRENT_SEEDS_PER_HUB
+          ) {
+            this.seedQueue.delete(cacheKey);
+            seeded = await this.launchSeedTask(fetcher, cacheKey, key, hints);
+            state = this.getOrCreateState(key);
+          } else {
+            seeded = false;
+          }
+        }
+      }
+
+      const evalNowMs = this.nowMs();
       const seq = this.core.ringBuffer.getLatestSeq();
       const cursor = this.core.ringBuffer.getLatestCursor();
       const stateSummary = summarizeRepoState(state);
-      const rawTarget = url.searchParams.get("target");
-      if (rawTarget === null) {
-        const payload: RepoStateQueryResult = { repo: key, seq, cursor, stateSummary };
-        return Response.json(payload, { status: 200 });
-      }
-      let decoded: unknown;
-      try {
-        decoded = JSON.parse(rawTarget);
-      } catch {
-        return Response.json({ error: "invalid_target" }, { status: 400 });
-      }
-      const parsedTarget = WaitTargetSchema.safeParse(decoded);
-      if (!parsedTarget.success) {
-        return Response.json({ error: "invalid_target" }, { status: 400 });
-      }
-      const evaluation = evaluatePredicate(state, parsedTarget.data, this.nowMs());
-      const payload: RepoStateQueryResult = { repo: key, seq, cursor, stateSummary, evaluation };
+      const evaluation =
+        target !== undefined ? evaluatePredicate(state, target, evalNowMs) : undefined;
+      const pr =
+        explain?.prNumber !== undefined
+          ? explainPullRequest(
+              state,
+              explain.prNumber,
+              {
+                ...(explain.headSha !== undefined ? { headSha: explain.headSha } : {}),
+                ...(explain.ignore !== undefined ? { ignore: explain.ignore } : {}),
+                ...(explain.quiet !== undefined ? { quiet: explain.quiet } : {}),
+              },
+              evalNowMs,
+            )
+          : undefined;
+      const payload: RepoStateQueryResult = {
+        repo: key,
+        seq,
+        cursor,
+        stateSummary,
+        ...(evaluation !== undefined ? { evaluation } : {}),
+        ...(pr !== undefined ? { pr, seeded } : {}),
+      };
       return Response.json(payload, { status: 200 });
     }
 
@@ -1901,41 +1992,42 @@ export function createWorkerFetch(
           .parse(body);
         return parsed;
       },
-      queryRepoState: async (repo, target) => {
+      queryRepoState: async (repo, target, _nowMs, explain) => {
         const stub = env.REPO_HUB.getByName(repoOwnerShard(repo));
         const targetUrl = new URL("https://repo-hub.internal/internal/state");
         targetUrl.searchParams.set("repo", repo);
         if (target !== undefined) {
           targetUrl.searchParams.set("target", JSON.stringify(target));
         }
+        if (explain?.prNumber !== undefined) {
+          targetUrl.searchParams.set("pr", String(explain.prNumber));
+        }
+        if (explain?.headSha !== undefined) {
+          targetUrl.searchParams.set("head", explain.headSha);
+        }
+        for (const pat of explain?.ignore ?? []) {
+          targetUrl.searchParams.append("ignore", pat);
+        }
+        const firstQuiet = explain?.quiet?.[0];
+        if (firstQuiet !== undefined) {
+          targetUrl.searchParams.set("quiet_stream", firstQuiet.stream);
+          targetUrl.searchParams.set("quiet_seconds", String(firstQuiet.seconds));
+        }
         const resp = await stub.fetch(targetUrl.toString(), { method: "GET" });
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => undefined);
+          throw new Error(`RepoHub state query failed with status ${String(resp.status)}`);
+        }
         const body: unknown = await resp.json();
-        const parsed = z
-          .object({
-            repo: z.string(),
-            seq: z.number().int().nonnegative(),
-            cursor: z.string(),
-            stateSummary: z.object({
-              lastSeq: z.number().int().nonnegative(),
-              pullRequests: z.number().int().nonnegative(),
-              issues: z.number().int().nonnegative(),
-              checkRuns: z.number().int().nonnegative(),
-              workflowRuns: z.number().int().nonnegative(),
-              commitStatuses: z.number().int().nonnegative(),
-              deployments: z.number().int().nonnegative(),
-              pendingDeployments: z.number().int().nonnegative(),
-              releases: z.number().int().nonnegative(),
-              advisories: z.number().int().nonnegative(),
-            }),
-            evaluation: PredicateEvaluationSchema.optional(),
-          })
-          .parse(body);
+        const parsed = RepoStateQueryResultSchema.parse(body);
         return {
           repo: parsed.repo,
           seq: parsed.seq,
           cursor: parsed.cursor,
           stateSummary: parsed.stateSummary,
           ...(parsed.evaluation !== undefined ? { evaluation: parsed.evaluation } : {}),
+          ...(parsed.pr !== undefined ? { pr: parsed.pr } : {}),
+          ...(parsed.seeded !== undefined ? { seeded: parsed.seeded } : {}),
         };
       },
       handleWebSocketUpgrade: async (req, record) => {

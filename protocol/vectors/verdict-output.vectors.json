@@ -40,6 +40,20 @@
       }
     },
     {
+      "name": "quiet_exit_0",
+      "payload": {
+        "verdict": "QUIET",
+        "exitCode": 0,
+        "repo": "acme/widgets",
+        "target": "pr#42:quiet",
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "cursor": "seq_63",
+        "failingChecks": [],
+        "pendingChecks": [],
+        "reason": "QUIET_WINDOW_ELAPSED"
+      }
+    },
+    {
       "name": "merged_exit_0",
       "payload": {
         "verdict": "MERGED",
@@ -137,6 +151,49 @@
         "pendingChecks": [],
         "reason": "2 checks failed",
         "nextHint": "Inspect failing check logs"
+      }
+    },
+    {
+      "name": "ci_failed_with_failure_hints",
+      "payload": {
+        "verdict": "CI_FAILED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "cursor": "seq_64",
+        "failingChecks": ["unit-tests", "CI", "deploy/preview"],
+        "pendingChecks": [],
+        "reason": "3 check(s) failed",
+        "nextHint": "gh run view 2002 --repo acme/widgets --attempt 2 --log-failed",
+        "failureHints": [
+          {
+            "name": "unit-tests",
+            "kind": "check_run",
+            "conclusion": "failure",
+            "runId": 2002,
+            "runAttempt": 2,
+            "checkRunId": 3003,
+            "appSlug": "github-actions",
+            "url": "https://github.com/acme/widgets/actions/runs/2002/job/3003",
+            "logCommand": "gh run view 2002 --repo acme/widgets --attempt 2 --log-failed"
+          },
+          {
+            "name": "CI",
+            "kind": "workflow_run",
+            "conclusion": "failure",
+            "runId": 2004,
+            "runAttempt": 1,
+            "url": "https://github.com/acme/widgets/actions/runs/2004",
+            "logCommand": "gh run view 2004 --repo acme/widgets --attempt 1 --log-failed"
+          },
+          {
+            "name": "deploy/preview",
+            "kind": "commit_status",
+            "conclusion": "error",
+            "url": "https://preview.example.com/logs/123"
+          }
+        ]
       }
     },
     {
@@ -309,6 +366,44 @@
         "exitCode": 0,
         "repo": "acme/widgets",
         "target": "pr#42"
+      }
+    },
+    {
+      "name": "failure_hint_zero_run_id",
+      "payload": {
+        "verdict": "CI_FAILED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "failingChecks": ["unit-tests"],
+        "pendingChecks": [],
+        "failureHints": [
+          {
+            "name": "unit-tests",
+            "kind": "check_run",
+            "conclusion": "failure",
+            "runId": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "failure_hint_bad_url",
+      "payload": {
+        "verdict": "CI_FAILED",
+        "exitCode": 1,
+        "repo": "acme/widgets",
+        "target": "pr#42:ci",
+        "failingChecks": ["unit-tests"],
+        "pendingChecks": [],
+        "failureHints": [
+          {
+            "name": "unit-tests",
+            "kind": "check_run",
+            "conclusion": "failure",
+            "url": "javascript:alert(1)"
+          }
+        ]
       }
     }
   ]

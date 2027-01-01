@@ -158,6 +158,7 @@ export interface RepoHubCoreOptions {
     repo: string,
     target: WaitTarget,
     nowMs: number,
+    context?: { readonly armedAtMs?: number },
   ) => PredicateEvaluation;
   readonly onInterestArmed?: (
     socketId: string,
@@ -388,7 +389,12 @@ export class RepoHubCore {
       ) => boolean)
     | undefined;
   private readonly evaluateWaitTarget:
-    | ((repo: string, target: WaitTarget, nowMs: number) => PredicateEvaluation)
+    | ((
+        repo: string,
+        target: WaitTarget,
+        nowMs: number,
+        context?: { readonly armedAtMs?: number },
+      ) => PredicateEvaluation)
     | undefined;
   private readonly onInterestArmed:
     | ((
@@ -804,10 +810,11 @@ export class RepoHubCore {
         }
       }
 
-      this.replaceSocketInterests(
+      const armedAtById = this.replaceSocketInterests(
         attachment.socketId,
         attachment.principalId,
         nextInterests,
+        nowMs,
       );
 
       for (const removed of removedInterests) {
@@ -1071,10 +1078,12 @@ export class RepoHubCore {
           if (interest.waitTarget === undefined) {
             continue;
           }
+          const armedAtMs = armedAtById.get(interest.id);
           const evaluation = this.evaluateWaitTarget(
             interest.repo,
             interest.waitTarget,
             nowMs,
+            armedAtMs !== undefined ? { armedAtMs } : undefined,
           );
           if (evaluation.status === "terminal") {
             this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1152,10 +1161,11 @@ export class RepoHubCore {
           continue;
         }
 
-        const interests = this.loadSocketInterests(attachment.socketId);
+        const interestRecords = this.loadSocketInterestRecords(attachment.socketId);
         let cursorUpdated = attachment.lastCursor;
 
-        for (const interest of interests) {
+        for (const entry of interestRecords) {
+          const interest = entry.interest;
           if (
             this.authorizeRepo !== undefined &&
             !this.authorizeRepo(interest.repo, {
@@ -1186,6 +1196,7 @@ export class RepoHubCore {
               interest.repo,
               interest.waitTarget,
               nowMs,
+              entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
             );
             if (evaluation.status === "terminal") {
               this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1578,9 +1589,10 @@ export class RepoHubCore {
         if (!attachment || nowMs >= attachment.maxAgeAtMs) {
           continue;
         }
-        const interests = this.loadSocketInterests(attachment.socketId);
+        const interestRecords = this.loadSocketInterestRecords(attachment.socketId);
         let cursorUpdated = attachment.lastCursor;
-        for (const interest of interests) {
+        for (const entry of interestRecords) {
+          const interest = entry.interest;
           if (interest.waitTarget === undefined) {
             continue;
           }
@@ -1601,6 +1613,7 @@ export class RepoHubCore {
             interest.repo,
             interest.waitTarget,
             nowMs,
+            entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
           );
           if (evaluation.status === "terminal") {
             this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1646,9 +1659,10 @@ export class RepoHubCore {
       if (!attachment || nowMs >= attachment.maxAgeAtMs) {
         continue;
       }
-      const interests = this.loadSocketInterests(attachment.socketId);
+      const interestRecords = this.loadSocketInterestRecords(attachment.socketId);
       let cursorUpdated = attachment.lastCursor;
-      for (const interest of interests) {
+      for (const entry of interestRecords) {
+        const interest = entry.interest;
         if (interest.waitTarget === undefined) {
           continue;
         }
@@ -1671,6 +1685,7 @@ export class RepoHubCore {
           interest.repo,
           interest.waitTarget,
           nowMs,
+          entry.createdAtMs !== undefined ? { armedAtMs: entry.createdAtMs } : undefined,
         );
         if (evaluation.status === "terminal") {
           this.removeSocketInterest(attachment.socketId, interest.id);
@@ -1867,30 +1882,53 @@ export class RepoHubCore {
     return recipients;
   }
 
-  private loadSocketInterests(socketId: string): Interest[] {
+  private loadSocketInterestRecords(
+    socketId: string,
+  ): { readonly interest: Interest; readonly createdAtMs: number | undefined }[] {
     const rows = this.sql.exec(
-      "SELECT interest_json FROM repo_hub_socket_interests WHERE socket_id = ?",
+      "SELECT interest_json, created_at_ms FROM repo_hub_socket_interests WHERE socket_id = ?",
       socketId,
     );
-    const interests: Interest[] = [];
+    const records: { readonly interest: Interest; readonly createdAtMs: number | undefined }[] = [];
     for (const row of rows) {
       const raw = row["interest_json"];
       if (typeof raw !== "string") {
         continue;
       }
       const parsed = InterestSchema.safeParse(safeParseJson(raw));
-      if (parsed.success) {
-        interests.push(parsed.data);
+      if (!parsed.success) {
+        continue;
       }
+      const rawCreatedAt = row["created_at_ms"];
+      const createdAtMs =
+        typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)
+          ? rawCreatedAt
+          : undefined;
+      records.push({ interest: parsed.data, createdAtMs });
     }
-    return interests;
+    return records;
+  }
+
+  private loadSocketInterests(socketId: string): Interest[] {
+    return this.loadSocketInterestRecords(socketId).map((record) => record.interest);
   }
 
   private replaceSocketInterests(
     socketId: string,
     principalId: string,
     interests: readonly Interest[],
-  ): void {
+    nowMs: number,
+  ): Map<string, number> {
+    const existingRecords = this.loadSocketInterestRecords(socketId);
+    const existingCreatedAtBySignature = new Map<string, number>();
+    for (const record of existingRecords) {
+      if (record.createdAtMs === undefined) {
+        continue;
+      }
+      const sig = `${record.interest.id}\0${record.interest.repo.toLowerCase()}\0${canonicalInterestJson(record.interest)}`;
+      existingCreatedAtBySignature.set(sig, record.createdAtMs);
+    }
+
     const keepIds = new Set(
       interests.filter((item) => item.waitTarget !== undefined).map((item) => item.id),
     );
@@ -1904,15 +1942,21 @@ export class RepoHubCore {
       "DELETE FROM repo_hub_socket_interests WHERE socket_id = ?",
       socketId,
     );
+    const armedAtById = new Map<string, number>();
     for (const interest of interests) {
+      const sig = `${interest.id}\0${interest.repo.toLowerCase()}\0${canonicalInterestJson(interest)}`;
+      const createdAtMs = existingCreatedAtBySignature.get(sig) ?? nowMs;
+      armedAtById.set(interest.id, createdAtMs);
       this.sql.exec(
-        "INSERT INTO repo_hub_socket_interests (socket_id, principal_id, interest_id, interest_json) VALUES (?, ?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET principal_id = excluded.principal_id, interest_json = excluded.interest_json",
+        "INSERT INTO repo_hub_socket_interests (socket_id, principal_id, interest_id, interest_json, created_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(socket_id, interest_id) DO UPDATE SET principal_id = excluded.principal_id, interest_json = excluded.interest_json, created_at_ms = excluded.created_at_ms",
         socketId,
         principalId,
         interest.id,
         JSON.stringify(interest),
+        createdAtMs,
       );
     }
+    return armedAtById;
   }
 
   private bufferPendingEvent(

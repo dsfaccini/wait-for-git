@@ -22,6 +22,31 @@
       }
     },
     {
+      "name": "pr_ready_with_quiet",
+      "payload": {
+        "kind": "pr_ready",
+        "prNumber": 42,
+        "quiet": [
+          { "stream": "review", "seconds": 120 },
+          { "stream": "checks", "seconds": 60 }
+        ],
+        "excludeAuthor": ["dependabot[bot]"]
+      }
+    },
+    {
+      "name": "pr_quiet",
+      "payload": {
+        "kind": "pr_quiet",
+        "prNumber": 42,
+        "headSha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "followHead": false,
+        "quiet": [
+          { "stream": "all", "seconds": 300 }
+        ],
+        "excludeAuthor": ["github-actions[bot]"]
+      }
+    },
+    {
       "name": "pr_review",
       "payload": {
         "kind": "pr_review",
@@ -145,6 +170,38 @@
         "kind": "pr_ci",
         "prNumber": 42,
         "cancelGraceMs": -5
+      }
+    },
+    {
+      "name": "pr_quiet_zero_seconds",
+      "payload": {
+        "kind": "pr_quiet",
+        "prNumber": 42,
+        "quiet": [{ "stream": "review", "seconds": 0 }]
+      }
+    },
+    {
+      "name": "pr_quiet_over_max_seconds",
+      "payload": {
+        "kind": "pr_quiet",
+        "prNumber": 42,
+        "quiet": [{ "stream": "review", "seconds": 86401 }]
+      }
+    },
+    {
+      "name": "pr_quiet_unknown_stream",
+      "payload": {
+        "kind": "pr_quiet",
+        "prNumber": 42,
+        "quiet": [{ "stream": "deploys", "seconds": 60 }]
+      }
+    },
+    {
+      "name": "pr_quiet_empty_array",
+      "payload": {
+        "kind": "pr_quiet",
+        "prNumber": 42,
+        "quiet": []
       }
     }
   ]

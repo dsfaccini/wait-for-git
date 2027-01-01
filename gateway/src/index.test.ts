@@ -126,7 +126,8 @@ function createTestHarness() {
         deduplicated: res.outcome.appendResult.deduplicated,
       };
     },
-    queryRepoState: async (repo, target, nowMs) => hub.queryState(repo, target, nowMs),
+    queryRepoState: async (repo, target, nowMs, explain) =>
+      hub.queryState(repo, target, nowMs, explain),
     handleWebSocketUpgrade: async () => new Response(null, { status: 204 }),
     relayFetchImpl: async () => new Response(lastIssuedToken, { status: 200 }),
   });

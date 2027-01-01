@@ -2,12 +2,23 @@ import {
   DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_STARTUP_GRACE_MS,
   EXIT_CODE,
+  FailureHintSchema,
+  MergeableStateSchema,
+  PullRequestStateSchema,
+  SafeHttpUrlSchema,
+  VerdictSchema,
   type CheckStatus,
   type ExitCode,
+  type FailureHint,
+  type MergeableState,
   type PredicateEvaluation,
+  type PullRequestState,
+  type QuietReq,
+  type QuietStream,
   type Verdict,
   type WaitTarget,
 } from "@wfg/protocol";
+import { z } from "zod";
 import {
   compareIsoTimestamps,
   dictGet,
@@ -22,6 +33,38 @@ import {
   type WorkflowRunRecord,
 } from "./state.js";
 
+const PLACEHOLDER_UPDATED_AT = "1970-01-01T00:00:00.000Z";
+
+export interface EvaluatePredicateContext {
+  readonly armedAtMs?: number;
+}
+
+export interface ExplainPullRequestOptions {
+  readonly headSha?: string;
+  readonly ignore?: readonly string[];
+  readonly quiet?: readonly QuietReq[];
+}
+
+export const PrExplainSchema = z.object({
+  number: z.number().int().positive(),
+  state: z.union([PullRequestStateSchema, z.literal("UNKNOWN")]),
+  draft: z.boolean(),
+  merged: z.boolean(),
+  headSha: z.string(),
+  baseRef: z.string().nullable(),
+  mergeable: MergeableStateSchema,
+  unresolvedThreads: z.number().int().nonnegative(),
+  pendingChecks: z.array(z.string()).readonly(),
+  failingChecks: z.array(z.string()).readonly(),
+  failureHints: z.array(FailureHintSchema).readonly(),
+  latestActivityAt: z.string().nullable(),
+  evaluatedVerdict: z.union([VerdictSchema, z.literal("PENDING")]),
+  reason: z.string(),
+  url: SafeHttpUrlSchema.optional(),
+});
+
+export type PrExplain = z.infer<typeof PrExplainSchema>;
+
 export interface EffectiveCheckRun {
   readonly id: number;
   readonly name: string;
@@ -32,15 +75,22 @@ export interface EffectiveCheckRun {
   readonly updatedAt: string;
   readonly runAttempt: number;
   readonly workflowRunId?: number;
+  readonly appSlug?: string;
   readonly url?: string;
 }
 
 interface CheckLikeItem {
   readonly name: string;
+  readonly kind: "check_run" | "workflow_run";
   readonly status: CheckStatus;
   readonly conclusion: string | null;
   readonly completedAt?: string;
   readonly updatedAt: string;
+  readonly runId?: number;
+  readonly runAttempt?: number;
+  readonly checkRunId?: number;
+  readonly appSlug?: string;
+  readonly url?: string;
 }
 
 const PASSING_CONCLUSIONS: readonly string[] = ["success", "neutral", "skipped"];
@@ -153,6 +203,7 @@ export function normalizeCheckRun(
     updatedAt: check.updatedAt,
     runAttempt: effectiveAttempt,
     ...(check.workflowRunId !== undefined ? { workflowRunId: check.workflowRunId } : {}),
+    ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
     ...(check.url !== undefined ? { url: check.url } : {}),
   };
 }
@@ -278,9 +329,13 @@ function resolveEffectiveItemsForSha(
       if (latestSkipped !== undefined) {
         effectiveItems.push({
           name: latestSkipped.name,
+          kind: "workflow_run",
           status: latestSkipped.status,
           conclusion: latestSkipped.conclusion,
           updatedAt: latestSkipped.updatedAt,
+          runId: latestSkipped.id,
+          runAttempt: latestSkipped.runAttempt,
+          ...(latestSkipped.url !== undefined ? { url: latestSkipped.url } : {}),
         });
       }
       continue;
@@ -305,9 +360,13 @@ function resolveEffectiveItemsForSha(
         if (!isSupersededByLaterRun) {
           effectiveItems.push({
             name: run.name,
+            kind: "workflow_run",
             status: run.status,
             conclusion: run.conclusion,
             updatedAt: run.updatedAt,
+            runId: run.id,
+            runAttempt: run.runAttempt,
+            ...(run.url !== undefined ? { url: run.url } : {}),
           });
         }
         continue;
@@ -336,9 +395,13 @@ function resolveEffectiveItemsForSha(
         if (latestRun.status !== "completed" && !hasPendingJob) {
           effectiveItems.push({
             name: latestRun.name,
+            kind: "workflow_run",
             status: latestRun.status,
             conclusion: latestRun.conclusion,
             updatedAt: latestRun.updatedAt,
+            runId: latestRun.id,
+            runAttempt: latestRun.runAttempt,
+            ...(latestRun.url !== undefined ? { url: latestRun.url } : {}),
           });
         } else if (
           latestRun.status === "completed" &&
@@ -347,9 +410,13 @@ function resolveEffectiveItemsForSha(
         ) {
           effectiveItems.push({
             name: latestRun.name,
+            kind: "workflow_run",
             status: latestRun.status,
             conclusion: latestRun.conclusion,
             updatedAt: latestRun.updatedAt,
+            runId: latestRun.id,
+            runAttempt: latestRun.runAttempt,
+            ...(latestRun.url !== undefined ? { url: latestRun.url } : {}),
           });
         }
       }
@@ -358,10 +425,16 @@ function resolveEffectiveItemsForSha(
     for (const check of winningJobByName.values()) {
       effectiveItems.push({
         name: check.name,
+        kind: "check_run",
         status: check.status,
         conclusion: check.conclusion,
         ...(check.completedAt !== undefined ? { completedAt: check.completedAt } : {}),
         updatedAt: check.updatedAt,
+        checkRunId: check.id,
+        ...(check.workflowRunId !== undefined ? { runId: check.workflowRunId } : {}),
+        runAttempt: check.runAttempt,
+        ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
+        ...(check.url !== undefined ? { url: check.url } : {}),
       });
     }
   }
@@ -377,14 +450,68 @@ function resolveEffectiveItemsForSha(
   for (const check of standaloneByName.values()) {
     effectiveItems.push({
       name: check.name,
+      kind: "check_run",
       status: check.status,
       conclusion: check.conclusion,
       ...(check.completedAt !== undefined ? { completedAt: check.completedAt } : {}),
       updatedAt: check.updatedAt,
+      checkRunId: check.id,
+      ...(check.workflowRunId !== undefined ? { runId: check.workflowRunId } : {}),
+      runAttempt: check.runAttempt,
+      ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
+      ...(check.url !== undefined ? { url: check.url } : {}),
     });
   }
 
   return effectiveItems;
+}
+
+const SAFE_REPO_SLUG_FOR_CLI_REGEX =
+  /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i;
+
+function buildLogCommand(
+  repo: string,
+  runId: number | undefined,
+  runAttempt: number | undefined,
+  checkRunId: number | undefined,
+): string | undefined {
+  if (!SAFE_REPO_SLUG_FOR_CLI_REGEX.test(repo)) {
+    return undefined;
+  }
+  if (runId !== undefined) {
+    if (runAttempt !== undefined) {
+      return `gh run view ${runId} --repo ${repo} --attempt ${runAttempt} --log-failed`;
+    }
+    return `gh run view ${runId} --repo ${repo} --log-failed`;
+  }
+  if (checkRunId !== undefined) {
+    return `gh api repos/${repo}/check-runs/${checkRunId}`;
+  }
+  return undefined;
+}
+
+function buildItemFailureHint(repo: string, item: CheckLikeItem): FailureHint {
+  const logCommand = buildLogCommand(repo, item.runId, item.runAttempt, item.checkRunId);
+  return {
+    name: item.name,
+    kind: item.kind,
+    conclusion: item.conclusion ?? "failed",
+    ...(item.runId !== undefined ? { runId: item.runId } : {}),
+    ...(item.runAttempt !== undefined ? { runAttempt: item.runAttempt } : {}),
+    ...(item.checkRunId !== undefined ? { checkRunId: item.checkRunId } : {}),
+    ...(item.appSlug !== undefined ? { appSlug: item.appSlug } : {}),
+    ...(item.url !== undefined ? { url: item.url } : {}),
+    ...(logCommand !== undefined ? { logCommand } : {}),
+  };
+}
+
+function buildStatusFailureHint(status: CommitStatusRecord): FailureHint {
+  return {
+    name: status.context,
+    kind: "commit_status",
+    conclusion: status.state,
+    ...(status.targetUrl !== undefined ? { url: status.targetUrl } : {}),
+  };
 }
 
 function makeCursor(state: RepoState): string {
@@ -404,8 +531,12 @@ function terminal(
     readonly reason?: string;
     readonly url?: string;
     readonly nextHint?: string;
+    readonly failureHints?: readonly FailureHint[];
   },
 ): PredicateEvaluation {
+  const failureHints = extras?.failureHints;
+  const firstHintLogCommand = failureHints?.find((hint) => hint.logCommand !== undefined)?.logCommand;
+  const nextHint = extras?.nextHint ?? firstHintLogCommand;
   return {
     status: "terminal",
     output: {
@@ -424,7 +555,10 @@ function terminal(
         : {}),
       ...(extras?.reason !== undefined ? { reason: extras.reason } : {}),
       ...(extras?.url !== undefined ? { url: extras.url } : {}),
-      ...(extras?.nextHint !== undefined ? { nextHint: extras.nextHint } : {}),
+      ...(nextHint !== undefined ? { nextHint } : {}),
+      ...(failureHints !== undefined && failureHints.length > 0
+        ? { failureHints: [...failureHints] }
+        : {}),
     },
   };
 }
@@ -659,10 +793,12 @@ interface CiEvaluationOutcome {
   readonly reason: string;
   readonly pendingChecks: readonly string[];
   readonly failingChecks: readonly string[];
+  readonly failureHints: readonly FailureHint[];
   readonly nextCheckAtMs?: number;
 }
 
 function evaluateCiCollection(params: {
+  readonly repo: string;
   readonly items: readonly CheckLikeItem[];
   readonly statuses: readonly CommitStatusRecord[];
   readonly ignore: readonly string[];
@@ -698,6 +834,7 @@ function evaluateCiCollection(params: {
       reason: "awaitCheck contains a catch-all pattern leaving zero non-awaited checks",
       pendingChecks: registeredNames,
       failingChecks: [],
+      failureHints: [],
     };
   }
 
@@ -712,6 +849,7 @@ function evaluateCiCollection(params: {
           reason: "AWAIT_CHECK_STARTUP_GAP",
           pendingChecks: registeredNames,
           failingChecks: [],
+          failureHints: [],
           nextCheckAtMs: startupWakeAtMs,
         };
       }
@@ -720,6 +858,7 @@ function evaluateCiCollection(params: {
         reason: "awaitCheck patterns match 100% of registered checks",
         pendingChecks: registeredNames,
         failingChecks: [],
+        failureHints: [],
       };
     }
   }
@@ -735,6 +874,7 @@ function evaluateCiCollection(params: {
         reason: "NO_CHECKS",
         pendingChecks: [],
         failingChecks: [],
+        failureHints: [],
         nextCheckAtMs: startupWakeAtMs,
       };
     }
@@ -744,6 +884,7 @@ function evaluateCiCollection(params: {
         reason: "AWAITING_CHECK",
         pendingChecks: missingAwaited,
         failingChecks: [],
+        failureHints: [],
       };
     }
     return {
@@ -751,12 +892,15 @@ function evaluateCiCollection(params: {
       reason: "NO_CHECKS_AFTER_GRACE",
       pendingChecks: [],
       failingChecks: [],
+      failureHints: [],
     };
   }
 
   const pendingChecks: string[] = [];
   const failingChecks: string[] = [];
   const failingStatuses: string[] = [];
+  const itemFailureHints: FailureHint[] = [];
+  const statusFailureHints: FailureHint[] = [];
   let activeItemCount = 0;
   let nextCheckAtMs: number | undefined;
 
@@ -780,6 +924,7 @@ function evaluateCiCollection(params: {
         trackWake(cancelledMs + params.cancelGraceMs);
       } else {
         failingChecks.push(item.name);
+        itemFailureHints.push(buildItemFailureHint(params.repo, item));
       }
       continue;
     }
@@ -787,6 +932,7 @@ function evaluateCiCollection(params: {
       continue;
     }
     failingChecks.push(item.name);
+    itemFailureHints.push(buildItemFailureHint(params.repo, item));
   }
 
   for (const st of filteredStatuses) {
@@ -794,6 +940,7 @@ function evaluateCiCollection(params: {
       pendingChecks.push(st.context);
     } else if (st.state === "failure" || st.state === "error") {
       failingStatuses.push(st.context);
+      statusFailureHints.push(buildStatusFailureHint(st));
     }
   }
 
@@ -805,6 +952,7 @@ function evaluateCiCollection(params: {
         reason: "COMMIT_STATUS_HOLD",
         pendingChecks,
         failingChecks: [],
+        failureHints: [],
         nextCheckAtMs: startupWakeAtMs,
       };
     }
@@ -814,6 +962,7 @@ function evaluateCiCollection(params: {
         reason: "NO_CHECKS",
         pendingChecks,
         failingChecks: [],
+        failureHints: [],
         nextCheckAtMs: startupWakeAtMs,
       };
     }
@@ -822,12 +971,15 @@ function evaluateCiCollection(params: {
   if (params.failFast === true) {
     const failFastFailing =
       activeItemCount > 0 ? failingChecks : [...failingChecks, ...failingStatuses];
+    const failFastHints =
+      activeItemCount > 0 ? itemFailureHints : [...itemFailureHints, ...statusFailureHints];
     if (failFastFailing.length > 0) {
       return {
         status: "failed",
         reason: `${failFastFailing.length} check(s) failed`,
         pendingChecks,
         failingChecks: failFastFailing,
+        failureHints: failFastHints,
       };
     }
   }
@@ -839,6 +991,8 @@ function evaluateCiCollection(params: {
       reason: "AWAITING_CHECK",
       pendingChecks: combinedPending,
       failingChecks: activeItemCount > 0 ? failingChecks : [...failingChecks, ...failingStatuses],
+      failureHints:
+        activeItemCount > 0 ? itemFailureHints : [...itemFailureHints, ...statusFailureHints],
       ...(nextCheckAtMs !== undefined ? { nextCheckAtMs } : {}),
     };
   }
@@ -855,17 +1009,21 @@ function evaluateCiCollection(params: {
       reason,
       pendingChecks,
       failingChecks: activeItemCount > 0 ? failingChecks : [...failingChecks, ...failingStatuses],
+      failureHints:
+        activeItemCount > 0 ? itemFailureHints : [...itemFailureHints, ...statusFailureHints],
       ...(nextCheckAtMs !== undefined ? { nextCheckAtMs } : {}),
     };
   }
 
   const allFailing = [...failingChecks, ...failingStatuses];
+  const allHints = [...itemFailureHints, ...statusFailureHints];
   if (allFailing.length > 0) {
     return {
       status: "failed",
       reason: `${allFailing.length} check(s) failed`,
       pendingChecks: [],
       failingChecks: allFailing,
+      failureHints: allHints,
     };
   }
 
@@ -874,6 +1032,7 @@ function evaluateCiCollection(params: {
     reason: "ALL_CHECKS_GREEN",
     pendingChecks: [],
     failingChecks: [],
+    failureHints: [],
   };
 }
 
@@ -892,8 +1051,181 @@ function collectShaCiData(
   };
 }
 
+function parseActivityMs(iso: string | undefined): number | undefined {
+  if (iso === undefined || iso.length === 0 || iso === PLACEHOLDER_UPDATED_AT) {
+    return undefined;
+  }
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function trackMaxMs(current: number | undefined, candidate: number | undefined): number | undefined {
+  if (candidate === undefined) {
+    return current;
+  }
+  if (current === undefined || candidate > current) {
+    return candidate;
+  }
+  return current;
+}
+
+function isExcludedByAuthorList(
+  actor: string | undefined,
+  excludeAuthors: readonly string[] | undefined,
+): boolean {
+  if (excludeAuthors === undefined || excludeAuthors.length === 0 || actor === undefined) {
+    return false;
+  }
+  return !matchesActorFilter(actor, undefined, excludeAuthors);
+}
+
+function findLatestQuietActivityMs(
+  state: RepoState,
+  pr: PullRequestRecord,
+  stream: QuietStream,
+  excludeAuthor: readonly string[] | undefined,
+): number | undefined {
+  let latest: number | undefined;
+  const includeReview = stream === "review" || stream === "all";
+  const includeComments = stream === "comments" || stream === "all";
+  const includeChecks = stream === "checks" || stream === "all";
+
+  if (includeReview) {
+    for (const review of Object.values(pr.reviews)) {
+      if (isExcludedByAuthorList(review.author, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(review.submittedAt));
+    }
+    for (const comment of Object.values(pr.comments)) {
+      if (comment.commentKind !== "review") {
+        continue;
+      }
+      if (isExcludedByAuthorList(comment.author, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(getCommentActivityTimestamp(comment)));
+    }
+    for (const thread of Object.values(pr.threads)) {
+      if (isExcludedByAuthorList(thread.actor, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(thread.updatedAt));
+    }
+  }
+
+  if (includeComments) {
+    for (const comment of Object.values(pr.comments)) {
+      if (isExcludedByAuthorList(comment.author, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(getCommentActivityTimestamp(comment)));
+    }
+  }
+
+  if (includeChecks && pr.headSha.length > 0) {
+    for (const check of Object.values(state.checkRuns)) {
+      if (check.headSha !== pr.headSha) {
+        continue;
+      }
+      if (
+        isExcludedByAuthorList(check.appSlug, excludeAuthor) ||
+        isExcludedByAuthorList(check.actor, excludeAuthor)
+      ) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(check.updatedAt));
+      latest = trackMaxMs(latest, parseActivityMs(check.completedAt));
+      latest = trackMaxMs(latest, parseActivityMs(check.startedAt));
+    }
+    for (const run of Object.values(state.workflowRuns)) {
+      if (run.headSha !== pr.headSha) {
+        continue;
+      }
+      if (isExcludedByAuthorList(run.actor, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(run.updatedAt));
+      latest = trackMaxMs(latest, parseActivityMs(run.createdAt));
+      latest = trackMaxMs(latest, parseActivityMs(run.runStartedAt));
+    }
+    for (const status of Object.values(state.commitStatuses)) {
+      if (status.headSha !== pr.headSha) {
+        continue;
+      }
+      if (isExcludedByAuthorList(status.actor, excludeAuthor)) {
+        continue;
+      }
+      latest = trackMaxMs(latest, parseActivityMs(status.updatedAt));
+    }
+  }
+
+  for (const entry of state.events) {
+    if (
+      isExcludedByAuthorList(entry.actor, excludeAuthor) ||
+      isExcludedByAuthorList(entry.appSlug, excludeAuthor)
+    ) {
+      continue;
+    }
+    const matchesPrNumber = entry.prNumbers.includes(pr.number);
+    const matchesSha = pr.headSha.length > 0 && entry.headSha === pr.headSha;
+    const isReviewEvent =
+      entry.event === "pull_request_review" ||
+      entry.event === "pull_request_review_comment" ||
+      entry.event === "pull_request_review_thread";
+    const isCommentEvent =
+      entry.event === "issue_comment" || entry.event === "pull_request_review_comment";
+    const isCheckEvent =
+      entry.event === "check_run" || entry.event === "workflow_run" || entry.event === "status";
+    const matchesCurrentHeadCheck =
+      entry.headSha !== undefined ? matchesSha : matchesPrNumber;
+
+    if (
+      (includeReview && isReviewEvent && matchesPrNumber) ||
+      (includeComments && isCommentEvent && matchesPrNumber) ||
+      (includeChecks && isCheckEvent && matchesCurrentHeadCheck)
+    ) {
+      latest = trackMaxMs(latest, parseActivityMs(entry.receivedAt));
+    }
+  }
+
+  return latest;
+}
+
+function evaluateQuietRequirements(
+  state: RepoState,
+  pr: PullRequestRecord,
+  quietReqs: readonly QuietReq[] | undefined,
+  excludeAuthor: readonly string[] | undefined,
+  nowMs: number,
+  armedAtMs: number | undefined,
+): { readonly pending: false } | { readonly pending: true; readonly dueAtMs: number } {
+  if (quietReqs === undefined || quietReqs.length === 0) {
+    return { pending: false };
+  }
+  let maxDueAtMs: number | undefined;
+  for (const req of quietReqs) {
+    const quietMs = req.seconds * 1000;
+    const latestMs = findLatestQuietActivityMs(state, pr, req.stream, excludeAuthor);
+    let dueAtMs: number;
+    if (armedAtMs !== undefined) {
+      const baselineMs = latestMs !== undefined ? Math.max(armedAtMs, latestMs) : armedAtMs;
+      dueAtMs = baselineMs + quietMs;
+    } else {
+      dueAtMs = latestMs !== undefined ? latestMs + quietMs : 0;
+    }
+    if (nowMs < dueAtMs && (maxDueAtMs === undefined || dueAtMs > maxDueAtMs)) {
+      maxDueAtMs = dueAtMs;
+    }
+  }
+  if (maxDueAtMs !== undefined) {
+    return { pending: true, dueAtMs: maxDueAtMs };
+  }
+  return { pending: false };
+}
+
 function getPrTargetNumbers(
-  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" }>,
+  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" | "pr_quiet" }>,
 ): readonly number[] {
   const unique: number[] = [target.prNumber];
   for (const num of target.prNumbers ?? []) {
@@ -913,6 +1245,10 @@ function formatTargetLabel(target: WaitTarget): string {
     case "pr_ci": {
       const nums = getPrTargetNumbers(target);
       return `${nums.map((n) => `pr#${n}`).join(",")}:ci`;
+    }
+    case "pr_quiet": {
+      const nums = getPrTargetNumbers(target);
+      return `${nums.map((n) => `pr#${n}`).join(",")}:quiet`;
     }
     case "pr_review":
       return `pr#${target.prNumber}:review`;
@@ -941,11 +1277,17 @@ function formatTargetLabel(target: WaitTarget): string {
 
 function evaluateSinglePrTarget(
   state: RepoState,
-  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" }>,
+  target: Extract<WaitTarget, { readonly kind: "pr_ready" | "pr_ci" | "pr_quiet" }>,
   prNumber: number,
   nowMs: number,
+  armedAtMs: number | undefined,
 ): PredicateEvaluation {
-  const singleLabel = target.kind === "pr_ci" ? `pr#${prNumber}:ci` : `pr#${prNumber}`;
+  const singleLabel =
+    target.kind === "pr_ci"
+      ? `pr#${prNumber}:ci`
+      : target.kind === "pr_quiet"
+        ? `pr#${prNumber}:quiet`
+        : `pr#${prNumber}`;
   const pr = dictGet(state.pullRequests, String(prNumber));
   if (pr === undefined) {
     return pending("PR_NOT_FOUND");
@@ -983,6 +1325,25 @@ function evaluateSinglePrTarget(
   if (pr.state === "CLOSED") {
     return terminal(state, singleLabel, "CLOSED_UNMERGED", EXIT_CODE.NEGATIVE_VERDICT, {
       headSha: pr.headSha,
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    });
+  }
+
+  if (target.kind === "pr_quiet") {
+    const quiet = evaluateQuietRequirements(
+      state,
+      pr,
+      target.quiet,
+      target.excludeAuthor,
+      nowMs,
+      armedAtMs,
+    );
+    if (quiet.pending) {
+      return pending("QUIET_WINDOW_PENDING", [], [], quiet.dueAtMs);
+    }
+    return terminal(state, singleLabel, "QUIET", EXIT_CODE.MATCH, {
+      headSha: pr.headSha,
+      reason: "QUIET_WINDOW_ELAPSED",
       ...(pr.url !== undefined ? { url: pr.url } : {}),
     });
   }
@@ -1040,6 +1401,7 @@ function evaluateSinglePrTarget(
   const shaData = collectShaCiData(state, pr.headSha);
   const items = resolveEffectiveItemsForSha(shaData.workflowRuns, shaData.checkRuns);
   const ci = evaluateCiCollection({
+    repo: state.repo,
     items,
     statuses: shaData.statuses,
     ignore: target.ignore ?? [],
@@ -1067,6 +1429,7 @@ function evaluateSinglePrTarget(
       failingChecks: ci.failingChecks,
       reason: ci.reason,
       ...(pr.url !== undefined ? { url: pr.url } : {}),
+      failureHints: ci.failureHints,
     });
   }
 
@@ -1075,6 +1438,17 @@ function evaluateSinglePrTarget(
   }
 
   if (target.kind === "pr_ci") {
+    const quiet = evaluateQuietRequirements(
+      state,
+      pr,
+      target.quiet,
+      target.excludeAuthor,
+      nowMs,
+      armedAtMs,
+    );
+    if (quiet.pending) {
+      return pending("QUIET_WINDOW_PENDING", [], [], quiet.dueAtMs);
+    }
     const verdict = target.until === "complete" ? "COMPLETE" : "GREEN";
     return terminal(state, singleLabel, verdict, EXIT_CODE.MATCH, {
       headSha: pr.headSha,
@@ -1096,6 +1470,18 @@ function evaluateSinglePrTarget(
     });
   }
 
+  const quiet = evaluateQuietRequirements(
+    state,
+    pr,
+    target.quiet,
+    target.excludeAuthor,
+    nowMs,
+    armedAtMs,
+  );
+  if (quiet.pending) {
+    return pending("QUIET_WINDOW_PENDING", [], [], quiet.dueAtMs);
+  }
+
   return terminal(state, singleLabel, "READY", EXIT_CODE.MATCH, {
     headSha: pr.headSha,
     unresolvedThreads,
@@ -1103,19 +1489,134 @@ function evaluateSinglePrTarget(
   });
 }
 
+export function explainPullRequest(
+  state: RepoState,
+  prNumber: number,
+  options: ExplainPullRequestOptions = {},
+  nowMs: number = Date.now(),
+): PrExplain {
+  const pr = dictGet(state.pullRequests, String(prNumber));
+  const target: WaitTarget = {
+    kind: "pr_ready",
+    prNumber,
+    ...(options.headSha !== undefined ? { headSha: options.headSha } : {}),
+    ...(options.ignore !== undefined && options.ignore.length > 0
+      ? { ignore: [...options.ignore] }
+      : {}),
+    ...(options.quiet !== undefined && options.quiet.length > 0
+      ? { quiet: [...options.quiet] }
+      : {}),
+  };
+  const evaluation = evaluatePredicate(state, target, nowMs);
+  const evaluatedVerdict: Verdict | "PENDING" =
+    evaluation.status === "terminal" ? evaluation.output.verdict : "PENDING";
+  const reason =
+    evaluation.status === "terminal"
+      ? (evaluation.output.reason ?? evaluation.output.verdict)
+      : evaluation.reason;
+
+  if (pr === undefined) {
+    return {
+      number: prNumber,
+      state: "UNKNOWN",
+      draft: false,
+      merged: false,
+      headSha: "",
+      baseRef: null,
+      mergeable: "UNKNOWN",
+      unresolvedThreads: 0,
+      pendingChecks: [],
+      failingChecks: [],
+      failureHints: [],
+      latestActivityAt: null,
+      evaluatedVerdict,
+      reason,
+    };
+  }
+
+  const shaData = collectShaCiData(state, pr.headSha);
+  const items = resolveEffectiveItemsForSha(shaData.workflowRuns, shaData.checkRuns);
+  const ci = evaluateCiCollection({
+    repo: state.repo,
+    items,
+    statuses: shaData.statuses,
+    ignore: options.ignore ?? [],
+    awaitCheck: [],
+    startupGraceMs: DEFAULT_STARTUP_GRACE_MS,
+    cancelGraceMs: DEFAULT_CANCEL_GRACE_MS,
+    ...(pr.lastPushAt !== undefined ? { lastPushAt: pr.lastPushAt } : {}),
+    nowMs,
+  });
+
+  let latestMs: number | undefined;
+  latestMs = trackMaxMs(latestMs, parseActivityMs(pr.updatedAt));
+  latestMs = trackMaxMs(latestMs, parseActivityMs(pr.lastPushAt));
+  for (const rev of Object.values(pr.reviews)) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(rev.submittedAt));
+  }
+  for (const comment of Object.values(pr.comments)) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(getCommentActivityTimestamp(comment)));
+  }
+  for (const thread of Object.values(pr.threads)) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(thread.updatedAt));
+  }
+  for (const check of shaData.checkRuns) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(check.updatedAt));
+    latestMs = trackMaxMs(latestMs, parseActivityMs(check.completedAt));
+    latestMs = trackMaxMs(latestMs, parseActivityMs(check.startedAt));
+  }
+  for (const run of shaData.workflowRuns) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(run.updatedAt));
+    latestMs = trackMaxMs(latestMs, parseActivityMs(run.createdAt));
+    latestMs = trackMaxMs(latestMs, parseActivityMs(run.runStartedAt));
+  }
+  for (const status of shaData.statuses) {
+    latestMs = trackMaxMs(latestMs, parseActivityMs(status.updatedAt));
+  }
+  const latestEventMs = findLatestQuietActivityMs(state, pr, "all", undefined);
+  latestMs = trackMaxMs(latestMs, latestEventMs);
+
+  return {
+    number: pr.number,
+    state: pr.state,
+    draft: pr.draft,
+    merged: pr.merged,
+    headSha: pr.headSha,
+    baseRef: pr.baseRef ?? null,
+    mergeable: pr.mergeable,
+    unresolvedThreads: getUnresolvedThreadCount(pr),
+    pendingChecks: ci.pendingChecks,
+    failingChecks: ci.failingChecks,
+    failureHints: ci.failureHints,
+    latestActivityAt: latestMs !== undefined ? new Date(latestMs).toISOString() : null,
+    evaluatedVerdict,
+    reason,
+    ...(pr.url !== undefined ? { url: pr.url } : {}),
+  };
+}
+
 export function evaluatePredicate(
   state: RepoState,
   target: WaitTarget,
   nowMs: number = Date.now(),
+  context?: EvaluatePredicateContext,
 ): PredicateEvaluation {
   const targetLabel = formatTargetLabel(target);
+  const armedAtMs = context?.armedAtMs;
 
   switch (target.kind) {
     case "pr_ready":
-    case "pr_ci": {
+    case "pr_ci":
+    case "pr_quiet": {
       const prNumbers = getPrTargetNumbers(target);
       if (prNumbers.length === 1) {
-        return evaluateSinglePrTarget(state, target, prNumbers[0] ?? target.prNumber, nowMs);
+        return evaluateSinglePrTarget(
+          state,
+          target,
+          prNumbers[0] ?? target.prNumber,
+          nowMs,
+          armedAtMs,
+        );
       }
 
       const positiveResults: Extract<PredicateEvaluation, { readonly status: "terminal" }>[] = [];
@@ -1125,7 +1626,7 @@ export function evaluatePredicate(
       let earliestNextCheckAtMs: number | undefined;
 
       for (const prNumber of prNumbers) {
-        const result = evaluateSinglePrTarget(state, target, prNumber, nowMs);
+        const result = evaluateSinglePrTarget(state, target, prNumber, nowMs, armedAtMs);
         if (result.status === "terminal") {
           if (result.output.exitCode !== EXIT_CODE.MATCH) {
             return result;
@@ -1165,7 +1666,9 @@ export function evaluatePredicate(
           ? target.until === "complete"
             ? "COMPLETE"
             : "GREEN"
-          : "READY";
+          : target.kind === "pr_quiet"
+            ? "QUIET"
+            : "READY";
       const first = positiveResults[0]?.output;
       const totalUnresolved =
         target.kind === "pr_ready"
@@ -1174,6 +1677,7 @@ export function evaluatePredicate(
       return terminal(state, targetLabel, verdict, EXIT_CODE.MATCH, {
         ...(first?.headSha !== undefined ? { headSha: first.headSha } : {}),
         ...(totalUnresolved !== undefined ? { unresolvedThreads: totalUnresolved } : {}),
+        ...(target.kind === "pr_quiet" && !allMerged ? { reason: "QUIET_WINDOW_ELAPSED" } : {}),
         ...(first?.url !== undefined ? { url: first.url } : {}),
       });
     }
@@ -1536,12 +2040,19 @@ export function evaluatePredicate(
             matchesGlobList(check.name, ignore),
         );
         const ci = evaluateCiCollection({
+          repo: state.repo,
           items: runChecks.map((check) => ({
             name: check.name,
+            kind: "check_run",
             status: check.status,
             conclusion: check.conclusion,
             ...(check.completedAt !== undefined ? { completedAt: check.completedAt } : {}),
             updatedAt: check.updatedAt,
+            checkRunId: check.id,
+            runId: check.workflowRunId ?? run.id,
+            runAttempt: check.runAttempt,
+            ...(check.appSlug !== undefined ? { appSlug: check.appSlug } : {}),
+            ...(check.url !== undefined ? { url: check.url } : {}),
           })),
           statuses: [],
           ignore,
@@ -1567,6 +2078,7 @@ export function evaluatePredicate(
             failingChecks: ci.failingChecks,
             reason: ci.reason,
             ...(run.url !== undefined ? { url: run.url } : {}),
+            failureHints: ci.failureHints,
           });
         }
         filteredCiGreen = true;
@@ -1598,6 +2110,18 @@ export function evaluatePredicate(
           failingChecks: [run.name],
           reason: "cancelled",
           ...(run.url !== undefined ? { url: run.url } : {}),
+          failureHints: [
+            buildItemFailureHint(state.repo, {
+              name: run.name,
+              kind: "workflow_run",
+              status: run.status,
+              conclusion: "cancelled",
+              updatedAt: run.updatedAt,
+              runId: run.id,
+              runAttempt: run.runAttempt,
+              ...(run.url !== undefined ? { url: run.url } : {}),
+            }),
+          ],
         });
       }
 
@@ -1614,6 +2138,18 @@ export function evaluatePredicate(
         failingChecks: [run.name],
         reason: run.conclusion ?? "failed",
         ...(run.url !== undefined ? { url: run.url } : {}),
+        failureHints: [
+          buildItemFailureHint(state.repo, {
+            name: run.name,
+            kind: "workflow_run",
+            status: run.status,
+            conclusion: run.conclusion ?? "failed",
+            updatedAt: run.updatedAt,
+            runId: run.id,
+            runAttempt: run.runAttempt,
+            ...(run.url !== undefined ? { url: run.url } : {}),
+          }),
+        ],
       });
     }
 
@@ -1639,6 +2175,7 @@ export function evaluatePredicate(
           failingChecks: [entry.context],
           reason: entry.state,
           ...(entry.targetUrl !== undefined ? { url: entry.targetUrl } : {}),
+          failureHints: [buildStatusFailureHint(entry)],
         });
       }
 
@@ -1664,6 +2201,7 @@ export function evaluatePredicate(
           failingChecks: failing.map((st) => st.context),
           ...(latestFailing !== undefined ? { reason: latestFailing.state } : {}),
           ...(latestFailing?.targetUrl !== undefined ? { url: latestFailing.targetUrl } : {}),
+          failureHints: failing.map((st) => buildStatusFailureHint(st)),
         });
       }
 

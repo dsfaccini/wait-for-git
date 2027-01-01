@@ -31,6 +31,7 @@ Canonical online documentation: https://waitforgit.dev/docs/
 
 ## Management Commands
 
+- `wfg explain [--pr <number>] [--json]` — inspect cached RepoHub state and current PR blockers (with attempt-aware failure hints) without opening a persistent wait.
 - `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon (`start` runs in the foreground).
 - `wfg skill [--install] [--json]` — print or install the embedded `SKILL.md` offline.
 - `wfg doctor [--json]` — verify credential permissions, `scro` detection, installed skill drift, and Local Multiplexer health.

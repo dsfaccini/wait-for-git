@@ -12,6 +12,7 @@ import {
   createGitHubSnapshotFetcher,
   parseRsaPrivateKeyPem,
   utf8ToBytes,
+  type GitHubSnapshotFetcher,
 } from "./auth/index.js";
 import type { SqlParam, SqlRow } from "./do/index.js";
 import {
@@ -251,6 +252,7 @@ interface TestDoHarness {
   readonly hub: RepoHubDO;
   readonly ctx: RepoHubContextLike;
   readonly waitUntilPromises: Promise<unknown>[];
+  readonly getAlarm: () => Promise<number | null>;
   readonly flushWaitUntil: () => Promise<void>;
   readonly connectSocket: (
     socketId: string,
@@ -267,10 +269,12 @@ interface TestDoHarness {
 function createTestDoHarness(options: {
   readonly env?: Partial<Env>;
   readonly fetchImpl?: typeof fetch;
+  readonly snapshotFetcher?: GitHubSnapshotFetcher;
   readonly nowMs?: () => number;
 }): TestDoHarness {
   const db = new DatabaseSync(":memory:");
   let txDepth = 0;
+  let scheduledAlarmMs: number | null = null;
   const acceptedSockets: WebSocket[] = [];
   const waitUntilPromises: Promise<unknown>[] = [];
   const nowFn = options.nowMs ?? (() => BASE_TIME_MS);
@@ -317,9 +321,13 @@ function createTestDoHarness(options: {
           txDepth -= 1;
         }
       },
-      getAlarm: async () => null,
-      setAlarm: async () => undefined,
-      deleteAlarm: async () => undefined,
+      getAlarm: async () => scheduledAlarmMs,
+      setAlarm: async (timestampMs: number) => {
+        scheduledAlarmMs = timestampMs;
+      },
+      deleteAlarm: async () => {
+        scheduledAlarmMs = null;
+      },
     },
     getWebSockets: () => acceptedSockets,
     acceptWebSocket: (ws: WebSocket) => {
@@ -339,6 +347,9 @@ function createTestDoHarness(options: {
 
   const hub = new RepoHubDO(ctx, fullEnv, {
     ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.snapshotFetcher !== undefined
+      ? { snapshotFetcher: options.snapshotFetcher }
+      : {}),
     nowMs: nowFn,
   });
 
@@ -468,6 +479,7 @@ function createTestDoHarness(options: {
     hub,
     ctx,
     waitUntilPromises,
+    getAlarm: () => ctx.storage.getAlarm(),
     flushWaitUntil,
     connectSocket,
     sendSync,
@@ -1593,5 +1605,157 @@ describe("GitHub App installation auth and snapshot seeding", () => {
     expect(verdicts.every((v) => v.verdict.verdict === "READY" && v.verdict.exitCode === 0)).toBe(
       true,
     );
+  });
+
+  it("seeds a cold RepoHubDO synchronously on GET /internal/state?repo=...&pr=42 and returns populated pr explanation", async () => {
+    const harness = createTestDoHarness({
+      env: {
+        GITHUB_APP_ID: "123456",
+        GITHUB_APP_PRIVATE_KEY: RSA_2048_PKCS8_PEM,
+      },
+      fetchImpl: makeGreenGitHubFetch(),
+    });
+    const resp = await harness.hub.fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=acme/app&pr=42", {
+        method: "GET",
+      }),
+    );
+    expect(resp.status).toBe(200);
+    const body: unknown = await resp.json();
+    const parsed = z
+      .object({
+        repo: z.string(),
+        seeded: z.boolean(),
+        pr: z.object({
+          number: z.number().int().positive(),
+          state: z.string(),
+          headSha: z.string(),
+          evaluatedVerdict: z.string(),
+          reason: z.string(),
+          pendingChecks: z.array(z.string()),
+          failingChecks: z.array(z.string()),
+          failureHints: z.array(z.unknown()),
+        }),
+      })
+      .parse(body);
+    expect(parsed.repo).toBe("acme/app");
+    expect(parsed.seeded).toBe(true);
+    expect(parsed.pr.number).toBe(42);
+    expect(parsed.pr.state).toBe("OPEN");
+    expect(parsed.pr.headSha).toBe(SHA_A);
+    expect(parsed.pr.evaluatedVerdict).toBe("READY");
+  });
+
+  it("coalesces concurrent GET /internal/state?pr=42 cold seeds into a single snapshot fetch", async () => {
+    let fetchCalls = 0;
+    const gate = createDeferred<void>();
+    const harness = createTestDoHarness({
+      snapshotFetcher: {
+        fetchSnapshot: async (repo) => {
+          fetchCalls += 1;
+          await gate.promise;
+          return {
+            repo,
+            capturedAt: BASE_ISO,
+            pullRequests: [
+              {
+                number: 42,
+                state: "OPEN",
+                draft: false,
+                merged: false,
+                mergeable: "MERGEABLE",
+                headSha: SHA_A,
+                labels: [],
+                unresolvedThreads: 0,
+                updatedAt: BASE_ISO,
+              },
+            ],
+            checkRuns: [
+              {
+                id: 1,
+                name: "ci",
+                headSha: SHA_A,
+                status: "completed",
+                conclusion: "success",
+                updatedAt: BASE_ISO,
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    const p1 = harness.hub.fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=acme/app&pr=42", {
+        method: "GET",
+      }),
+    );
+    const p2 = harness.hub.fetch(
+      new Request("https://repo-hub.internal/internal/state?repo=acme/app&pr=42", {
+        method: "GET",
+      }),
+    );
+    gate.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(fetchCalls).toBe(1);
+    const b1: unknown = await r1.json();
+    const b2: unknown = await r2.json();
+    const schema = z.object({ seeded: z.boolean(), pr: z.object({ evaluatedVerdict: z.string() }) });
+    expect(schema.parse(b1)).toEqual({ seeded: true, pr: { evaluatedVerdict: "READY" } });
+    expect(schema.parse(b2)).toEqual({ seeded: true, pr: { evaluatedVerdict: "READY" } });
+  });
+
+  it("keeps a bounded retry alarm scheduled when pr_quiet placeholder snapshot seeding fails", async () => {
+    let now = BASE_TIME_MS;
+    const harness = createTestDoHarness({
+      nowMs: () => now,
+      snapshotFetcher: {
+        fetchSnapshot: async () => {
+          throw new Error("transient upstream outage");
+        },
+      },
+    });
+    const sock = await harness.connectSocket("s-quiet-retry");
+    // Create placeholder PR via a comment webhook before arming pr_quiet.
+    const whResp = await harness.sendWebhook(
+      "issue_comment",
+      "del-placeholder-comment",
+      {
+        action: "created",
+        repository: { full_name: "acme/app" },
+        sender: { login: "octocat", type: "User" },
+        issue: {
+          number: 42,
+          pull_request: { url: "https://api.github.com/repos/acme/app/pulls/42" },
+        },
+        comment: {
+          id: 7001,
+          user: { login: "octocat", type: "User" },
+          created_at: OLDER_ISO,
+          updated_at: OLDER_ISO,
+          body: "hello",
+        },
+      },
+      now,
+    );
+    expect(whResp.status).toBe(200);
+
+    await harness.sendSync(sock, "w-quiet-retry", "acme/app", {
+      kind: "pr_quiet",
+      prNumber: 42,
+      quiet: [{ stream: "comments", seconds: 10 }],
+    });
+    await harness.flushWaitUntil();
+
+    // Advance past quiet deadline so alarm triggers AWAITING_SNAPSHOT_SEED while seed fails.
+    now += 10_000;
+    await harness.hub.alarm();
+    await harness.flushWaitUntil();
+
+    // Retry alarm must remain scheduled instead of dropping waitTargetCheckAtMs.
+    const nextAlarm = await harness.getAlarm();
+    expect(nextAlarm).toBe(now + 5_000);
   });
 });

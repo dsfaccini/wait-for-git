@@ -633,7 +633,7 @@ describe("@wfg/site verification", () => {
     const exitCodes = parseProtocolExitCodes(protocolSource);
     const verdicts = parseProtocolVerdicts(protocolSource);
     expect(exitCodes.length).toBe(7);
-    expect(verdicts.length).toBe(21);
+    expect(verdicts.length).toBe(22);
 
     for (const targetFile of ["index.html", "docs/cli/index.html", "docs/cli.md"]) {
       const content = readPublic(targetFile);

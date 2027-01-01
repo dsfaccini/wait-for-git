@@ -20,7 +20,7 @@ Canonical online documentation: https://waitforgit.dev/docs/cli/#exit-codes
 
 One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` fields, `SCREAMING_SNAKE_CASE` verdict):
 
-- Exit `0`: `READY`, `GREEN`, `COMPLETE`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY`
+- Exit `0`: `READY`, `GREEN`, `COMPLETE`, `QUIET`, `MERGED`, `REVIEWED`, `COMMENTED`, `LABEL_MATCHED`, `DEPLOYED`, `EVENT_MATCHED`, `BATCH_READY`
 - Exit `1`: `CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`
 - Exit `2`: `USAGE_ERROR`
 - Exit `3`: `CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`
@@ -42,6 +42,7 @@ One-Shot Wait JSON output matches the `VerdictOutput` wire schema (`camelCase` f
 - `reason` — optional concise explanation
 - `url` — optional GitHub URL
 - `nextHint` — optional follow-up command hint
+- `failureHints` — optional array of attempt-aware failure hint objects (`name`, `kind`, `conclusion`, optional `runId`, `runAttempt`, `checkRunId`, `appSlug`, `url`, `logCommand`)
 
 ## Continuous Watch JSON Fields (`DigestBatch`)
 

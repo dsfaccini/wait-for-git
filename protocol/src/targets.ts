@@ -3,10 +3,22 @@ import { ReviewStateSchema } from "./webhooks.js";
 
 export const DEFAULT_STARTUP_GRACE_MS = 60_000;
 export const DEFAULT_CANCEL_GRACE_MS = 90_000;
+export const MIN_QUIET_SECONDS = 1;
+export const MAX_QUIET_SECONDS = 86_400;
+
+export const QuietStreamSchema = z.enum(["review", "comments", "checks", "all"]);
+export type QuietStream = z.infer<typeof QuietStreamSchema>;
+
+export const QuietReqSchema = z.object({
+  stream: QuietStreamSchema,
+  seconds: z.number().int().min(MIN_QUIET_SECONDS).max(MAX_QUIET_SECONDS),
+});
+export type QuietReq = z.infer<typeof QuietReqSchema>;
 
 export const WAIT_TARGET_KINDS: readonly [
   "pr_ready",
   "pr_ci",
+  "pr_quiet",
   "pr_review",
   "pr_comment",
   "pr_label",
@@ -21,6 +33,7 @@ export const WAIT_TARGET_KINDS: readonly [
 ] = [
   "pr_ready",
   "pr_ci",
+  "pr_quiet",
   "pr_review",
   "pr_comment",
   "pr_label",
@@ -63,6 +76,8 @@ export const PrReadyTargetSchema = z.object({
   followHead: z.boolean().optional(),
   until: z.enum(["green", "complete"]).optional(),
   failFast: z.boolean().optional(),
+  quiet: z.array(QuietReqSchema).min(1).max(4).optional(),
+  excludeAuthor: z.array(z.string().min(1)).optional(),
   ...GraceAndFilterFields,
 });
 
@@ -74,7 +89,19 @@ export const PrCiTargetSchema = z.object({
   followHead: z.boolean().optional(),
   until: z.enum(["green", "complete"]).optional(),
   failFast: z.boolean().optional(),
+  quiet: z.array(QuietReqSchema).min(1).max(4).optional(),
+  excludeAuthor: z.array(z.string().min(1)).optional(),
   ...GraceAndFilterFields,
+});
+
+export const PrQuietTargetSchema = z.object({
+  kind: z.literal("pr_quiet"),
+  prNumber: z.number().int().positive(),
+  prNumbers: z.array(z.number().int().positive()).max(64).optional(),
+  headSha: z.string().min(1).optional(),
+  followHead: z.boolean().optional(),
+  quiet: z.array(QuietReqSchema).min(1).max(4),
+  excludeAuthor: z.array(z.string().min(1)).optional(),
 });
 
 export const PrReviewTargetSchema = z.object({
@@ -173,6 +200,7 @@ export const EventTargetSchema = z.object({
 export const WaitTargetSchema = z.discriminatedUnion("kind", [
   PrReadyTargetSchema,
   PrCiTargetSchema,
+  PrQuietTargetSchema,
   PrReviewTargetSchema,
   PrCommentTargetSchema,
   PrLabelTargetSchema,

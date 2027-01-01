@@ -127,6 +127,7 @@ export interface CheckRunRecord {
   readonly checkSuiteId?: number;
   readonly runAttempt: number;
   readonly appSlug?: string;
+  readonly actor?: string;
   readonly updatedAt: string;
   readonly url?: string;
   readonly prNumbers: readonly number[];
@@ -156,6 +157,7 @@ export interface WorkflowRunRecord {
   readonly updatedAt: string;
   readonly runStartedAt?: string;
   readonly runAttempt: number;
+  readonly actor?: string;
   readonly pendingDeployments: readonly PendingDeploymentRecord[];
   readonly url?: string;
   readonly prNumbers: readonly number[];
@@ -165,6 +167,7 @@ export interface CommitStatusRecord {
   readonly context: string;
   readonly state: CommitStatusState;
   readonly headSha: string;
+  readonly actor?: string;
   readonly targetUrl?: string;
   readonly updatedAt: string;
 }
@@ -185,6 +188,7 @@ export interface ReviewThreadRecord {
   readonly id: string;
   readonly isResolved: boolean;
   readonly updatedAt: string;
+  readonly actor?: string;
 }
 
 export interface CommentRecord {
@@ -301,6 +305,7 @@ export interface RecordedEventEntry {
   readonly prNumbers: readonly number[];
   readonly headSha?: string;
   readonly actor?: string;
+  readonly appSlug?: string;
   readonly actorIsBot: boolean;
   readonly marker?: string;
   readonly markers: readonly string[];
@@ -940,6 +945,11 @@ export function applyWebhookEvent(
     record.event.deliveryId,
     state.maxDeliveryIds,
   );
+  const detail = record.detail;
+  const eventAppSlug =
+    detail.event === "check_run" || detail.event === "check_suite"
+      ? detail.appSlug
+      : undefined;
   const recordedEvent: RecordedEventEntry = {
     seq: nextSeq,
     deliveryId: record.event.deliveryId,
@@ -949,6 +959,7 @@ export function applyWebhookEvent(
     prNumbers: [...record.event.prNumbers],
     ...(record.event.headSha !== undefined ? { headSha: record.event.headSha } : {}),
     ...(record.event.actor !== undefined ? { actor: record.event.actor } : {}),
+    ...(eventAppSlug !== undefined ? { appSlug: eventAppSlug } : {}),
     actorIsBot: record.event.actorIsBot,
     ...(record.event.marker !== undefined ? { marker: record.event.marker } : {}),
     markers: [...extractMarkersFromRecord(record)],
@@ -956,7 +967,6 @@ export function applyWebhookEvent(
   };
   const events = addBounded(state.events, recordedEvent, DEFAULT_MAX_EVENTS);
 
-  const detail = record.detail;
   let pullRequests = state.pullRequests;
   let issues = state.issues;
   let checkRuns = state.checkRuns;
@@ -1022,6 +1032,11 @@ export function applyWebhookEvent(
               : {}),
           runAttempt: incomingAttempt,
           ...(detail.appSlug !== undefined ? { appSlug: detail.appSlug } : {}),
+          ...(record.event.actor !== undefined
+            ? { actor: record.event.actor }
+            : existing?.actor !== undefined
+              ? { actor: existing.actor }
+              : {}),
           updatedAt: detail.updatedAt,
           ...(detail.url !== undefined ? { url: detail.url } : {}),
           prNumbers: [...mergedPrs],
@@ -1159,6 +1174,11 @@ export function applyWebhookEvent(
             updatedAt: detail.updatedAt,
             ...(carryRunStartedAt !== undefined ? { runStartedAt: carryRunStartedAt } : {}),
             runAttempt: detail.runAttempt,
+            ...(record.event.actor !== undefined
+              ? { actor: record.event.actor }
+              : existing?.actor !== undefined
+                ? { actor: existing.actor }
+                : {}),
             pendingDeployments: nextPending,
             ...(detail.url !== undefined ? { url: detail.url } : {}),
             prNumbers: [...mergedPrs],
@@ -1193,6 +1213,11 @@ export function applyWebhookEvent(
             context: detail.context,
             state: detail.state,
             headSha: detail.headSha,
+            ...(record.event.actor !== undefined
+              ? { actor: record.event.actor }
+              : existing?.actor !== undefined
+                ? { actor: existing.actor }
+                : {}),
             ...(detail.targetUrl !== undefined ? { targetUrl: detail.targetUrl } : {}),
             updatedAt: detail.updatedAt,
           },
@@ -1443,6 +1468,7 @@ export function applyWebhookEvent(
             id: detail.threadId,
             isResolved: detail.isResolved,
             updatedAt: detail.updatedAt,
+            ...(record.event.actor !== undefined ? { actor: record.event.actor } : {}),
           },
           DEFAULT_MAX_NESTED_ENTITIES,
         );
@@ -2783,6 +2809,7 @@ const CheckRunRecordSchema: z.ZodType<CheckRunRecord> = z.object({
   checkSuiteId: z.number().int().positive().exactOptional(),
   runAttempt: z.number().int().positive(),
   appSlug: z.string().exactOptional(),
+  actor: z.string().exactOptional(),
   updatedAt: z.string(),
   url: z.string().exactOptional(),
   prNumbers: z.array(z.number().int().positive()).readonly(),
@@ -2824,6 +2851,7 @@ const WorkflowRunRecordSchema: z.ZodType<WorkflowRunRecord> = z.object({
   updatedAt: z.string(),
   runStartedAt: z.string().exactOptional(),
   runAttempt: z.number().int().positive(),
+  actor: z.string().exactOptional(),
   pendingDeployments: z.array(PendingDeploymentRecordSchema).readonly(),
   url: z.string().exactOptional(),
   prNumbers: z.array(z.number().int().positive()).readonly(),
@@ -2833,6 +2861,7 @@ const CommitStatusRecordSchema: z.ZodType<CommitStatusRecord> = z.object({
   context: z.string(),
   state: CommitStatusStateSchema,
   headSha: z.string(),
+  actor: z.string().exactOptional(),
   targetUrl: z.string().exactOptional(),
   updatedAt: z.string(),
 });
@@ -2853,6 +2882,7 @@ const ReviewThreadRecordSchema: z.ZodType<ReviewThreadRecord> = z.object({
   id: z.string(),
   isResolved: z.boolean(),
   updatedAt: z.string(),
+  actor: z.string().exactOptional(),
 });
 
 const CommentRecordSchema: z.ZodType<CommentRecord> = z.object({
@@ -2957,6 +2987,7 @@ const RecordedEventEntrySchema: z.ZodType<RecordedEventEntry> = z.object({
   prNumbers: z.array(z.number().int().positive()).readonly(),
   headSha: z.string().exactOptional(),
   actor: z.string().exactOptional(),
+  appSlug: z.string().exactOptional(),
   actorIsBot: z.boolean(),
   marker: z.string().exactOptional(),
   markers: z.array(z.string()).readonly(),

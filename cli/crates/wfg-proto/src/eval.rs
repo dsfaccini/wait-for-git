@@ -78,6 +78,7 @@ fn verdict_from_event(
         reason,
         url: event.url.clone(),
         next_hint: None,
+        failure_hints: Vec::new(),
     }
 }
 
@@ -250,7 +251,7 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                         ));
                     }
                     Some("success") => {
-                        if matches!(spec.until, CiUntil::Complete) {
+                        if matches!(spec.until, CiUntil::Complete) || !spec.quiet.is_empty() {
                             return None;
                         }
                         if !spec.await_check.is_empty()
@@ -284,13 +285,13 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                         event,
                         event.marker.clone(),
                     )),
-                    Some("COMPLETE") => Some(verdict_from_event(
+                    Some("COMPLETE") if spec.quiet.is_empty() => Some(verdict_from_event(
                         Verdict::Complete,
                         spec,
                         event,
                         event.marker.clone(),
                     )),
-                    Some("READY") => Some(verdict_from_event(
+                    Some("READY") if spec.quiet.is_empty() => Some(verdict_from_event(
                         Verdict::Ready,
                         spec,
                         event,
@@ -415,6 +416,22 @@ fn evaluate_pr_event(spec: &WaitSpec, mode: PrMode, event: &WfgEvent) -> Option<
                 event,
                 event.state.clone(),
             ))
+        }
+        PrMode::Quiet => {
+            if event.event == "pull_request" && event.action.as_deref() == Some("closed") {
+                let verdict = if event.state.as_deref() == Some("merged") {
+                    Verdict::Merged
+                } else {
+                    Verdict::ClosedUnmerged
+                };
+                return Some(verdict_from_event(
+                    verdict,
+                    spec,
+                    event,
+                    event.state.clone(),
+                ));
+            }
+            None
         }
     }
 }

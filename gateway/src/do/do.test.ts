@@ -2802,4 +2802,92 @@ describe("RepoHubCore hibernatable WebSocket protocol, isolation & alarms", () =
       ),
     ).toEqual([]);
   });
+
+  it("persists armedAtMs across interest.sync and fires quiet DO alarm deterministically with no further webhooks", async () => {
+    const sql = new InMemoryRepoHubSqlAdapter();
+    const liveSockets: FakeSocket[] = [];
+    const alarms = new FakeAlarmScheduler();
+    const baseMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const observedArmedAt: (number | undefined)[] = [];
+    const hub = new RepoHubCore(sql, { getWebSockets: () => liveSockets }, alarms, {
+      nowMs: () => baseMs,
+      evaluateWaitTarget: (repo, target, nowMs, context) => {
+        observedArmedAt.push(context?.armedAtMs);
+        const armedAtMs = context?.armedAtMs ?? nowMs;
+        if (target.kind === "pr_quiet") {
+          const quietMs = (target.quiet[0]?.seconds ?? 60) * 1000;
+          const dueAtMs = armedAtMs + quietMs;
+          if (nowMs < dueAtMs) {
+            return {
+              status: "pending",
+              reason: "QUIET_WINDOW_PENDING",
+              pendingChecks: [],
+              failingChecks: [],
+              nextCheckAtMs: dueAtMs,
+            };
+          }
+          return {
+            status: "terminal",
+            output: {
+              verdict: "QUIET",
+              exitCode: 0,
+              repo,
+              target: `pr#${target.prNumber}:quiet`,
+              failingChecks: [],
+              pendingChecks: [],
+              reason: "QUIET_WINDOW_ELAPSED",
+            },
+          };
+        }
+        return {
+          status: "pending",
+          reason: "UNEXPECTED",
+          pendingChecks: [],
+          failingChecks: [],
+        };
+      },
+    });
+
+    const sock = new FakeSocket();
+    liveSockets.push(sock);
+    await hub.attachSocket(sock, {
+      socketId: "quiet-sock",
+      principalId: "user-quiet",
+      nowMs: baseMs,
+    });
+    const syncFrame = JSON.stringify({
+      type: "interest.sync",
+      interests: [
+        {
+          id: "q-wait-1",
+          repo: "acme/widget",
+          waitTarget: {
+            kind: "pr_quiet",
+            prNumber: 42,
+            quiet: [{ stream: "review", seconds: 120 }],
+          },
+        },
+      ],
+    });
+    await hub.handleClientMessage(sock, syncFrame, baseMs);
+    expect(observedArmedAt[0]).toBe(baseMs);
+    expect(await alarms.getAlarm()).toBe(baseMs + 120_000);
+
+    // Re-sync unchanged interest at baseMs + 40s: created_at_ms must stay baseMs.
+    await hub.handleClientMessage(sock, syncFrame, baseMs + 40_000);
+    const stored = sql.exec(
+      "SELECT interest_json, created_at_ms FROM repo_hub_socket_interests WHERE socket_id = ?",
+      "quiet-sock",
+    );
+    expect(stored[0]?.["created_at_ms"]).toBe(baseMs);
+
+    // Alarm fires at baseMs + 120s with zero subsequent webhooks and delivers QUIET exit 0.
+    await hub.onAlarm(baseMs + 120_000);
+    const verdictFrames = sock.parsedFrames().filter((f) => f.type === "verdict");
+    expect(verdictFrames).toHaveLength(1);
+    const first = verdictFrames[0];
+    expect(first?.type === "verdict" ? first.verdict.verdict : undefined).toBe("QUIET");
+    expect(first?.type === "verdict" ? first.verdict.exitCode : undefined).toBe(0);
+    expect(observedArmedAt[observedArmedAt.length - 1]).toBe(baseMs);
+  });
 });

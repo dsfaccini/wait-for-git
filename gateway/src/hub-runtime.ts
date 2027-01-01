@@ -1,6 +1,11 @@
 import {
+  MAX_QUIET_SECONDS,
+  MIN_QUIET_SECONDS,
+  PredicateEvaluationSchema,
+  QuietStreamSchema,
   WaitTargetSchema,
   type PredicateEvaluation,
+  type QuietReq,
   type WaitTarget,
 } from "@wfg/protocol";
 import { z } from "zod";
@@ -41,9 +46,12 @@ import {
   type SqlStorageAdapter,
 } from "./do/index.js";
 import {
+  PrExplainSchema,
   applyWebhookEvent,
   createRepoState,
   evaluatePredicate,
+  explainPullRequest,
+  type PrExplain,
   type RepoState,
 } from "./engine/index.js";
 import {
@@ -1047,13 +1055,125 @@ export interface WebhookRelayContext {
   readonly signature256: string | null;
 }
 
+export interface RepoStateExplainOptions {
+  readonly prNumber?: number;
+  readonly headSha?: string;
+  readonly ignore?: readonly string[];
+  readonly quiet?: readonly QuietReq[];
+}
+
 export interface RepoStateQueryResult {
   readonly repo: string;
   readonly seq: number;
   readonly cursor: string;
   readonly stateSummary: RepoStateSummary;
   readonly evaluation?: PredicateEvaluation;
+  readonly pr?: PrExplain;
+  readonly seeded?: boolean;
 }
+
+export type ParsedStateExplainParams =
+  | { readonly ok: true; readonly explain?: RepoStateExplainOptions }
+  | { readonly ok: false; readonly error: "invalid_pr" | "invalid_head" | "invalid_ignore" | "invalid_quiet" };
+
+const POSITIVE_INT_REGEX = /^\d+$/;
+
+export function parseStateExplainQueryParams(
+  searchParams: URLSearchParams,
+): ParsedStateExplainParams {
+  let prNumber: number | undefined;
+  const rawPr = searchParams.get("pr");
+  if (rawPr !== null) {
+    if (!POSITIVE_INT_REGEX.test(rawPr)) {
+      return { ok: false, error: "invalid_pr" };
+    }
+    const parsedPr = Number(rawPr);
+    if (!Number.isSafeInteger(parsedPr) || parsedPr <= 0) {
+      return { ok: false, error: "invalid_pr" };
+    }
+    prNumber = parsedPr;
+  }
+
+  let headSha: string | undefined;
+  const rawHead = searchParams.get("head");
+  if (rawHead !== null) {
+    if (rawHead.length === 0 || rawHead.length > 128) {
+      return { ok: false, error: "invalid_head" };
+    }
+    headSha = rawHead;
+  }
+
+  const rawIgnores = searchParams.getAll("ignore");
+  if (rawIgnores.length > 64) {
+    return { ok: false, error: "invalid_ignore" };
+  }
+  const ignore: string[] = [];
+  for (const entry of rawIgnores) {
+    if (entry.length === 0 || entry.length > 256) {
+      return { ok: false, error: "invalid_ignore" };
+    }
+    ignore.push(entry);
+  }
+
+  const rawQuietStream = searchParams.get("quiet_stream");
+  const rawQuietSeconds = searchParams.get("quiet_seconds");
+  let quiet: QuietReq[] | undefined;
+  if (rawQuietStream !== null || rawQuietSeconds !== null) {
+    if (rawQuietStream === null || rawQuietSeconds === null) {
+      return { ok: false, error: "invalid_quiet" };
+    }
+    const parsedStream = QuietStreamSchema.safeParse(rawQuietStream);
+    if (!parsedStream.success || !POSITIVE_INT_REGEX.test(rawQuietSeconds)) {
+      return { ok: false, error: "invalid_quiet" };
+    }
+    const parsedSeconds = Number(rawQuietSeconds);
+    if (
+      !Number.isSafeInteger(parsedSeconds) ||
+      parsedSeconds < MIN_QUIET_SECONDS ||
+      parsedSeconds > MAX_QUIET_SECONDS
+    ) {
+      return { ok: false, error: "invalid_quiet" };
+    }
+    quiet = [{ stream: parsedStream.data, seconds: parsedSeconds }];
+  }
+
+  if (prNumber === undefined && headSha === undefined && ignore.length === 0 && quiet === undefined) {
+    return { ok: true };
+  }
+  if (prNumber === undefined) {
+    return { ok: false, error: "invalid_pr" };
+  }
+  return {
+    ok: true,
+    explain: {
+      prNumber,
+      ...(headSha !== undefined ? { headSha } : {}),
+      ...(ignore.length > 0 ? { ignore } : {}),
+      ...(quiet !== undefined ? { quiet } : {}),
+    },
+  };
+}
+
+export const RepoStateQueryResultSchema = z.object({
+  repo: z.string(),
+  seq: z.number().int().nonnegative(),
+  cursor: z.string(),
+  stateSummary: z.object({
+    lastSeq: z.number().int().nonnegative(),
+    pullRequests: z.number().int().nonnegative(),
+    issues: z.number().int().nonnegative(),
+    checkRuns: z.number().int().nonnegative(),
+    workflowRuns: z.number().int().nonnegative(),
+    commitStatuses: z.number().int().nonnegative(),
+    deployments: z.number().int().nonnegative(),
+    pendingDeployments: z.number().int().nonnegative(),
+    releases: z.number().int().nonnegative(),
+    advisories: z.number().int().nonnegative(),
+  }),
+  evaluation: PredicateEvaluationSchema.optional(),
+  pr: PrExplainSchema.optional(),
+  seeded: z.boolean().optional(),
+});
 
 export function toHubIncomingEvent(record: NormalizedWebhookRecord): Record<string, unknown> {
   const baseEvent =
@@ -1213,6 +1333,7 @@ export interface GatewayRuntimeDeps {
     repo: string,
     target: WaitTarget | undefined,
     nowMs: number,
+    explain?: RepoStateExplainOptions,
   ) => Promise<RepoStateQueryResult>;
   readonly handleWebSocketUpgrade: (
     request: Request,
@@ -2763,7 +2884,12 @@ export function createGatewayHandler(deps: GatewayRuntimeDeps): (request: Reques
           target = parsedTarget.data;
         }
 
-        const stateResult = await deps.queryRepoState(repo, target, nowMs);
+        const parsedExplain = parseStateExplainQueryParams(url.searchParams);
+        if (!parsedExplain.ok) {
+          return jsonNoStore({ error: parsedExplain.error }, 400);
+        }
+
+        const stateResult = await deps.queryRepoState(repo, target, nowMs, parsedExplain.explain);
         return jsonNoStore(stateResult, 200);
       }
 
@@ -2886,9 +3012,9 @@ export class LocalGatewayHub {
         }
         return authorizeMachineKeyRepo(record, repo, this.installationRegistry);
       },
-      evaluateWaitTarget: (repo, target, nowMs) => {
+      evaluateWaitTarget: (repo, target, nowMs, context) => {
         const state = this.getOrCreateRepoState(repo);
-        return evaluatePredicate(state, target, nowMs);
+        return evaluatePredicate(state, target, nowMs, context);
       },
       ...(options.onInterestArmed !== undefined
         ? { onInterestArmed: options.onInterestArmed }
@@ -2996,17 +3122,35 @@ export class LocalGatewayHub {
     repo: string,
     target: WaitTarget | undefined,
     nowMs: number = this.nowMs(),
+    explain?: RepoStateExplainOptions,
   ): RepoStateQueryResult {
     const key = normalizeRepoSlug(repo) ?? repo.toLowerCase();
     const state = this.getOrCreateRepoState(key);
     const seq = this.core.ringBuffer.getLatestSeq();
     const cursor = this.core.ringBuffer.getLatestCursor();
     const stateSummary = summarizeRepoState(state);
-    if (target === undefined) {
-      return { repo: key, seq, cursor, stateSummary };
-    }
-    const evaluation = evaluatePredicate(state, target, nowMs);
-    return { repo: key, seq, cursor, stateSummary, evaluation };
+    const evaluation = target !== undefined ? evaluatePredicate(state, target, nowMs) : undefined;
+    const pr =
+      explain?.prNumber !== undefined
+        ? explainPullRequest(
+            state,
+            explain.prNumber,
+            {
+              ...(explain.headSha !== undefined ? { headSha: explain.headSha } : {}),
+              ...(explain.ignore !== undefined ? { ignore: explain.ignore } : {}),
+              ...(explain.quiet !== undefined ? { quiet: explain.quiet } : {}),
+            },
+            nowMs,
+          )
+        : undefined;
+    return {
+      repo: key,
+      seq,
+      cursor,
+      stateSummary,
+      ...(evaluation !== undefined ? { evaluation } : {}),
+      ...(pr !== undefined ? { pr, seeded: false } : {}),
+    };
   }
 
   public async onAlarm(nowMs: number = this.nowMs()): Promise<AlarmOutcome> {

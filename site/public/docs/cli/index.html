@@ -108,6 +108,8 @@
         (<code>0..6</code>).
       </p>
       <pre id="run" tabindex="0"><code>wfg pr 42 ready
+wfg pr 42 quiet --quiet review=2m
+wfg explain --pr 42 --json
 wfg run 12345
 wfg run --workflow ci.yml --sha &lt;commit-sha&gt; --attempt 1
 wfg release --since seq_10
@@ -153,6 +155,15 @@ wfg deploy --environment production</code></pre>
             </tr>
           </thead>
           <tbody>
+            <tr>
+              <td><code>--quiet &lt;stream&gt;=&lt;duration&gt;</code></td>
+              <td>none (<code>review=2m</code> on <code>pr quiet</code>)</td>
+              <td>
+                Requires silence on <code>review</code>, <code>comments</code>, <code>checks</code>,
+                or <code>all</code> (<code>1s..=24h</code>) before matching (distinct from watch
+                <strong>Quiet Hours</strong>).
+              </td>
+            </tr>
             <tr>
               <td><code>--cancel-grace &lt;duration&gt;</code></td>
               <td><code>90s</code></td>
@@ -246,6 +257,7 @@ wfg deploy --environment production</code></pre>
             <code>READY</code>
             <code>GREEN</code>
             <code>COMPLETE</code>
+            <code>QUIET</code>
             <code>MERGED</code>
             <code>REVIEWED</code>
             <code>COMMENTED</code>
