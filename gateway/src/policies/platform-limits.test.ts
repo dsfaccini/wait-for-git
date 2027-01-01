@@ -38,6 +38,12 @@ describe("platform-limits policy", () => {
       maxRelayTargetsPerScope: 2,
       maxRelayTargetsPerEvent: 2,
       relayFetchTimeoutMs: 2_000,
+      maxActiveDetachedWaitsPerOwner: 5,
+      inboxRetentionHours: 24,
+      maxWakeupDeliveriesPerOwnerPerDay: 100,
+      maxGlobalWakeupDeliveriesPerDay: 10_000,
+      maxWakeupDestinationsPerOwner: 8,
+      wakeupFetchTimeoutMs: 5_000,
     });
   });
 
@@ -89,6 +95,41 @@ describe("platform-limits policy", () => {
       expect(resolved.maxWebhooksPerOwnerPerDay).toBe(10_000);
       expect(resolved.maxGlobalAuthExchangesPerDay).toBe(1_000);
       expect(resolved.maxGlobalRelayDeliveriesPerDay).toBe(25_000);
+    }
+
+    const detachedConfigured = resolvePlatformLimits({
+      WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER: "25",
+      WFG_INBOX_RETENTION_HOURS: "72",
+      WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY: "500",
+      WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY: "50000",
+    });
+    expect(detachedConfigured.maxActiveDetachedWaitsPerOwner).toBe(25);
+    expect(detachedConfigured.inboxRetentionHours).toBe(72);
+    expect(detachedConfigured.maxWakeupDeliveriesPerOwnerPerDay).toBe(500);
+    expect(detachedConfigured.maxGlobalWakeupDeliveriesPerDay).toBe(50_000);
+
+    const detachedCapped = resolvePlatformLimits({
+      WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER: "5000",
+      WFG_INBOX_RETENTION_HOURS: "500",
+      WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY: "50000",
+      WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY: "999999",
+    });
+    expect(detachedCapped.maxActiveDetachedWaitsPerOwner).toBe(1_000);
+    expect(detachedCapped.inboxRetentionHours).toBe(168);
+    expect(detachedCapped.maxWakeupDeliveriesPerOwnerPerDay).toBe(10_000);
+    expect(detachedCapped.maxGlobalWakeupDeliveriesPerDay).toBe(250_000);
+
+    for (const bad of ["", "0", "-5", "1.5", "nope"]) {
+      const resolved = resolvePlatformLimits({
+        WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER: bad,
+        WFG_INBOX_RETENTION_HOURS: bad,
+        WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY: bad,
+        WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY: bad,
+      });
+      expect(resolved.maxActiveDetachedWaitsPerOwner).toBe(5);
+      expect(resolved.inboxRetentionHours).toBe(24);
+      expect(resolved.maxWakeupDeliveriesPerOwnerPerDay).toBe(100);
+      expect(resolved.maxGlobalWakeupDeliveriesPerDay).toBe(10_000);
     }
   });
 

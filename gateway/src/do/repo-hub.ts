@@ -1,11 +1,26 @@
 import {
+  DetachedWaitRecordSchema,
+  EXIT_CODE,
+  InboxItemRecordSchema,
+  VerdictOutputSchema,
+  WaitTargetSchema,
   WfgEventSchema,
+  type DetachedWaitRecord,
+  type DetachedWaitStatus,
+  type InboxItemRecord,
   type PredicateEvaluation,
+  type VerdictOutput,
   type WaitTarget,
   type WfgEvent,
 } from "@wfg/protocol";
 import { z } from "zod";
 import { PLATFORM_LIMITS } from "../policies/platform-limits.js";
+import type { SsrfGuardOptions } from "../relay/ssrf.js";
+import {
+  buildWakeupPayload,
+  deliverWakeupNotification,
+  nextWakeupBackoffMs,
+} from "./wakeup.js";
 import {
   WakeBudgetTracker,
   coalesceDigestEvents,
@@ -170,6 +185,208 @@ export interface RepoHubCoreOptions {
     interests: readonly Interest[],
   ) => void;
   readonly onSocketDetached?: (socketId: string) => void;
+  readonly maxActiveDetachedWaitsPerOwner?: number;
+  readonly inboxRetentionHours?: number;
+  readonly authorizeDetachedWait?: (input: {
+    readonly repo: string;
+    readonly keyId: string;
+    readonly ownerUserId: number;
+    readonly allowedRepos: readonly string[];
+    readonly allowedInstallations: readonly number[];
+  }) => boolean;
+  readonly resolveWakeupDestination?: (
+    ownerUserId: number,
+    destinationId: string,
+  ) => Promise<{ readonly url: string; readonly signingSecret: string } | null>;
+  readonly admitWakeupDelivery?: (
+    ownerUserId: number,
+    nowMs: number,
+  ) => Promise<{
+    readonly allowed: boolean;
+    readonly retryAfterSeconds: number;
+    readonly resetAt: string;
+  }>;
+  readonly wakeupFetchImpl?: typeof fetch;
+  readonly wakeupSsrfOptions?: SsrfGuardOptions;
+  readonly onDetachedWaitArmed?: (wait: DetachedWaitRecord) => void;
+  readonly onDetachedWaitFinished?: (waitId: string) => void;
+}
+
+export interface RegisterDetachedWaitInput {
+  readonly waitId?: string;
+  readonly ownerUserId: number;
+  readonly keyId: string;
+  readonly repo: string;
+  readonly target: WaitTarget;
+  readonly timeoutSeconds: number;
+  readonly clientIntentId?: string;
+  readonly label?: string;
+  readonly destinationId?: string;
+  readonly allowedRepos: readonly string[];
+  readonly allowedInstallations: readonly number[];
+}
+
+export type RegisterDetachedWaitResult =
+  | {
+      readonly ok: true;
+      readonly wait: DetachedWaitRecord;
+      readonly deduplicated: boolean;
+      readonly inboxItem?: InboxItemRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly error: "detached_wait_quota_exceeded";
+      readonly limit: number;
+      readonly activeCount: number;
+    }
+  | {
+      readonly ok: false;
+      readonly error: "repo_forbidden";
+    };
+
+export interface ClaimInboxItemsInput {
+  readonly ownerUserId: number;
+  readonly repo: string;
+  readonly consumerId: string;
+  readonly leaseSeconds: number;
+  readonly maxItems: number;
+  readonly waitId?: string;
+}
+
+export interface AckInboxItemInput {
+  readonly ownerUserId: number;
+  readonly repo: string;
+  readonly inboxId: string;
+  readonly leaseGeneration: number;
+}
+
+export type AckInboxItemResult =
+  | { readonly status: "not_found" }
+  | { readonly status: "expired" }
+  | { readonly status: "lease_mismatch"; readonly currentGeneration: number }
+  | { readonly status: "lease_expired"; readonly currentGeneration: number }
+  | {
+      readonly status: "acked";
+      readonly alreadyAcked: boolean;
+      readonly item: InboxItemRecord;
+    };
+
+interface DetachedWaitRowParsed {
+  readonly wait: DetachedWaitRecord;
+  readonly allowedRepos: readonly string[];
+  readonly allowedInstallations: readonly number[];
+  readonly nextCheckAtMs: number | null;
+  readonly compositeStateJson: string | null;
+}
+
+const StringArrayJsonSchema = z.array(z.string());
+const PositiveIntArrayJsonSchema = z.array(z.number().int().positive());
+
+const DETACHED_WAIT_COLUMNS =
+  "wait_id, owner_user_id, key_id, repo, target_json, status, client_intent_id, label, destination_id, allowed_repos_json, allowed_installations_json, created_at_ms, timeout_at_ms, next_check_at_ms, composite_state_json, completed_at_ms, inbox_id";
+
+const INBOX_COLUMNS =
+  "inbox_id, wait_id, owner_user_id, key_id, repo, client_intent_id, label, verdict_json, created_at_ms, expires_at_ms, lease_holder, lease_generation, lease_expires_at_ms, acked_at_ms, destination_id, delivery_status, delivery_attempts, next_delivery_at_ms";
+
+function readRowString(row: Record<string, unknown>, col: string): string | null {
+  const val = row[col];
+  return typeof val === "string" ? val : null;
+}
+
+function readRowNumber(row: Record<string, unknown>, col: string): number | null {
+  const val = row[col];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function parseDetachedWaitRow(
+  row: Record<string, unknown> | undefined,
+): DetachedWaitRowParsed | null {
+  if (row === undefined) {
+    return null;
+  }
+  const targetRaw = readRowString(row, "target_json");
+  const allowedReposRaw = readRowString(row, "allowed_repos_json");
+  const allowedInstallsRaw = readRowString(row, "allowed_installations_json");
+  if (targetRaw === null || allowedReposRaw === null || allowedInstallsRaw === null) {
+    return null;
+  }
+  const parsedTarget = WaitTargetSchema.safeParse(safeParseJson(targetRaw));
+  const parsedRepos = StringArrayJsonSchema.safeParse(safeParseJson(allowedReposRaw));
+  const parsedInstalls = PositiveIntArrayJsonSchema.safeParse(safeParseJson(allowedInstallsRaw));
+  if (!parsedTarget.success || !parsedRepos.success || !parsedInstalls.success) {
+    return null;
+  }
+  const clientIntentId = readRowString(row, "client_intent_id");
+  const label = readRowString(row, "label");
+  const destinationId = readRowString(row, "destination_id");
+  const completedAtMs = readRowNumber(row, "completed_at_ms");
+  const inboxId = readRowString(row, "inbox_id");
+  const candidate = {
+    waitId: readRowString(row, "wait_id"),
+    ownerUserId: readRowNumber(row, "owner_user_id"),
+    keyId: readRowString(row, "key_id"),
+    repo: readRowString(row, "repo"),
+    target: parsedTarget.data,
+    status: readRowString(row, "status"),
+    ...(clientIntentId !== null ? { clientIntentId } : {}),
+    ...(label !== null ? { label } : {}),
+    ...(destinationId !== null ? { destinationId } : {}),
+    createdAtMs: readRowNumber(row, "created_at_ms"),
+    timeoutAtMs: readRowNumber(row, "timeout_at_ms"),
+    ...(completedAtMs !== null ? { completedAtMs } : {}),
+    ...(inboxId !== null ? { inboxId } : {}),
+  };
+  const parsedWait = DetachedWaitRecordSchema.safeParse(candidate);
+  if (!parsedWait.success) {
+    return null;
+  }
+  return {
+    wait: parsedWait.data,
+    allowedRepos: parsedRepos.data,
+    allowedInstallations: parsedInstalls.data,
+    nextCheckAtMs: readRowNumber(row, "next_check_at_ms"),
+    compositeStateJson: readRowString(row, "composite_state_json"),
+  };
+}
+
+function parseInboxItemRow(
+  row: Record<string, unknown> | undefined,
+): InboxItemRecord | null {
+  if (row === undefined) {
+    return null;
+  }
+  const verdictRaw = readRowString(row, "verdict_json");
+  if (verdictRaw === null) {
+    return null;
+  }
+  const parsedVerdict = VerdictOutputSchema.safeParse(safeParseJson(verdictRaw));
+  if (!parsedVerdict.success) {
+    return null;
+  }
+  const clientIntentId = readRowString(row, "client_intent_id");
+  const label = readRowString(row, "label");
+  const candidate = {
+    inboxId: readRowString(row, "inbox_id"),
+    waitId: readRowString(row, "wait_id"),
+    ownerUserId: readRowNumber(row, "owner_user_id"),
+    keyId: readRowString(row, "key_id"),
+    repo: readRowString(row, "repo"),
+    ...(clientIntentId !== null ? { clientIntentId } : {}),
+    ...(label !== null ? { label } : {}),
+    verdict: parsedVerdict.data,
+    createdAtMs: readRowNumber(row, "created_at_ms"),
+    expiresAtMs: readRowNumber(row, "expires_at_ms"),
+    leaseHolder: readRowString(row, "lease_holder"),
+    leaseGeneration: readRowNumber(row, "lease_generation"),
+    leaseExpiresAtMs: readRowNumber(row, "lease_expires_at_ms"),
+    ackedAtMs: readRowNumber(row, "acked_at_ms"),
+    destinationId: readRowString(row, "destination_id"),
+    deliveryStatus: readRowString(row, "delivery_status"),
+    deliveryAttempts: readRowNumber(row, "delivery_attempts"),
+    nextDeliveryAtMs: readRowNumber(row, "next_delivery_at_ms"),
+  };
+  const parsed = InboxItemRecordSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
 }
 
 export interface AttachSocketOptions {
@@ -425,6 +642,38 @@ export class RepoHubCore {
       ) => void)
     | undefined;
   private readonly onSocketDetached: ((socketId: string) => void) | undefined;
+  private readonly maxActiveDetachedWaitsPerOwner: number;
+  private readonly inboxRetentionMs: number;
+  private readonly authorizeDetachedWait:
+    | ((input: {
+        readonly repo: string;
+        readonly keyId: string;
+        readonly ownerUserId: number;
+        readonly allowedRepos: readonly string[];
+        readonly allowedInstallations: readonly number[];
+      }) => boolean)
+    | undefined;
+  private readonly resolveWakeupDestination:
+    | ((
+        ownerUserId: number,
+        destinationId: string,
+      ) => Promise<{ readonly url: string; readonly signingSecret: string } | null>)
+    | undefined;
+  private readonly admitWakeupDelivery:
+    | ((
+        ownerUserId: number,
+        nowMs: number,
+      ) => Promise<{
+        readonly allowed: boolean;
+        readonly retryAfterSeconds: number;
+        readonly resetAt: string;
+      }>)
+    | undefined;
+  private readonly wakeupFetchImpl: typeof fetch | undefined;
+  private readonly wakeupSsrfOptions: SsrfGuardOptions | undefined;
+  private readonly onDetachedWaitArmed: ((wait: DetachedWaitRecord) => void) | undefined;
+  private readonly onDetachedWaitFinished: ((waitId: string) => void) | undefined;
+  private readonly inFlightWakeupInboxIds = new Set<string>();
   private readonly waitTargetCheckAtMs = new Map<string, number>();
 
   public constructor(
@@ -502,6 +751,19 @@ export class RepoHubCore {
     this.evaluateWaitTarget = options.evaluateWaitTarget;
     this.onInterestArmed = options.onInterestArmed;
     this.onSocketDetached = options.onSocketDetached;
+    this.maxActiveDetachedWaitsPerOwner =
+      options.maxActiveDetachedWaitsPerOwner ??
+      PLATFORM_LIMITS.maxActiveDetachedWaitsPerOwner;
+    const retentionHours =
+      options.inboxRetentionHours ?? PLATFORM_LIMITS.inboxRetentionHours;
+    this.inboxRetentionMs = Math.max(1, retentionHours) * 3_600_000;
+    this.authorizeDetachedWait = options.authorizeDetachedWait;
+    this.resolveWakeupDestination = options.resolveWakeupDestination;
+    this.admitWakeupDelivery = options.admitWakeupDelivery;
+    this.wakeupFetchImpl = options.wakeupFetchImpl;
+    this.wakeupSsrfOptions = options.wakeupSsrfOptions;
+    this.onDetachedWaitArmed = options.onDetachedWaitArmed;
+    this.onDetachedWaitFinished = options.onDetachedWaitFinished;
     this.ringBuffer = new EventRingBuffer(sql, {
       ttlMs: this.ttlMs,
       maxEvents: options.maxEvents ?? DEFAULT_RING_BUFFER_MAX_EVENTS,
@@ -518,6 +780,27 @@ export class RepoHubCore {
     );
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS repo_hub_principal_rates (principal_id TEXT PRIMARY KEY, window_start_ms INTEGER NOT NULL, frames_count INTEGER NOT NULL, syncs_count INTEGER NOT NULL)",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_detached_waits (wait_id TEXT PRIMARY KEY, owner_user_id INTEGER NOT NULL, key_id TEXT NOT NULL, repo TEXT NOT NULL, target_json TEXT NOT NULL, status TEXT NOT NULL, client_intent_id TEXT, label TEXT, destination_id TEXT, allowed_repos_json TEXT NOT NULL, allowed_installations_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, timeout_at_ms INTEGER NOT NULL, next_check_at_ms INTEGER, composite_state_json TEXT, completed_at_ms INTEGER, inbox_id TEXT)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_detached_waits_owner_status ON repo_hub_detached_waits (owner_user_id, status)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_detached_waits_repo_status ON repo_hub_detached_waits (repo, status)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_detached_waits_intent ON repo_hub_detached_waits (owner_user_id, repo, client_intent_id)",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS repo_hub_inbox (inbox_id TEXT PRIMARY KEY, wait_id TEXT NOT NULL UNIQUE, owner_user_id INTEGER NOT NULL, key_id TEXT NOT NULL, repo TEXT NOT NULL, client_intent_id TEXT, label TEXT, verdict_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, lease_holder TEXT, lease_generation INTEGER NOT NULL DEFAULT 0, lease_expires_at_ms INTEGER, acked_at_ms INTEGER, destination_id TEXT, delivery_status TEXT NOT NULL DEFAULT 'none', delivery_attempts INTEGER NOT NULL DEFAULT 0, next_delivery_at_ms INTEGER)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_inbox_owner_repo ON repo_hub_inbox (owner_user_id, repo, created_at_ms)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_repo_hub_inbox_delivery ON repo_hub_inbox (delivery_status, next_delivery_at_ms)",
     );
     const savedWaitChecks = this.sql.exec(
       "SELECT socket_id, interest_id, check_at_ms FROM repo_hub_wait_checks",
@@ -1436,6 +1719,11 @@ export class RepoHubCore {
           deliveredUrgentCount += recipients;
         }
       }
+
+      const detachedFinalized = this.evaluateActiveDetachedWaits(nowMs, event.repo);
+      if (detachedFinalized.length > 0) {
+        await this.processDueWakeups(nowMs).catch(() => undefined);
+      }
     } finally {
       await this.scheduleNextAlarm(nowMs);
     }
@@ -1461,7 +1749,10 @@ export class RepoHubCore {
     try {
       closedRotatedSockets = this.closeExpiredSockets(nowMs);
       this.pruneCompositeStates(nowMs);
+      this.pruneInbox(nowMs);
       this.evaluatePendingWaitTargets(nowMs);
+      this.evaluateActiveDetachedWaits(nowMs);
+      await this.processDueWakeups(nowMs).catch(() => undefined);
       const schedules = this.loadAllSchedules();
 
       for (const schedule of schedules) {
@@ -1751,6 +2042,10 @@ export class RepoHubCore {
             }),
           );
         }
+      }
+      const detachedFinalized = this.evaluateActiveDetachedWaits(nowMs, repoLower);
+      if (detachedFinalized.length > 0) {
+        await this.processDueWakeups(nowMs).catch(() => undefined);
       }
     } finally {
       await this.scheduleNextAlarm(nowMs);
@@ -2669,7 +2964,738 @@ export class RepoHubCore {
       }
     }
 
+    const activeDetachedRows = this.sql.exec(
+      `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE status = 'active'`,
+    );
+    for (const row of activeDetachedRows) {
+      const parsed = parseDetachedWaitRow(row);
+      if (parsed === null) {
+        continue;
+      }
+      const timeoutClamped = Math.max(nowMs, parsed.wait.timeoutAtMs);
+      if (earliest === null || timeoutClamped < earliest) {
+        earliest = timeoutClamped;
+      }
+      if (parsed.nextCheckAtMs !== null) {
+        const checkClamped = Math.max(nowMs, parsed.nextCheckAtMs);
+        if (earliest === null || checkClamped < earliest) {
+          earliest = checkClamped;
+        }
+      }
+    }
+
+    const dueRows = this.sql.exec(
+      "SELECT MIN(next_delivery_at_ms) AS MIN_DUE FROM repo_hub_inbox WHERE delivery_status = 'pending' AND acked_at_ms IS NULL AND next_delivery_at_ms IS NOT NULL",
+    );
+    const minDueRaw = dueRows[0]?.["MIN_DUE"];
+    if (typeof minDueRaw === "number" && Number.isFinite(minDueRaw)) {
+      const clampedDue = Math.max(nowMs, minDueRaw);
+      if (earliest === null || clampedDue < earliest) {
+        earliest = clampedDue;
+      }
+    }
+
     return earliest;
+  }
+
+  private pruneInbox(nowMs: number): void {
+    this.sql.exec("DELETE FROM repo_hub_inbox WHERE expires_at_ms <= ?", nowMs);
+    const finishedCutoffMs = nowMs - this.inboxRetentionMs;
+    this.sql.exec(
+      "DELETE FROM repo_hub_detached_waits WHERE status IN ('completed', 'cancelled') AND COALESCE(completed_at_ms, created_at_ms) <= ?",
+      finishedCutoffMs,
+    );
+  }
+
+  public lookupDetachedWaitByIntent(
+    ownerUserId: number,
+    repo: string,
+    clientIntentId: string,
+    nowMs: number = this.nowMs(),
+  ): { readonly wait: DetachedWaitRecord; readonly inboxItem?: InboxItemRecord } | null {
+    const repoLower = repo.toLowerCase();
+    this.pruneInbox(nowMs);
+    this.evaluateActiveDetachedWaits(nowMs, repoLower);
+    const existingRows = this.sql.exec(
+      `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE owner_user_id = ? AND repo = ? AND client_intent_id = ? AND status != 'cancelled' LIMIT 1`,
+      ownerUserId,
+      repoLower,
+      clientIntentId,
+    );
+    const existing = parseDetachedWaitRow(existingRows[0]);
+    if (existing === null) {
+      return null;
+    }
+    const inboxItem =
+      existing.wait.inboxId !== undefined
+        ? this.loadInboxItemById(existing.wait.inboxId)
+        : null;
+    return {
+      wait: existing.wait,
+      ...(inboxItem !== null ? { inboxItem } : {}),
+    };
+  }
+
+  private loadDetachedWaitById(waitId: string): DetachedWaitRowParsed | null {
+    const rows = this.sql.exec(
+      `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE wait_id = ?`,
+      waitId,
+    );
+    return parseDetachedWaitRow(rows[0]);
+  }
+
+  private loadInboxItemById(inboxId: string): InboxItemRecord | null {
+    const rows = this.sql.exec(
+      `SELECT ${INBOX_COLUMNS} FROM repo_hub_inbox WHERE inbox_id = ?`,
+      inboxId,
+    );
+    return parseInboxItemRow(rows[0]);
+  }
+
+  private finalizeDetachedWaitTransactional(
+    parsedWait: DetachedWaitRowParsed,
+    verdict: VerdictOutput,
+    nowMs: number,
+  ): { readonly wait: DetachedWaitRecord; readonly inboxItem: InboxItemRecord } | null {
+    const run = (): {
+      readonly wait: DetachedWaitRecord;
+      readonly inboxItem: InboxItemRecord;
+    } | null => {
+      const current = this.loadDetachedWaitById(parsedWait.wait.waitId);
+      if (current === null || current.wait.status !== "active") {
+        return null;
+      }
+      const inboxId = `inb_${crypto.randomUUID()}`;
+      const expiresAtMs = nowMs + this.inboxRetentionMs;
+      const hasDestination = current.wait.destinationId !== undefined;
+      const deliveryStatus = hasDestination ? "pending" : "none";
+      const nextDeliveryAtMs = hasDestination ? nowMs : null;
+
+      this.sql.exec(
+        "INSERT INTO repo_hub_inbox (inbox_id, wait_id, owner_user_id, key_id, repo, client_intent_id, label, verdict_json, created_at_ms, expires_at_ms, lease_holder, lease_generation, lease_expires_at_ms, acked_at_ms, destination_id, delivery_status, delivery_attempts, next_delivery_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, 0, ?)",
+        inboxId,
+        current.wait.waitId,
+        current.wait.ownerUserId,
+        current.wait.keyId,
+        current.wait.repo,
+        current.wait.clientIntentId ?? null,
+        current.wait.label ?? null,
+        JSON.stringify(verdict),
+        nowMs,
+        expiresAtMs,
+        current.wait.destinationId ?? null,
+        deliveryStatus,
+        nextDeliveryAtMs,
+      );
+      this.sql.exec(
+        "UPDATE repo_hub_detached_waits SET status = 'completed', completed_at_ms = ?, inbox_id = ?, next_check_at_ms = NULL WHERE wait_id = ? AND status = 'active'",
+        nowMs,
+        inboxId,
+        current.wait.waitId,
+      );
+
+      const completedWait: DetachedWaitRecord = {
+        ...current.wait,
+        status: "completed",
+        completedAtMs: nowMs,
+        inboxId,
+      };
+      const inboxItem: InboxItemRecord = {
+        inboxId,
+        waitId: current.wait.waitId,
+        ownerUserId: current.wait.ownerUserId,
+        keyId: current.wait.keyId,
+        repo: current.wait.repo,
+        ...(current.wait.clientIntentId !== undefined
+          ? { clientIntentId: current.wait.clientIntentId }
+          : {}),
+        ...(current.wait.label !== undefined ? { label: current.wait.label } : {}),
+        verdict,
+        createdAtMs: nowMs,
+        expiresAtMs,
+        leaseHolder: null,
+        leaseGeneration: 0,
+        leaseExpiresAtMs: null,
+        ackedAtMs: null,
+        destinationId: current.wait.destinationId ?? null,
+        deliveryStatus,
+        deliveryAttempts: 0,
+        nextDeliveryAtMs,
+      };
+      return { wait: completedWait, inboxItem };
+    };
+    return this.sql.transactionSync ? this.sql.transactionSync(run) : run();
+  }
+
+  private evaluateSingleDetachedWait(
+    parsedWait: DetachedWaitRowParsed,
+    nowMs: number,
+  ): { readonly wait: DetachedWaitRecord; readonly inboxItem: InboxItemRecord } | null {
+    if (
+      this.authorizeDetachedWait !== undefined &&
+      !this.authorizeDetachedWait({
+        repo: parsedWait.wait.repo,
+        keyId: parsedWait.wait.keyId,
+        ownerUserId: parsedWait.wait.ownerUserId,
+        allowedRepos: parsedWait.allowedRepos,
+        allowedInstallations: parsedWait.allowedInstallations,
+      })
+    ) {
+      this.sql.exec(
+        "UPDATE repo_hub_detached_waits SET status = 'cancelled', next_check_at_ms = NULL WHERE wait_id = ? AND status = 'active'",
+        parsedWait.wait.waitId,
+      );
+      this.onDetachedWaitFinished?.(parsedWait.wait.waitId);
+      return null;
+    }
+
+    if (nowMs >= parsedWait.wait.timeoutAtMs) {
+      const timeoutVerdict: VerdictOutput = {
+        verdict: "TIMEOUT",
+        exitCode: EXIT_CODE.TIMEOUT,
+        repo: parsedWait.wait.repo,
+        target: parsedWait.wait.target.kind,
+        cursor: this.ringBuffer.getLatestCursor(),
+        failingChecks: [],
+        pendingChecks: [],
+        reason: "DETACHED_WAIT_TIMEOUT",
+      };
+      const finalized = this.finalizeDetachedWaitTransactional(
+        parsedWait,
+        timeoutVerdict,
+        nowMs,
+      );
+      if (finalized !== null) {
+        this.onDetachedWaitFinished?.(parsedWait.wait.waitId);
+      }
+      return finalized;
+    }
+
+    if (this.evaluateWaitTarget === undefined) {
+      return null;
+    }
+
+    const evaluation = this.evaluateWaitTarget(
+      parsedWait.wait.repo,
+      parsedWait.wait.target,
+      nowMs,
+      {
+        armedAtMs: parsedWait.wait.createdAtMs,
+        ...(parsedWait.compositeStateJson !== null
+          ? { compositeStateJson: parsedWait.compositeStateJson }
+          : {}),
+        onCompositeStateChange: (nextJson) => {
+          this.sql.exec(
+            "UPDATE repo_hub_detached_waits SET composite_state_json = ? WHERE wait_id = ? AND status = 'active'",
+            nextJson,
+            parsedWait.wait.waitId,
+          );
+        },
+      },
+    );
+
+    if (evaluation.status === "terminal") {
+      const output: VerdictOutput = {
+        ...evaluation.output,
+        cursor: evaluation.output.cursor ?? this.ringBuffer.getLatestCursor(),
+      };
+      const finalized = this.finalizeDetachedWaitTransactional(parsedWait, output, nowMs);
+      if (finalized !== null) {
+        this.onDetachedWaitFinished?.(parsedWait.wait.waitId);
+      }
+      return finalized;
+    }
+
+    const nextCheckAtMs = evaluation.nextCheckAtMs ?? null;
+    this.sql.exec(
+      "UPDATE repo_hub_detached_waits SET next_check_at_ms = ? WHERE wait_id = ? AND status = 'active'",
+      nextCheckAtMs,
+      parsedWait.wait.waitId,
+    );
+    return null;
+  }
+
+  public evaluateActiveDetachedWaits(
+    nowMs: number = this.nowMs(),
+    repoFilter?: string,
+  ): readonly InboxItemRecord[] {
+    this.pruneInbox(nowMs);
+    const rows =
+      repoFilter !== undefined
+        ? this.sql.exec(
+            `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE status = 'active' AND repo = ?`,
+            repoFilter.toLowerCase(),
+          )
+        : this.sql.exec(
+            `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE status = 'active'`,
+          );
+    const finalized: InboxItemRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseDetachedWaitRow(row);
+      if (parsed === null) {
+        continue;
+      }
+      const outcome = this.evaluateSingleDetachedWait(parsed, nowMs);
+      if (outcome !== null) {
+        finalized.push(outcome.inboxItem);
+      }
+    }
+    return finalized;
+  }
+
+  public async registerDetachedWait(
+    input: RegisterDetachedWaitInput,
+    nowMs: number = this.nowMs(),
+  ): Promise<RegisterDetachedWaitResult> {
+    const repoLower = input.repo.toLowerCase();
+    this.pruneInbox(nowMs);
+    this.evaluateActiveDetachedWaits(nowMs, repoLower);
+
+    if (
+      this.authorizeDetachedWait !== undefined &&
+      !this.authorizeDetachedWait({
+        repo: repoLower,
+        keyId: input.keyId,
+        ownerUserId: input.ownerUserId,
+        allowedRepos: input.allowedRepos,
+        allowedInstallations: input.allowedInstallations,
+      })
+    ) {
+      return { ok: false, error: "repo_forbidden" };
+    }
+
+    if (input.clientIntentId !== undefined) {
+      const existing = this.lookupDetachedWaitByIntent(
+        input.ownerUserId,
+        repoLower,
+        input.clientIntentId,
+        nowMs,
+      );
+      if (existing !== null) {
+        return {
+          ok: true,
+          wait: existing.wait,
+          deduplicated: true,
+          ...(existing.inboxItem !== undefined ? { inboxItem: existing.inboxItem } : {}),
+        };
+      }
+    }
+
+    const countRows = this.sql.exec(
+      "SELECT COUNT(*) AS ACTIVE_COUNT FROM repo_hub_detached_waits WHERE owner_user_id = ? AND status = 'active' AND timeout_at_ms > ?",
+      input.ownerUserId,
+      nowMs,
+    );
+    const activeCountRaw = countRows[0]?.["ACTIVE_COUNT"];
+    const activeCount = typeof activeCountRaw === "number" ? activeCountRaw : 0;
+    if (activeCount >= this.maxActiveDetachedWaitsPerOwner) {
+      return {
+        ok: false,
+        error: "detached_wait_quota_exceeded",
+        limit: this.maxActiveDetachedWaitsPerOwner,
+        activeCount,
+      };
+    }
+
+    const waitId = input.waitId ?? `dw_${crypto.randomUUID()}`;
+    const timeoutAtMs = nowMs + input.timeoutSeconds * 1000;
+    this.sql.exec(
+      "INSERT INTO repo_hub_detached_waits (wait_id, owner_user_id, key_id, repo, target_json, status, client_intent_id, label, destination_id, allowed_repos_json, allowed_installations_json, created_at_ms, timeout_at_ms, next_check_at_ms, composite_state_json, completed_at_ms, inbox_id) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)",
+      waitId,
+      input.ownerUserId,
+      input.keyId,
+      repoLower,
+      JSON.stringify(input.target),
+      input.clientIntentId ?? null,
+      input.label ?? null,
+      input.destinationId ?? null,
+      JSON.stringify(input.allowedRepos),
+      JSON.stringify(input.allowedInstallations),
+      nowMs,
+      timeoutAtMs,
+    );
+
+    const inserted = this.loadDetachedWaitById(waitId);
+    if (inserted === null) {
+      throw new Error("Failed to load newly registered detached wait");
+    }
+
+    this.onDetachedWaitArmed?.(inserted.wait);
+
+    let resultWait = inserted.wait;
+    let resultInboxItem: InboxItemRecord | undefined;
+    const immediate = this.evaluateSingleDetachedWait(inserted, nowMs);
+    if (immediate !== null) {
+      resultWait = immediate.wait;
+      resultInboxItem = immediate.inboxItem;
+      if (resultWait.destinationId !== undefined) {
+        await this.processDueWakeups(nowMs).catch(() => undefined);
+        const refreshed = this.loadInboxItemById(resultInboxItem.inboxId);
+        if (refreshed !== null) {
+          resultInboxItem = refreshed;
+        }
+      }
+    } else {
+      const reloaded = this.loadDetachedWaitById(waitId);
+      if (reloaded !== null) {
+        resultWait = reloaded.wait;
+      }
+    }
+
+    await this.scheduleNextAlarm(nowMs);
+    return {
+      ok: true,
+      wait: resultWait,
+      deduplicated: false,
+      ...(resultInboxItem !== undefined ? { inboxItem: resultInboxItem } : {}),
+    };
+  }
+
+  public listDetachedWaits(
+    ownerUserId: number,
+    repo: string,
+    statusFilter: DetachedWaitStatus | "all" = "all",
+    nowMs: number = this.nowMs(),
+  ): readonly DetachedWaitRecord[] {
+    const repoLower = repo.toLowerCase();
+    this.pruneInbox(nowMs);
+    this.evaluateActiveDetachedWaits(nowMs, repoLower);
+    const rows = this.sql.exec(
+      `SELECT ${DETACHED_WAIT_COLUMNS} FROM repo_hub_detached_waits WHERE owner_user_id = ? AND repo = ? ORDER BY created_at_ms DESC LIMIT 200`,
+      ownerUserId,
+      repoLower,
+    );
+    const out: DetachedWaitRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseDetachedWaitRow(row);
+      if (parsed === null) {
+        continue;
+      }
+      if (statusFilter === "all" || parsed.wait.status === statusFilter) {
+        out.push(parsed.wait);
+      }
+    }
+    return out;
+  }
+
+  public async cancelDetachedWait(
+    ownerUserId: number,
+    repo: string,
+    waitId: string,
+    nowMs: number = this.nowMs(),
+  ): Promise<DetachedWaitRecord | null> {
+    const repoLower = repo.toLowerCase();
+    const existing = this.loadDetachedWaitById(waitId);
+    if (
+      existing === null ||
+      existing.wait.ownerUserId !== ownerUserId ||
+      existing.wait.repo !== repoLower
+    ) {
+      return null;
+    }
+    if (existing.wait.status === "active") {
+      this.sql.exec(
+        "UPDATE repo_hub_detached_waits SET status = 'cancelled', next_check_at_ms = NULL WHERE wait_id = ? AND status = 'active'",
+        waitId,
+      );
+      this.onDetachedWaitFinished?.(waitId);
+    }
+    await this.scheduleNextAlarm(nowMs);
+    const updated = this.loadDetachedWaitById(waitId);
+    return updated?.wait ?? null;
+  }
+
+  public revokeKeyDetachedWaits(keyId: string): readonly string[] {
+    const activeRows = this.sql.exec(
+      "SELECT wait_id FROM repo_hub_detached_waits WHERE status = 'active' AND key_id = ?",
+      keyId,
+    );
+    const cancelledWaitIds: string[] = [];
+    for (const row of activeRows) {
+      const waitId = readRowString(row, "wait_id");
+      if (waitId !== null) {
+        this.sql.exec(
+          "UPDATE repo_hub_detached_waits SET status = 'cancelled', next_check_at_ms = NULL WHERE wait_id = ? AND status = 'active'",
+          waitId,
+        );
+        cancelledWaitIds.push(waitId);
+        this.onDetachedWaitFinished?.(waitId);
+      }
+    }
+    this.sql.exec(
+      "UPDATE repo_hub_inbox SET delivery_status = 'quarantined', next_delivery_at_ms = NULL WHERE key_id = ? AND delivery_status = 'pending'",
+      keyId,
+    );
+    return cancelledWaitIds;
+  }
+
+  public listInboxItems(
+    ownerUserId: number,
+    repo: string,
+    includeAcked: boolean = false,
+    nowMs: number = this.nowMs(),
+  ): readonly InboxItemRecord[] {
+    const repoLower = repo.toLowerCase();
+    this.pruneInbox(nowMs);
+    const rows = this.sql.exec(
+      `SELECT ${INBOX_COLUMNS} FROM repo_hub_inbox WHERE owner_user_id = ? AND repo = ? ORDER BY created_at_ms ASC`,
+      ownerUserId,
+      repoLower,
+    );
+    const out: InboxItemRecord[] = [];
+    for (const row of rows) {
+      const item = parseInboxItemRow(row);
+      if (item === null) {
+        continue;
+      }
+      if (!includeAcked && item.ackedAtMs !== null) {
+        continue;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  public claimInboxItems(
+    input: ClaimInboxItemsInput,
+    nowMs: number = this.nowMs(),
+  ): readonly InboxItemRecord[] {
+    const repoLower = input.repo.toLowerCase();
+    const run = (): readonly InboxItemRecord[] => {
+      this.pruneInbox(nowMs);
+      const rows = this.sql.exec(
+        `SELECT ${INBOX_COLUMNS} FROM repo_hub_inbox WHERE owner_user_id = ? AND repo = ? AND acked_at_ms IS NULL AND expires_at_ms > ? ORDER BY created_at_ms ASC`,
+        input.ownerUserId,
+        repoLower,
+        nowMs,
+      );
+      const claimed: InboxItemRecord[] = [];
+      const leaseExpiresAtMs = nowMs + input.leaseSeconds * 1000;
+      for (const row of rows) {
+        if (claimed.length >= input.maxItems) {
+          break;
+        }
+        const item = parseInboxItemRow(row);
+        if (item === null) {
+          continue;
+        }
+        if (input.waitId !== undefined && item.waitId !== input.waitId) {
+          continue;
+        }
+        if (item.leaseExpiresAtMs !== null && item.leaseExpiresAtMs > nowMs) {
+          continue;
+        }
+        this.sql.exec(
+          "UPDATE repo_hub_inbox SET lease_holder = ?, lease_generation = lease_generation + 1, lease_expires_at_ms = ? WHERE inbox_id = ?",
+          input.consumerId,
+          leaseExpiresAtMs,
+          item.inboxId,
+        );
+        const updated = this.loadInboxItemById(item.inboxId);
+        if (updated !== null) {
+          claimed.push(updated);
+        }
+      }
+      return claimed;
+    };
+    return this.sql.transactionSync ? this.sql.transactionSync(run) : run();
+  }
+
+  public ackInboxItem(
+    input: AckInboxItemInput,
+    nowMs: number = this.nowMs(),
+  ): AckInboxItemResult {
+    const repoLower = input.repo.toLowerCase();
+    const run = (): AckInboxItemResult => {
+      const rows = this.sql.exec(
+        `SELECT ${INBOX_COLUMNS} FROM repo_hub_inbox WHERE inbox_id = ? AND owner_user_id = ? AND repo = ?`,
+        input.inboxId,
+        input.ownerUserId,
+        repoLower,
+      );
+      const item = parseInboxItemRow(rows[0]);
+      if (item === null) {
+        return { status: "not_found" };
+      }
+      if (item.ackedAtMs !== null) {
+        if (item.leaseGeneration === input.leaseGeneration) {
+          return { status: "acked", alreadyAcked: true, item };
+        }
+        return { status: "lease_mismatch", currentGeneration: item.leaseGeneration };
+      }
+      if (item.expiresAtMs <= nowMs) {
+        return { status: "expired" };
+      }
+      if (item.leaseGeneration === 0 || item.leaseGeneration !== input.leaseGeneration) {
+        return { status: "lease_mismatch", currentGeneration: item.leaseGeneration };
+      }
+      if (item.leaseExpiresAtMs !== null && item.leaseExpiresAtMs <= nowMs) {
+        return { status: "lease_expired", currentGeneration: item.leaseGeneration };
+      }
+      this.sql.exec(
+        "UPDATE repo_hub_inbox SET acked_at_ms = ?, lease_expires_at_ms = NULL, next_delivery_at_ms = NULL WHERE inbox_id = ? AND owner_user_id = ? AND repo = ? AND lease_generation = ? AND acked_at_ms IS NULL",
+        nowMs,
+        input.inboxId,
+        input.ownerUserId,
+        repoLower,
+        input.leaseGeneration,
+      );
+      const updated = this.loadInboxItemById(input.inboxId);
+      if (updated === null) {
+        return { status: "not_found" };
+      }
+      return { status: "acked", alreadyAcked: false, item: updated };
+    };
+    return this.sql.transactionSync ? this.sql.transactionSync(run) : run();
+  }
+
+  public async processDueWakeups(nowMs: number = this.nowMs()): Promise<number> {
+    if (this.resolveWakeupDestination === undefined) {
+      return 0;
+    }
+    this.pruneInbox(nowMs);
+    const rows = this.sql.exec(
+      `SELECT ${INBOX_COLUMNS} FROM repo_hub_inbox WHERE delivery_status = 'pending' AND acked_at_ms IS NULL AND expires_at_ms > ? AND destination_id IS NOT NULL ORDER BY next_delivery_at_ms ASC`,
+      nowMs,
+    );
+    let attempted = 0;
+    for (const row of rows) {
+      const item = parseInboxItemRow(row);
+      if (item === null || item.destinationId === null) {
+        continue;
+      }
+      if (item.nextDeliveryAtMs !== null && item.nextDeliveryAtMs > nowMs) {
+        continue;
+      }
+      if (this.inFlightWakeupInboxIds.has(item.inboxId)) {
+        continue;
+      }
+      this.inFlightWakeupInboxIds.add(item.inboxId);
+      try {
+        const waitRow = this.loadDetachedWaitById(item.waitId);
+        if (
+          waitRow === null ||
+          (this.authorizeDetachedWait !== undefined &&
+            !this.authorizeDetachedWait({
+              repo: item.repo,
+              keyId: item.keyId,
+              ownerUserId: item.ownerUserId,
+              allowedRepos: waitRow.allowedRepos,
+              allowedInstallations: waitRow.allowedInstallations,
+            }))
+        ) {
+          this.sql.exec(
+            "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+            "quarantined",
+            item.deliveryAttempts,
+            null,
+            item.inboxId,
+          );
+          continue;
+        }
+
+        const destination = await this.resolveWakeupDestination(
+          item.ownerUserId,
+          item.destinationId,
+        );
+        if (destination === null) {
+          this.sql.exec(
+            "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+            "quarantined",
+            item.deliveryAttempts,
+            null,
+            item.inboxId,
+          );
+          continue;
+        }
+
+        if (this.admitWakeupDelivery !== undefined) {
+          const budget = await this.admitWakeupDelivery(item.ownerUserId, nowMs);
+          if (!budget.allowed) {
+            const retryMs = Math.max(
+              30_000,
+              Math.min(budget.retryAfterSeconds * 1000, 600_000),
+            );
+            this.sql.exec(
+              "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+              "pending",
+              item.deliveryAttempts,
+              nowMs + retryMs,
+              item.inboxId,
+            );
+            continue;
+          }
+        }
+
+        attempted += 1;
+        const nextAttempt = item.deliveryAttempts + 1;
+        let payload;
+        try {
+          payload = buildWakeupPayload(item);
+        } catch {
+          this.sql.exec(
+            "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+            "quarantined",
+            nextAttempt,
+            null,
+            item.inboxId,
+          );
+          continue;
+        }
+
+        const delivery = await deliverWakeupNotification({
+          url: destination.url,
+          payload,
+          signingSecret: destination.signingSecret,
+          deliveryId: `${item.inboxId}:${String(nextAttempt)}`,
+          nowMs,
+          ...(this.wakeupFetchImpl !== undefined ? { fetchImpl: this.wakeupFetchImpl } : {}),
+          ...(this.wakeupSsrfOptions !== undefined
+            ? { ssrfOptions: this.wakeupSsrfOptions }
+            : {}),
+        });
+
+        if (delivery.outcome === "delivered") {
+          this.sql.exec(
+            "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+            "delivered",
+            nextAttempt,
+            null,
+            item.inboxId,
+          );
+        } else if (delivery.outcome === "quarantine") {
+          this.sql.exec(
+            "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+            "quarantined",
+            nextAttempt,
+            null,
+            item.inboxId,
+          );
+        } else {
+          const backoffMs = nextWakeupBackoffMs(nextAttempt);
+          if (backoffMs === null) {
+            this.sql.exec(
+              "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+              "quarantined",
+              nextAttempt,
+              null,
+              item.inboxId,
+            );
+          } else {
+            this.sql.exec(
+              "UPDATE repo_hub_inbox SET delivery_status = ?, delivery_attempts = ?, next_delivery_at_ms = ? WHERE inbox_id = ? AND acked_at_ms IS NULL",
+              "pending",
+              nextAttempt,
+              nowMs + backoffMs,
+              item.inboxId,
+            );
+          }
+        }
+      } finally {
+        this.inFlightWakeupInboxIds.delete(item.inboxId);
+      }
+    }
+    return attempted;
   }
 
   private async scheduleNextAlarm(nowMs: number): Promise<number | null> {

@@ -56,4 +56,28 @@ export const GATEWAY_ROUTES: readonly GatewayRoute[] = [
     requiresMachineKey: true,
     requiresJsonPostBody: true,
   },
+  {
+    path: "/v1/waits",
+    methods: ["GET", "POST", "DELETE", "OPTIONS"],
+    allowForeignWorkers: false,
+    allowCors: true,
+    requiresMachineKey: true,
+    requiresJsonPostBody: true,
+  },
+  {
+    path: "/v1/inbox",
+    methods: ["GET", "POST", "OPTIONS"],
+    allowForeignWorkers: false,
+    allowCors: true,
+    requiresMachineKey: true,
+    requiresJsonPostBody: true,
+  },
+  {
+    path: "/v1/destinations",
+    methods: ["GET", "POST", "DELETE", "OPTIONS"],
+    allowForeignWorkers: false,
+    allowCors: true,
+    requiresMachineKey: true,
+    requiresJsonPostBody: true,
+  },
 ];

@@ -45,6 +45,10 @@ Configure runtime secrets and variables on `wfg-gateway` (and `wfg-admin` for Ac
 - `WFG_MAX_WEBHOOKS_PER_OWNER_PER_DAY`: Optional per-owner daily webhook budget (default `10,000`, clamped to `<= 10,000`).
 - `WFG_MAX_GLOBAL_AUTH_EXCHANGES_PER_DAY`: Optional global daily `/v1/auth/exchange` budget (default `1,000`, clamped to `<= 1,000`).
 - `WFG_MAX_GLOBAL_RELAY_DELIVERIES_PER_DAY`: Optional global daily Official App Relay delivery budget (default `25,000`, clamped to `<= 25,000`).
+- `WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER`: Optional per-owner active detached-wait cap (default `5`, clamped to `1..1,000`).
+- `WFG_INBOX_RETENTION_HOURS`: Optional detached-wait inbox retention window in hours (default `24`, clamped to `1..168`).
+- `WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY`: Optional per-owner daily wakeup delivery budget (default `100`, clamped to `1..10,000`).
+- `WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY`: Optional global daily wakeup delivery budget (default `10,000`, clamped to `1..250,000`).
 - `GITHUB_API_BASE_URL`: Optional GitHub REST API base URL override (defaults to `https://api.github.com`).
 - `GITHUB_OAUTH_BASE_URL`: Optional GitHub OAuth web base URL override for `/v1/auth/github/start` and `/v1/auth/github/callback` (defaults to `https://github.com`).
 - `ACCESS_AUD`: Cloudflare Access application audience tag bound to `wfg-admin` by `infra/main.tf`.
@@ -80,7 +84,7 @@ On the client side, `WFG_GITHUB_CLIENT_ID` is an optional **CLI environment vari
 `infra/waf.tf` stays within Cloudflare Free-plan limits:
 
 - 5 custom firewall rules (limit: 5, including `wfg_api_edge_precheck`) and 1 rate-limiting rule (limit: 1, `period = 10`, `mitigation_timeout = 10`, `rate_limit_requests_per_10s = 20`, `action = "block"`, `characteristics = ["cf.colo.id", "ip.src"]`)
-- `/v1/auth/github/start` is allowlisted as a non-foreign-Worker `GET` route, and CORS preflight `OPTIONS` requests are allowed on `/v1/auth/exchange`, `/v1/state`, `/v1/keys`, and `/v1/relay/verify` when an `Origin` header is present (the edge precheck skips the `Authorization` requirement on `OPTIONS` and blocks `OPTIONS` requests missing `Origin`)
+- `/v1/auth/github/start` is allowlisted as a non-foreign-Worker `GET` route, and CORS preflight `OPTIONS` requests are allowed on `/v1/auth/exchange`, `/v1/state`, `/v1/keys`, `/v1/relay/verify`, `/v1/waits`, `/v1/inbox`, and `/v1/destinations` when an `Origin` header is present (the edge precheck skips the `Authorization` requirement on `OPTIONS` and blocks `OPTIONS` requests missing `Origin`)
 - Every expression under 4,096 characters, zero `matches` regex operators, zero Enterprise-only `http.request.body.size` checks, and zero Enterprise-only `log` actions
 - Worker CPU budgets set to `cpu_ms = 50` on `wfg-gateway` and `wfg-admin`
 - No shared Cloudflare IPs in allow/skip rules and no blocking or trusting of `2a06:98c0:3600::103` (or blocking `2a06:98c0::/29`)

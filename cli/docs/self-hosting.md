@@ -33,5 +33,10 @@ All self-hosted Gateways expose the canonical route table enforced by the Cloudf
 - `GET /v1/state` — current repository/target reconciliation snapshot
 - `GET|POST|DELETE /v1/keys` — Machine Key management
 - `POST /v1/relay/verify` — Official App Relay domain verification
+- `GET|POST|DELETE /v1/waits` — Detached Wait registration, listing, and cancellation
+- `GET|POST /v1/inbox` — Pull Inbox listing, fenced lease claim, and idempotent ack
+- `GET|POST|DELETE /v1/destinations` — Wakeup Destination challenge, verification, listing, and removal
+
+Configure optional Detached Wait and wakeup limits with `WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER`, `WFG_INBOX_RETENTION_HOURS`, `WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY`, and `WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY`. Each verified Wakeup Destination receives its own generated 64-character hex HMAC-SHA256 signing secret returned once upon verification.
 
 Always keep `workers_dev` and `preview_urls` disabled (`false`) so traffic enters exclusively through the WAF-protected route allowlist.

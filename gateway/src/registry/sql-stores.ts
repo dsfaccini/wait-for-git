@@ -1,3 +1,7 @@
+import {
+  WakeupDestinationRecordSchema,
+  type WakeupDestinationRecord,
+} from "@wfg/protocol";
 import { z } from "zod";
 import {
   MachineKeyRecordSchema,
@@ -1599,6 +1603,711 @@ export type RateBudgetResult =
       readonly retryAfterSeconds: number;
       readonly resetAt: string;
     };
+
+export const DEFAULT_MAX_WAKEUP_DESTINATIONS_PER_OWNER =
+  PLATFORM_LIMITS.maxWakeupDestinationsPerOwner;
+
+const WAKEUP_SIGNING_SECRET_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+export class WakeupDestinationLimitError extends Error {
+  public readonly code: "wakeup_destination_limit_exceeded" =
+    "wakeup_destination_limit_exceeded";
+
+  public constructor(limit: number) {
+    super(`Active wakeup destination limit of ${String(limit)} reached`);
+    this.name = "WakeupDestinationLimitError";
+  }
+}
+
+export function isWakeupDestinationLimitError(
+  error: unknown,
+): error is WakeupDestinationLimitError {
+  if (error instanceof WakeupDestinationLimitError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "wakeup_destination_limit_exceeded"
+  );
+}
+
+export interface CreateWakeupChallengeInput {
+  readonly destinationId: string;
+  readonly ownerUserId: number;
+  readonly url: string;
+  readonly host: string;
+  readonly label: string;
+  readonly challengeToken: string;
+  readonly challengeExpiresAtMs: number;
+  readonly nowIso: string;
+  readonly ssrfOptions?: SsrfGuardOptions;
+}
+
+export interface WakeupDestinationChallengeResult {
+  readonly destination: WakeupDestinationRecord;
+  readonly challengeToken: string;
+  readonly challengeExpiresAtMs: number;
+}
+
+export interface WakeupDestinationPendingChallenge {
+  readonly destination: WakeupDestinationRecord;
+  readonly challengeToken: string;
+  readonly challengeExpiresAtMs: number;
+}
+
+export interface WakeupDestinationVerifiedInternal {
+  readonly destination: WakeupDestinationRecord;
+  readonly signingSecret: string;
+}
+
+export interface WakeupDestinationMarkVerifiedResult {
+  readonly destination: WakeupDestinationRecord;
+  readonly signingSecret: string;
+}
+
+export interface WakeupDestinationStore {
+  createOrResetChallenge(
+    input: CreateWakeupChallengeInput,
+    nowMs?: number,
+  ): Promise<WakeupDestinationChallengeResult>;
+  getForOwner(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationRecord | null>;
+  getPendingChallenge(
+    ownerUserId: number,
+    destinationId: string,
+    nowMs?: number,
+  ): Promise<WakeupDestinationPendingChallenge | null>;
+  getInternalVerified(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationVerifiedInternal | null>;
+  markVerified(
+    ownerUserId: number,
+    destinationId: string,
+    verifiedAtIso: string,
+  ): Promise<WakeupDestinationMarkVerifiedResult | null>;
+  listByOwner(ownerUserId: number): Promise<readonly WakeupDestinationRecord[]>;
+  disable(
+    ownerUserId: number,
+    destinationId: string,
+    disabledAtIso: string,
+  ): Promise<WakeupDestinationRecord | null>;
+}
+
+export function generateWakeupSigningSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function assertWakeupDestinationCustody(input: {
+  readonly destinationId: string;
+  readonly url: string;
+  readonly label: string;
+  readonly challengeToken?: string | null;
+  readonly signingSecret?: string | null;
+}): void {
+  if (containsRawSecretToken(input.destinationId)) {
+    throw new CustodyViolationError("Raw secret token rejected from destinationId");
+  }
+  if (containsRawSecretToken(input.url)) {
+    throw new CustodyViolationError("Raw secret token rejected from destination url");
+  }
+  if (containsRawSecretToken(input.label)) {
+    throw new CustodyViolationError("Raw secret token rejected from destination label");
+  }
+  if (
+    input.challengeToken !== undefined &&
+    input.challengeToken !== null &&
+    containsRawSecretToken(input.challengeToken)
+  ) {
+    throw new CustodyViolationError("Raw secret token rejected from destination challengeToken");
+  }
+  if (
+    input.signingSecret !== undefined &&
+    input.signingSecret !== null &&
+    !WAKEUP_SIGNING_SECRET_HEX_REGEX.test(input.signingSecret)
+  ) {
+    throw new CustodyViolationError(
+      "Wakeup signing secret must be 64 lowercase hexadecimal characters",
+    );
+  }
+}
+
+export interface SqlWakeupDestinationStoreOptions {
+  readonly maxDestinationsPerOwner?: number;
+}
+
+function parseWakeupDestinationRow(row: SqlRow | undefined): WakeupDestinationRecord | null {
+  if (row === undefined) {
+    return null;
+  }
+  const candidate = {
+    destinationId: readString(row, "destination_id"),
+    ownerUserId: readNumber(row, "owner_user_id"),
+    url: readString(row, "url"),
+    host: readString(row, "host"),
+    label: readString(row, "label"),
+    status: readString(row, "status"),
+    createdAt: readString(row, "created_at"),
+    verifiedAt: readNullableString(row, "verified_at"),
+    disabledAt: readNullableString(row, "disabled_at"),
+  };
+  const parsed = WakeupDestinationRecordSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+export class SqlWakeupDestinationStore implements WakeupDestinationStore {
+  private readonly sql: SqlStorageAdapter;
+  private readonly maxDestinationsPerOwner: number;
+
+  public constructor(
+    sql: SqlStorageAdapter,
+    options: SqlWakeupDestinationStoreOptions = {},
+  ) {
+    const maxDestinations =
+      options.maxDestinationsPerOwner ?? DEFAULT_MAX_WAKEUP_DESTINATIONS_PER_OWNER;
+    if (!Number.isSafeInteger(maxDestinations) || maxDestinations <= 0) {
+      throw new Error("maxDestinationsPerOwner must be a positive safe integer");
+    }
+    this.sql = sql;
+    this.maxDestinationsPerOwner = maxDestinations;
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS cp_wakeup_destinations (destination_id TEXT PRIMARY KEY, owner_user_id INTEGER NOT NULL, url TEXT NOT NULL, host TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL, challenge_token TEXT, challenge_expires_at_ms INTEGER, signing_secret TEXT, created_at TEXT NOT NULL, verified_at TEXT, disabled_at TEXT)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_wakeup_destinations_owner ON cp_wakeup_destinations (owner_user_id, status)",
+    );
+  }
+
+  public async createOrResetChallenge(
+    input: CreateWakeupChallengeInput,
+    nowMs: number = Date.now(),
+  ): Promise<WakeupDestinationChallengeResult> {
+    if (!Number.isSafeInteger(input.ownerUserId) || input.ownerUserId <= 0) {
+      throw new Error("ownerUserId must be a positive safe integer");
+    }
+    const validatedUrl = validateRelayUrl(input.url, input.ssrfOptions);
+    if (!validatedUrl.ok) {
+      throw new Error(`Invalid wakeup destination URL: ${validatedUrl.reason}`);
+    }
+    const normalizedHost = normalizeHost(input.host);
+    if (normalizedHost !== validatedUrl.hostname) {
+      throw new Error("Wakeup destination host does not match URL host");
+    }
+    const trimmedLabel = input.label.trim();
+    if (trimmedLabel.length === 0 || trimmedLabel.length > 200) {
+      throw new Error("Wakeup destination label must be between 1 and 200 characters");
+    }
+    const createdAtIso = IsoUtcDatetimeSchema.parse(input.nowIso);
+    assertWakeupDestinationCustody({
+      destinationId: input.destinationId,
+      url: validatedUrl.url.toString(),
+      label: trimmedLabel,
+      challengeToken: input.challengeToken,
+    });
+
+    return runInTx(this.sql, () => {
+      this.sql.exec(
+        "DELETE FROM cp_wakeup_destinations WHERE status = 'pending' AND challenge_expires_at_ms IS NOT NULL AND challenge_expires_at_ms <= ?",
+        nowMs,
+      );
+      const existingRows = this.sql.exec(
+        "SELECT destination_id, owner_user_id, status FROM cp_wakeup_destinations WHERE destination_id = ?",
+        input.destinationId,
+      );
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (readNumber(existing, "owner_user_id") !== input.ownerUserId) {
+          throw new Error("Cross-owner wakeup destination overwrite rejected");
+        }
+      }
+      const existingActive =
+        existing !== undefined &&
+        (readString(existing, "status") === "pending" ||
+          readString(existing, "status") === "verified");
+      if (!existingActive) {
+        const countRows = this.sql.exec(
+          "SELECT COUNT(*) AS ACTIVE_COUNT FROM cp_wakeup_destinations WHERE owner_user_id = ? AND status IN ('pending', 'verified')",
+          input.ownerUserId,
+        );
+        const activeCount = readNumber(countRows[0], "ACTIVE_COUNT") ?? 0;
+        if (activeCount >= this.maxDestinationsPerOwner) {
+          throw new WakeupDestinationLimitError(this.maxDestinationsPerOwner);
+        }
+      }
+
+      this.sql.exec(
+        "INSERT INTO cp_wakeup_destinations (destination_id, owner_user_id, url, host, label, status, challenge_token, challenge_expires_at_ms, signing_secret, created_at, verified_at, disabled_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, ?, NULL, NULL) ON CONFLICT(destination_id) DO UPDATE SET url = excluded.url, host = excluded.host, label = excluded.label, status = 'pending', challenge_token = excluded.challenge_token, challenge_expires_at_ms = excluded.challenge_expires_at_ms, signing_secret = NULL, verified_at = NULL, disabled_at = NULL",
+        input.destinationId,
+        input.ownerUserId,
+        validatedUrl.url.toString(),
+        normalizedHost,
+        trimmedLabel,
+        input.challengeToken,
+        input.challengeExpiresAtMs,
+        createdAtIso,
+      );
+
+      const savedRows = this.sql.exec(
+        "SELECT destination_id, owner_user_id, url, host, label, status, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ?",
+        input.destinationId,
+        input.ownerUserId,
+      );
+      const destination = parseWakeupDestinationRow(savedRows[0]);
+      if (destination === null) {
+        throw new Error("Failed to read stored wakeup destination");
+      }
+      return {
+        destination,
+        challengeToken: input.challengeToken,
+        challengeExpiresAtMs: input.challengeExpiresAtMs,
+      };
+    });
+  }
+
+  public async getForOwner(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationRecord | null> {
+    const rows = this.sql.exec(
+      "SELECT destination_id, owner_user_id, url, host, label, status, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ?",
+      destinationId,
+      ownerUserId,
+    );
+    return parseWakeupDestinationRow(rows[0]);
+  }
+
+  public async getPendingChallenge(
+    ownerUserId: number,
+    destinationId: string,
+    nowMs: number = Date.now(),
+  ): Promise<WakeupDestinationPendingChallenge | null> {
+    const rows = this.sql.exec(
+      "SELECT destination_id, owner_user_id, url, host, label, status, challenge_token, challenge_expires_at_ms, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ? AND status = 'pending'",
+      destinationId,
+      ownerUserId,
+    );
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    const token = readNullableString(row, "challenge_token");
+    const expiresAtMs = readNullableNumber(row, "challenge_expires_at_ms");
+    if (token === null || expiresAtMs === null || expiresAtMs <= nowMs) {
+      return null;
+    }
+    const destination = parseWakeupDestinationRow(row);
+    if (destination === null) {
+      return null;
+    }
+    return { destination, challengeToken: token, challengeExpiresAtMs: expiresAtMs };
+  }
+
+  public async getInternalVerified(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationVerifiedInternal | null> {
+    const rows = this.sql.exec(
+      "SELECT destination_id, owner_user_id, url, host, label, status, signing_secret, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ? AND status = 'verified'",
+      destinationId,
+      ownerUserId,
+    );
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    const secret = readNullableString(row, "signing_secret");
+    if (secret === null || !WAKEUP_SIGNING_SECRET_HEX_REGEX.test(secret)) {
+      return null;
+    }
+    const destination = parseWakeupDestinationRow(row);
+    if (destination === null) {
+      return null;
+    }
+    return { destination, signingSecret: secret };
+  }
+
+  public async markVerified(
+    ownerUserId: number,
+    destinationId: string,
+    verifiedAtIso: string,
+  ): Promise<WakeupDestinationMarkVerifiedResult | null> {
+    const verifiedAt = IsoUtcDatetimeSchema.parse(verifiedAtIso);
+    const signingSecret = generateWakeupSigningSecret();
+    assertWakeupDestinationCustody({
+      destinationId,
+      url: "https://example.invalid/",
+      label: "verify",
+      signingSecret,
+    });
+    return runInTx(this.sql, () => {
+      const existing = this.sql.exec(
+        "SELECT destination_id, status FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ? AND status = 'pending'",
+        destinationId,
+        ownerUserId,
+      );
+      if (existing.length === 0) {
+        return null;
+      }
+      this.sql.exec(
+        "UPDATE cp_wakeup_destinations SET status = 'verified', challenge_token = NULL, challenge_expires_at_ms = NULL, signing_secret = ?, verified_at = ?, disabled_at = NULL WHERE destination_id = ? AND owner_user_id = ? AND status = 'pending'",
+        signingSecret,
+        verifiedAt,
+        destinationId,
+        ownerUserId,
+      );
+      const updated = this.sql.exec(
+        "SELECT destination_id, owner_user_id, url, host, label, status, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ?",
+        destinationId,
+        ownerUserId,
+      );
+      const destination = parseWakeupDestinationRow(updated[0]);
+      if (destination === null) {
+        return null;
+      }
+      return { destination, signingSecret };
+    });
+  }
+
+  public async listByOwner(
+    ownerUserId: number,
+  ): Promise<readonly WakeupDestinationRecord[]> {
+    const rows = this.sql.exec(
+      "SELECT destination_id, owner_user_id, url, host, label, status, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE owner_user_id = ? ORDER BY created_at ASC, destination_id ASC",
+      ownerUserId,
+    );
+    const out: WakeupDestinationRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseWakeupDestinationRow(row);
+      if (parsed !== null) {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+
+  public async disable(
+    ownerUserId: number,
+    destinationId: string,
+    disabledAtIso: string,
+  ): Promise<WakeupDestinationRecord | null> {
+    const disabledAt = IsoUtcDatetimeSchema.parse(disabledAtIso);
+    return runInTx(this.sql, () => {
+      const existing = this.sql.exec(
+        "SELECT destination_id FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ?",
+        destinationId,
+        ownerUserId,
+      );
+      if (existing.length === 0) {
+        return null;
+      }
+      this.sql.exec(
+        "UPDATE cp_wakeup_destinations SET status = 'disabled', challenge_token = NULL, challenge_expires_at_ms = NULL, signing_secret = NULL, disabled_at = COALESCE(disabled_at, ?) WHERE destination_id = ? AND owner_user_id = ?",
+        disabledAt,
+        destinationId,
+        ownerUserId,
+      );
+      const updated = this.sql.exec(
+        "SELECT destination_id, owner_user_id, url, host, label, status, created_at, verified_at, disabled_at FROM cp_wakeup_destinations WHERE destination_id = ? AND owner_user_id = ?",
+        destinationId,
+        ownerUserId,
+      );
+      return parseWakeupDestinationRow(updated[0]);
+    });
+  }
+}
+
+export class InMemoryWakeupDestinationStore implements WakeupDestinationStore {
+  private readonly rows = new Map<
+    string,
+    {
+      destination: WakeupDestinationRecord;
+      challengeToken: string | null;
+      challengeExpiresAtMs: number | null;
+      signingSecret: string | null;
+    }
+  >();
+  private readonly maxDestinationsPerOwner: number;
+
+  public constructor(maxDestinationsPerOwner: number = DEFAULT_MAX_WAKEUP_DESTINATIONS_PER_OWNER) {
+    this.maxDestinationsPerOwner = maxDestinationsPerOwner;
+  }
+
+  public async createOrResetChallenge(
+    input: CreateWakeupChallengeInput,
+    nowMs: number = Date.now(),
+  ): Promise<WakeupDestinationChallengeResult> {
+    const validatedUrl = validateRelayUrl(input.url, input.ssrfOptions);
+    if (!validatedUrl.ok) {
+      throw new Error(`Invalid wakeup destination URL: ${validatedUrl.reason}`);
+    }
+    const normalizedHost = normalizeHost(input.host);
+    if (normalizedHost !== validatedUrl.hostname) {
+      throw new Error("Wakeup destination host does not match URL host");
+    }
+    const trimmedLabel = input.label.trim();
+    assertWakeupDestinationCustody({
+      destinationId: input.destinationId,
+      url: validatedUrl.url.toString(),
+      label: trimmedLabel,
+      challengeToken: input.challengeToken,
+    });
+    for (const [id, entry] of Array.from(this.rows.entries())) {
+      if (
+        entry.destination.status === "pending" &&
+        entry.challengeExpiresAtMs !== null &&
+        entry.challengeExpiresAtMs <= nowMs
+      ) {
+        this.rows.delete(id);
+      }
+    }
+    const existing = this.rows.get(input.destinationId);
+    if (existing !== undefined && existing.destination.ownerUserId !== input.ownerUserId) {
+      throw new Error("Cross-owner wakeup destination overwrite rejected");
+    }
+    const existingActive =
+      existing !== undefined &&
+      (existing.destination.status === "pending" || existing.destination.status === "verified");
+    if (!existingActive) {
+      let activeCount = 0;
+      for (const entry of this.rows.values()) {
+        if (
+          entry.destination.ownerUserId === input.ownerUserId &&
+          (entry.destination.status === "pending" || entry.destination.status === "verified")
+        ) {
+          activeCount += 1;
+        }
+      }
+      if (activeCount >= this.maxDestinationsPerOwner) {
+        throw new WakeupDestinationLimitError(this.maxDestinationsPerOwner);
+      }
+    }
+    const destination: WakeupDestinationRecord = {
+      destinationId: input.destinationId,
+      ownerUserId: input.ownerUserId,
+      url: validatedUrl.url.toString(),
+      host: normalizedHost,
+      label: trimmedLabel,
+      status: "pending",
+      createdAt: existing?.destination.createdAt ?? input.nowIso,
+      verifiedAt: null,
+      disabledAt: null,
+    };
+    this.rows.set(input.destinationId, {
+      destination,
+      challengeToken: input.challengeToken,
+      challengeExpiresAtMs: input.challengeExpiresAtMs,
+      signingSecret: null,
+    });
+    return {
+      destination,
+      challengeToken: input.challengeToken,
+      challengeExpiresAtMs: input.challengeExpiresAtMs,
+    };
+  }
+
+  public async getForOwner(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationRecord | null> {
+    const entry = this.rows.get(destinationId);
+    if (entry === undefined || entry.destination.ownerUserId !== ownerUserId) {
+      return null;
+    }
+    return entry.destination;
+  }
+
+  public async getPendingChallenge(
+    ownerUserId: number,
+    destinationId: string,
+    nowMs: number = Date.now(),
+  ): Promise<WakeupDestinationPendingChallenge | null> {
+    const entry = this.rows.get(destinationId);
+    if (
+      entry === undefined ||
+      entry.destination.ownerUserId !== ownerUserId ||
+      entry.destination.status !== "pending" ||
+      entry.challengeToken === null ||
+      entry.challengeExpiresAtMs === null ||
+      entry.challengeExpiresAtMs <= nowMs
+    ) {
+      return null;
+    }
+    return {
+      destination: entry.destination,
+      challengeToken: entry.challengeToken,
+      challengeExpiresAtMs: entry.challengeExpiresAtMs,
+    };
+  }
+
+  public async getInternalVerified(
+    ownerUserId: number,
+    destinationId: string,
+  ): Promise<WakeupDestinationVerifiedInternal | null> {
+    const entry = this.rows.get(destinationId);
+    if (
+      entry === undefined ||
+      entry.destination.ownerUserId !== ownerUserId ||
+      entry.destination.status !== "verified" ||
+      entry.signingSecret === null
+    ) {
+      return null;
+    }
+    return { destination: entry.destination, signingSecret: entry.signingSecret };
+  }
+
+  public async markVerified(
+    ownerUserId: number,
+    destinationId: string,
+    verifiedAtIso: string,
+  ): Promise<WakeupDestinationMarkVerifiedResult | null> {
+    const entry = this.rows.get(destinationId);
+    if (
+      entry === undefined ||
+      entry.destination.ownerUserId !== ownerUserId ||
+      entry.destination.status !== "pending"
+    ) {
+      return null;
+    }
+    const signingSecret = generateWakeupSigningSecret();
+    const destination: WakeupDestinationRecord = {
+      ...entry.destination,
+      status: "verified",
+      verifiedAt: verifiedAtIso,
+      disabledAt: null,
+    };
+    this.rows.set(destinationId, {
+      destination,
+      challengeToken: null,
+      challengeExpiresAtMs: null,
+      signingSecret,
+    });
+    return { destination, signingSecret };
+  }
+
+  public async listByOwner(
+    ownerUserId: number,
+  ): Promise<readonly WakeupDestinationRecord[]> {
+    return Array.from(this.rows.values())
+      .filter((entry) => entry.destination.ownerUserId === ownerUserId)
+      .map((entry) => entry.destination)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.destinationId.localeCompare(b.destinationId));
+  }
+
+  public async disable(
+    ownerUserId: number,
+    destinationId: string,
+    disabledAtIso: string,
+  ): Promise<WakeupDestinationRecord | null> {
+    const entry = this.rows.get(destinationId);
+    if (entry === undefined || entry.destination.ownerUserId !== ownerUserId) {
+      return null;
+    }
+    const destination: WakeupDestinationRecord = {
+      ...entry.destination,
+      status: "disabled",
+      disabledAt: entry.destination.disabledAt ?? disabledAtIso,
+    };
+    this.rows.set(destinationId, {
+      destination,
+      challengeToken: null,
+      challengeExpiresAtMs: null,
+      signingSecret: null,
+    });
+    return destination;
+  }
+}
+
+export interface ReserveActiveWaitInput {
+  readonly waitId: string;
+  readonly ownerUserId: number;
+  readonly repo: string;
+  readonly clientIntentId?: string;
+  readonly timeoutAtMs: number;
+  readonly maxActive: number;
+  readonly nowMs: number;
+}
+
+export type ReserveActiveWaitResult =
+  | { readonly reserved: true; readonly existingWaitId?: string }
+  | { readonly reserved: false; readonly activeCount: number; readonly limit: number };
+
+export class SqlActiveDetachedWaitStore {
+  private readonly sql: SqlStorageAdapter;
+
+  public constructor(sql: SqlStorageAdapter) {
+    this.sql = sql;
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS cp_active_detached_waits (wait_id TEXT PRIMARY KEY, owner_user_id INTEGER NOT NULL, repo TEXT NOT NULL, client_intent_id TEXT, timeout_at_ms INTEGER NOT NULL)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_active_waits_owner ON cp_active_detached_waits (owner_user_id, timeout_at_ms)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cp_active_waits_intent ON cp_active_detached_waits (owner_user_id, repo, client_intent_id)",
+    );
+  }
+
+  public reserveActiveWait(input: ReserveActiveWaitInput): ReserveActiveWaitResult {
+    const normalizedRepo = normalizeRepoSlug(input.repo) ?? input.repo.toLowerCase();
+    return runInTx(this.sql, () => {
+      this.sql.exec(
+        "DELETE FROM cp_active_detached_waits WHERE timeout_at_ms <= ?",
+        input.nowMs,
+      );
+      if (input.clientIntentId !== undefined) {
+        const existing = this.sql.exec(
+          "SELECT wait_id FROM cp_active_detached_waits WHERE owner_user_id = ? AND repo = ? AND client_intent_id = ?",
+          input.ownerUserId,
+          normalizedRepo,
+          input.clientIntentId,
+        );
+        const existingWaitId = readString(existing[0], "wait_id");
+        if (existingWaitId !== null) {
+          return { reserved: true, existingWaitId };
+        }
+      }
+      const sameId = this.sql.exec(
+        "SELECT wait_id FROM cp_active_detached_waits WHERE wait_id = ?",
+        input.waitId,
+      );
+      if (sameId.length > 0) {
+        return { reserved: true, existingWaitId: input.waitId };
+      }
+      const countRows = this.sql.exec(
+        "SELECT COUNT(*) AS ACTIVE_COUNT FROM cp_active_detached_waits WHERE owner_user_id = ? AND timeout_at_ms > ?",
+        input.ownerUserId,
+        input.nowMs,
+      );
+      const activeCount = readNumber(countRows[0], "ACTIVE_COUNT") ?? 0;
+      if (activeCount >= input.maxActive) {
+        return { reserved: false, activeCount, limit: input.maxActive };
+      }
+      this.sql.exec(
+        "INSERT INTO cp_active_detached_waits (wait_id, owner_user_id, repo, client_intent_id, timeout_at_ms) VALUES (?, ?, ?, ?, ?)",
+        input.waitId,
+        input.ownerUserId,
+        normalizedRepo,
+        input.clientIntentId ?? null,
+        input.timeoutAtMs,
+      );
+      return { reserved: true };
+    });
+  }
+
+  public releaseActiveWait(waitId: string): void {
+    this.sql.exec("DELETE FROM cp_active_detached_waits WHERE wait_id = ?", waitId);
+  }
+}
 
 export class SqlRateBudgetStore {
   private readonly sql: SqlStorageAdapter;

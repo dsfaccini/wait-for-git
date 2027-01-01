@@ -8,8 +8,8 @@ pub mod transport;
 pub use engine::{
     BoundedDedup, DEFAULT_DEDUP_CAPACITY, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_WAITERS,
     DEFAULT_ROTATE_SECS, MuxConfig, MuxDaemon, MuxStats, SILENT_PEER_DROP_SECS,
-    run_direct_subscription, run_direct_subscription_with_callback, send_mux_request,
-    subscribe_with_fallback, subscribe_with_fallback_streaming,
+    build_wire_wait_target, run_direct_subscription, run_direct_subscription_with_callback,
+    send_mux_request, subscribe_with_fallback, subscribe_with_fallback_streaming,
 };
 pub use security::{
     FileLockGuard, SocketLockGuard, acquire_file_lock, append_file_0600, check_not_symlink_target,
@@ -21,9 +21,11 @@ pub use security::{
     write_file_atomic_mode,
 };
 pub use transport::{
-    GatewayConnector, MAX_WS_MESSAGE_BYTES, MockAction, MockUpstreamConnector, UpstreamConnection,
-    UpstreamConnector, UpstreamError, build_http_agent, build_rustls_client_config, gateway_ws_url,
-    http_get_json, http_post_form_json, http_post_json, sanitize_error_detail,
+    GatewayConnector, HttpApiError, MAX_WS_MESSAGE_BYTES, MockAction, MockUpstreamConnector,
+    UpstreamConnection, UpstreamConnector, UpstreamError, build_http_agent,
+    build_rustls_client_config, gateway_ws_url, http_delete_json, http_delete_json_status,
+    http_get_json, http_get_json_status, http_post_form_json, http_post_json,
+    http_post_json_status, sanitize_error_detail,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

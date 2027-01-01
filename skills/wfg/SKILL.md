@@ -59,6 +59,15 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
   `wfg deploy [--environment production] --since <seq_n> --timeout 1h`
 - Coalesced continuous watch batch:
   `wfg watch --repo <owner/name> --window 5m --exit-on-batch`
+- Detached waits, pull inbox, and verified wakeup destinations (no open socket required):
+  `wfg pr <number> ready --detach [--intent-id <id>] [--label <text>] [--destination <dst_id>] [--json]`
+  `wfg chain '<expr>' --pr <number> --detach --until-action --json` (registers pre-mutation wait stage; run local mutation after claiming verdict)
+  `wfg waits list [--repo <owner/name>] [--status active|completed|cancelled|all] [--json]`
+  `wfg waits cancel <wait-id> [--repo <owner/name>] [--json]`
+  `wfg inbox list [--repo <owner/name>] [--include-acked] [--json]`
+  `wfg inbox claim [--repo <owner/name>] [--consumer <id>] [--lease 60s] [--max-items 1] [--wait-id <id>] [--ack] [--json]` (exits `4` when empty)
+  `wfg inbox ack <inbox-id> [--repo <owner/name>] --generation <n> [--json]`
+  `wfg destinations add <https-url> [--label <text>] [--json]`, `verify <dst-id>`, `list`, `remove <dst-id>`
 - Self-hosted Sovereign App manifest generation:
   `wfg setup --self-hosted --own-app --gateway-url https://api.<domain> --print-manifest`
 - Optional Local Multiplexer daemon (`start` runs in the foreground):
@@ -69,7 +78,7 @@ Use `wfg` (also installed as `waitforgit` and `wait-for-git`) whenever you wait 
 - `0` — target condition satisfied (or non-empty watch digest batch ready)
 - `1` — terminal negative verdict (`CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`)
 - `2` — invalid arguments or target not found
-- `3` — blocked (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED` e.g. `REPO_COMMANDS_UNTRUSTED`)
-- `4` — `--timeout` reached before terminal state
+- `3` — blocked (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED` e.g. `REPO_COMMANDS_UNTRUSTED`, `detached_wait_quota_exceeded`, `lease_generation_mismatch`, `lease_expired`)
+- `4` — `--timeout` reached before terminal state, or empty `wfg inbox claim`
 - `5` — pinned `headSha` superseded by a newer push
 - `6` — authentication or Gateway connection unavailable, or uncertain local action outcome (`ACTION_OUTCOME_UNCERTAIN`, `PRE_ACTION_CURSOR_UNAVAILABLE`)

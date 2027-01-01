@@ -212,6 +212,50 @@
         <code>preview_urls</code> remain <code>false</code> across Wrangler and OpenTofu
         configurations so unknown paths drop at the Cloudflare edge before invoking metered Workers.
       </p>
+
+      <h2>Detached Waits, Wakeup Destinations, and Local Trust Gating</h2>
+      <ul>
+        <li>
+          <strong>Subscribe-Only Machine Keys on Detached Waits</strong>: <code>wfg_</code> Machine
+          Keys carry zero mutation privileges, so server-side
+          <a
+            class="term"
+            href="/docs/glossary/#term-detached-wait"
+            data-term="A durable wait condition registered via POST /v1/waits (--detach) that executes inside RepoHub across hibernation and restarts with zero open WebSocket or running CLI process, writing its terminal verdict into the Pull Inbox."
+            ><strong>Detached Waits</strong></a
+          >
+          never execute repository writes; mutating chains require <code>--until-action</code> to
+          register only the pre-mutation wait stage. Revoking a key immediately cancels its active
+          Detached Waits and quarantines pending wakeup deliveries.
+        </li>
+        <li>
+          <strong>Verified, SSRF-Guarded Wakeup Destinations</strong>: Every
+          <a
+            class="term"
+            href="/docs/glossary/#term-wakeup-destination"
+            data-term="A domain-verified (/.well-known/wfg-wakeup-challenge), SSRF-guarded HTTPS endpoint receiving HMAC-SHA256-signed, metadata-only notifications when a Detached Wait completes, with retry backoff and quarantine preserving Pull Inbox delivery."
+            ><strong>Wakeup Destination</strong></a
+          >
+          requires two-phase domain verification via
+          <code>/.well-known/wfg-wakeup-challenge</code>, rejects loopback, private, link-local,
+          metadata, non-443, credentialed, and redirecting URLs, and receives HMAC-SHA256-signed
+          (<code>&lt;timestamp&gt;.&lt;rawBody&gt;</code>), metadata-only payloads with zero comment
+          bodies, logs, source code, or tokens. Signing secrets are returned once on verification
+          and omitted from all list responses.
+        </li>
+        <li>
+          <strong><code>.wfg.yaml</code> Trust Gating</strong>: Mutating
+          <a
+            class="term"
+            href="/docs/glossary/#term-custom-command"
+            data-term="A named, optionally parameterized wfg workflow stored in personal (commands.yaml), repository (.wfg.yaml), or local override (.wfg.local.yaml) YAML files and expanded with AST-token parameter substitution rather than shell interpolation."
+            ><strong>Custom Commands</strong></a
+          >
+          defined in repository-tracked <code>.wfg.yaml</code> files refuse to run until the user
+          approves the exact SHA-256 digest with <code>wfg trust</code>. Editing
+          <code>.wfg.yaml</code> immediately invalidates the approved digest.
+        </li>
+      </ul>
     </main>
 
     <footer class="site-footer">

@@ -11,8 +11,8 @@ Canonical online documentation: https://waitforgit.dev/docs/cli/#exit-codes
 | `0` | `MATCH` | Target condition satisfied or non-empty digest batch ready. |
 | `1` | `NEGATIVE_VERDICT` | Terminal negative verdict (`CI_FAILED`, `CHANGES_REQUESTED`, `EJECTED`, `CLOSED_UNMERGED`). |
 | `2` | `USAGE_ERROR` | Invalid flags, duration, repo slug, cursor, quiet hours, or unknown docs topic. |
-| `3` | `BLOCKED` | Action required before progress (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED`). |
-| `4` | `TIMEOUT` | `--timeout` reached before a terminal verdict arrived. |
+| `3` | `BLOCKED` | Action required before progress (`CONFLICTING`, `THREADS_OPEN`, `PENDING_DEPLOYMENT`, `BLOCKED`, `detached_wait_quota_exceeded`, `lease_generation_mismatch`, `lease_expired`). |
+| `4` | `TIMEOUT` | `--timeout` reached before a terminal verdict arrived, or empty `wfg inbox claim`. |
 | `5` | `SUPERSEDED` | Pinned `--head` commit SHA (`headSha`) was replaced by a newer push. |
 | `6` | `UNAVAILABLE` | Missing/rejected authentication, unreachable Gateway, or uncertain local action outcome (`ACTION_OUTCOME_UNCERTAIN`). |
 

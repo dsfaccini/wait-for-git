@@ -46,3 +46,15 @@ A named, optionally parameterized `wfg` workflow stored in personal (`commands.y
 
 ## Local Action
 A built-in sequential `then` stage (`label add`, `request-review`, `enqueue`, or terminal `wake`) executed locally by the CLI via `gh` with per-PR `headSha` pinning, explicit `.wfg.yaml` digest trust gating, and a single-attempt intent journal.
+
+## Reactive Expression
+A composable boolean and temporal wait formula (`and`, `or`, `not`, `then`, `for`, `within`, compiled as `bundle.v1`) evaluated with 3-valued snapshot logic inside RepoHub across one or more pull requests.
+
+## Detached Wait
+A durable wait condition registered via `POST /v1/waits` (`--detach`) that executes inside RepoHub across hibernation and restarts with zero open WebSocket or running CLI process, writing its terminal verdict into the Pull Inbox.
+
+## Pull Inbox
+A transactional, owner- and repository-scoped verdict queue stored in RepoHub SQLite (`repo_hub_inbox`) where detached-wait completions are claimed under expiring fenced leases (`leaseGeneration`) and acknowledged idempotently.
+
+## Wakeup Destination
+A domain-verified (`/.well-known/wfg-wakeup-challenge`), SSRF-guarded HTTPS endpoint receiving HMAC-SHA256-signed, metadata-only notifications when a Detached Wait completes, with retry backoff and quarantine preserving Pull Inbox delivery.

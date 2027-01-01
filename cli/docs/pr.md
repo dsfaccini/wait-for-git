@@ -86,3 +86,4 @@ With `--prs` or `--prs-file`, `wfg` waits until all listed PRs pass, or fails fa
 - `--dry-run`: Preview expanded custom command, expression, or chain stages without mutating GitHub, writing the intent journal, or contacting the Gateway (rejected with exit `2` on built-in `PrMode` waits).
 - `--progress`: Emit diagnostic progress lines on stderr while waiting.
 - `--no-mux`: Bypass the Local Multiplexer daemon and connect directly.
+- `--detach`: Register a durable Detached Wait via `POST /v1/waits` and exit immediately (supports `--intent-id`, `--label`, `--destination`, and `--until-action` for mutating chains; see `wfg docs detached`).

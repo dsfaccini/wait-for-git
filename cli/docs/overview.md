@@ -32,6 +32,9 @@ Canonical online documentation: https://waitforgit.dev/docs/
 ## Management Commands
 
 - `wfg explain [--pr <number>] [--json]` — inspect cached RepoHub state and current PR blockers (with attempt-aware failure hints) without opening a persistent wait.
+- `wfg waits list|cancel` — list or cancel durable Detached Waits registered with `--detach` (see `wfg docs detached`).
+- `wfg inbox list|claim|ack` — inspect, claim with fenced `leaseGeneration` leases, and acknowledge Detached Wait verdicts.
+- `wfg destinations add|verify|list|remove` — register and verify HTTPS Wakeup Destinations (`/.well-known/wfg-wakeup-challenge`).
 - `wfg mux start|stop|status` — manage the optional Local Multiplexer daemon (`start` runs in the foreground).
 - `wfg skill [--install] [--json]` — print or install the embedded `SKILL.md` offline.
 - `wfg doctor [--json]` — verify credential permissions, `scro` detection, installed skill drift, and Local Multiplexer health.

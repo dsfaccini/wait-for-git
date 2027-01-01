@@ -2484,7 +2484,7 @@ fn non_empty_vec(items: &[String]) -> Option<Vec<String>> {
     }
 }
 
-fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
+pub fn build_wire_wait_target(spec: &WaitSpec) -> Option<WireWaitTarget> {
     let cancel_grace_ms = Some(spec.cancel_grace_secs.saturating_mul(1000));
     let ignore = non_empty_vec(&spec.ignore);
     let await_check = non_empty_vec(&spec.await_check);

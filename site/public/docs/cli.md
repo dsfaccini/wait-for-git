@@ -65,3 +65,28 @@ RepoHub assigns a monotonic **Sequence Cursor** (`seq_<n>`) to every normalized 
 ## Local Multiplexer
 
 When several local CLI processes wait concurrently, `wfg` can route them through the optional per-user **Local Multiplexer** at `$XDG_RUNTIME_DIR/wfg.sock` (started in the foreground with `wfg mux start`). The multiplexer shares one outbound WebSocket connection per repository owner to the Gateway and rotates connections with make-before-break handoff.
+
+## Reactive Expressions and Custom Commands
+
+Use `wfg expr`, `wfg pr <number> '<expression>'`, or `wfg chain` to evaluate composable **Reactive Expressions** (`and`, `or`, `not`, `then`, `for`, `within`) inside RepoHub, and validate them offline with `wfg check '<expression>' [--pr <n>] [--json]`. Define reusable **Custom Commands** in `~/.config/wfg/commands.yaml`, `<git-root>/.wfg.yaml`, or `<git-root>/.wfg.local.yaml` with `wfg register`, inspect them with `wfg commands`, `wfg describe`, `wfg expand`, and `wfg validate`, and approve mutating repo-scoped **Local Actions** with `wfg trust`.
+
+## Detached Waits, Pull Inbox, and Wakeup Destinations
+
+Pass `--detach` on any One-Shot Wait (with optional `--intent-id`, `--label`, `--destination`, and `--until-action` for mutating chains) to register a durable **Detached Wait** inside RepoHub with zero open WebSocket connections:
+
+```bash
+wfg pr 42 ready --detach --intent-id pr42-ready --json
+wfg waits list --repo owner/name --status active --json
+wfg waits cancel <wait-id> --repo owner/name --json
+wfg inbox list --repo owner/name --json
+wfg inbox claim --repo owner/name --consumer worker-1 --lease 60s --json
+wfg inbox ack <inbox-id> --repo owner/name --generation <n> --json
+wfg destinations add https://hooks.example.org/wakeup --label "CI wakeup" --json
+wfg destinations verify <destination-id> --json
+wfg destinations list --json
+wfg destinations remove <destination-id> --json
+```
+
+- `wfg inbox claim` acquires expiring fenced leases (`leaseGeneration`) and exits `4` when the **Pull Inbox** is empty. Pass `--ack` to acknowledge immediately after claiming.
+- Stale or expired `ack` generations exit `3` (`lease_generation_mismatch` or `lease_expired`), while duplicate acks for the current generation succeed idempotently (`0`).
+- **Wakeup Destinations** deliver HMAC-SHA256-signed, metadata-only HTTPS notifications with backoff retries and quarantine without losing Pull Inbox items.

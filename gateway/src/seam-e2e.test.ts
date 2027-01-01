@@ -25,6 +25,7 @@ import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { z } from "zod";
 import {
   InMemoryMachineKeyStore,
+  mintMachineKey,
   type GitHubAuthClient,
 } from "./auth/index.js";
 import type {
@@ -38,6 +39,7 @@ import {
   RepoInstallationRegistry,
   createGatewayHandler,
 } from "./hub-runtime.js";
+import { InMemoryWakeupDestinationStore } from "./registry/index.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const SKILL_MD_PATH = resolve(REPO_ROOT, "skills/wfg/SKILL.md");
@@ -1200,4 +1202,384 @@ describe("live cross-process seam E2E (TS Gateway + compiled Rust wfg)", () => {
     expect(orVerdict.verdict).toBe("READY");
     expect(orVerdict.decidedBy).toEqual(["pr42_comment_new"]);
   }, 120_000);
+
+  it("supports detached waits, idempotency, fenced pull inbox lease expiry, --ack, and quota 429 cross-process", async () => {
+    const keyStore = new InMemoryMachineKeyStore();
+    const registry = new RepoInstallationRegistry();
+    registry.record("acme/widget", 101);
+    const destStore = new InMemoryWakeupDestinationStore(8);
+    let clockMs = Date.UTC(2027, 0, 1, 18, 0, 0);
+
+    const hub = new LocalGatewayHub(registry, {
+      nowMs: () => clockMs,
+      maxActiveDetachedWaitsPerOwner: 5,
+      wakeupDestinations: destStore,
+    });
+
+    const minted = await mintMachineKey({
+      ownerUserId: 42,
+      ownerLogin: "seam-user",
+      allowedRepos: ["acme/widget"],
+      allowedInstallations: [101],
+      label: "detached-seam",
+      nowIso: new Date(clockMs).toISOString(),
+    });
+    await keyStore.put(minted.record);
+
+    const handler = createGatewayHandler({
+      webhookSecret: WEBHOOK_SECRET,
+      keyStore,
+      installationRegistry: registry,
+      wakeupDestinations: destStore,
+      nowMs: () => clockMs,
+      dispatchWebhook: async (repo, record, ts) => {
+        const { outcome } = await hub.ingestWebhook(repo, record, ts);
+        return {
+          seq: outcome.appendResult.event.seq,
+          cursor: outcome.appendResult.cursor,
+          deduplicated: outcome.appendResult.deduplicated,
+        };
+      },
+      queryRepoState: async (repo, target, ts, explain) =>
+        hub.queryState(repo, target, ts, explain),
+      handleWebSocketUpgrade: async () => new Response(null, { status: 426 }),
+      registerDetachedWait: (input, ts) => hub.core.registerDetachedWait(input, ts),
+      listDetachedWaits: async (ownerUserId, repo, status, ts) =>
+        hub.core.listDetachedWaits(ownerUserId, repo, status, ts),
+      cancelDetachedWait: (ownerUserId, repo, waitId, ts) =>
+        hub.core.cancelDetachedWait(ownerUserId, repo, waitId, ts),
+      listInboxItems: async (ownerUserId, repo, includeAcked, ts) =>
+        hub.core.listInboxItems(ownerUserId, repo, includeAcked, ts),
+      claimInboxItems: async (input, ts) => hub.core.claimInboxItems(input, ts),
+      ackInboxItem: async (input, ts) => hub.core.ackInboxItem(input, ts),
+    });
+
+    const detachedServer = createServer(async (req, res) => {
+      try {
+        const addr = detachedServer.address();
+        const port = addr !== null && typeof addr !== "string" ? addr.port : 80;
+        const rawUrl = `http://127.0.0.1:${String(port)}${req.url ?? "/"}`;
+        const method = req.method ?? "GET";
+        const body =
+          method === "GET" || method === "HEAD"
+            ? undefined
+            : await readNodeRequestBody(req);
+        const init: RequestInit = {
+          method,
+          headers: toWebHeaders(req),
+          ...(body !== undefined && body.byteLength > 0
+            ? { body: new Uint8Array(body) }
+            : {}),
+        };
+        const webResp = await handler(new Request(rawUrl, init));
+        await writeWebResponse(res, webResp);
+      } catch (error: unknown) {
+        res.statusCode = 500;
+        res.end(error instanceof Error ? error.message : "internal error");
+      }
+    });
+
+    await new Promise<void>((resolveReady) => {
+      detachedServer.listen(0, "127.0.0.1", () => resolveReady());
+    });
+    const addr = detachedServer.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP address for detached seam server");
+    }
+    const detachedUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+    const runCli = (args: readonly string[]): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> => {
+      const env: NodeJS.ProcessEnv = {
+        ...childEnv,
+        WFG_API_KEY: minted.token,
+        WFG_GATEWAY_URL: detachedUrl,
+      };
+      return runWfgAsync(wfgBin, args, env);
+    };
+
+    try {
+      // 1. Register detached wait and exit with zero WebSockets.
+      const reg1 = await runCli([
+        "pr",
+        "42",
+        "ready",
+        "--repo",
+        "acme/widget",
+        "--detach",
+        "--intent-id",
+        "seam-intent-1",
+        "--label",
+        "pr42",
+        "--json",
+      ]);
+      expect(reg1.status, `reg1 stderr=${reg1.stderr}`).toBe(0);
+      const reg1Body = z
+        .object({
+          wait: z.object({ waitId: z.string(), status: z.string() }),
+          deduplicated: z.boolean(),
+        })
+        .parse(JSON.parse(reg1.stdout.trim()));
+      expect(reg1Body.deduplicated).toBe(false);
+      expect(reg1Body.wait.status).toBe("active");
+
+      // 2. Retry with same clientIntentId -> deduplicated: true, same waitId.
+      const reg2 = await runCli([
+        "pr",
+        "42",
+        "ready",
+        "--repo",
+        "acme/widget",
+        "--detach",
+        "--intent-id",
+        "seam-intent-1",
+        "--json",
+      ]);
+      expect(reg2.status, `reg2 stderr=${reg2.stderr}`).toBe(0);
+      const reg2Body = z
+        .object({
+          wait: z.object({ waitId: z.string() }),
+          deduplicated: z.boolean(),
+        })
+        .parse(JSON.parse(reg2.stdout.trim()));
+      expect(reg2Body.deduplicated).toBe(true);
+      expect(reg2Body.wait.waitId).toBe(reg1Body.wait.waitId);
+
+      // 3. `wfg waits list` lists the active wait.
+      const listRes = await runCli(["waits", "list", "--repo", "acme/widget", "--json"]);
+      expect(listRes.status, `list stderr=${listRes.stderr}`).toBe(0);
+      const listBody = z
+        .object({ waits: z.array(z.object({ waitId: z.string(), status: z.string() })) })
+        .parse(JSON.parse(listRes.stdout.trim()));
+      expect(listBody.waits.some((w) => w.waitId === reg1Body.wait.waitId && w.status === "active")).toBe(true);
+
+      // 4. Deliver signed GitHub webhooks while NO CLI process is connected.
+      const isoNow = new Date(clockMs).toISOString();
+      await sendSignedWebhook(detachedUrl, "pull_request", "dw-pr-open", {
+        action: "opened",
+        installation: { id: 101 },
+        repository: { full_name: "acme/widget" },
+        sender: { login: "alice", type: "User" },
+        pull_request: {
+          number: 42,
+          state: "open",
+          draft: false,
+          merged: false,
+          mergeable: true,
+          mergeable_state: "clean",
+          head: { sha: SHA_1, ref: "feat/42" },
+          base: { ref: "main" },
+          labels: [],
+          updated_at: isoNow,
+          html_url: "https://github.com/acme/widget/pull/42",
+        },
+      });
+      await sendSignedWebhook(detachedUrl, "check_run", "dw-check-ok", {
+        action: "completed",
+        installation: { id: 101 },
+        repository: { full_name: "acme/widget" },
+        sender: { login: "ci-bot", type: "Bot" },
+        check_run: {
+          id: 5001,
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          head_sha: SHA_1,
+          html_url: "https://github.com/acme/widget/runs/5001",
+          pull_requests: [{ number: 42 }],
+          completed_at: isoNow,
+        },
+      });
+      await sendSignedWebhook(detachedUrl, "status", "dw-status-ok", {
+        installation: { id: 101 },
+        repository: { full_name: "acme/widget" },
+        sender: { login: "ci-bot", type: "Bot" },
+        sha: SHA_1,
+        context: "ci/lint",
+        state: "success",
+        target_url: "https://github.com/acme/widget/status/1",
+        updated_at: isoNow,
+      });
+
+      // 5. Claim item with worker-1 -> leaseGeneration 1.
+      const claim1 = await runCli([
+        "inbox",
+        "claim",
+        "--repo",
+        "acme/widget",
+        "--consumer",
+        "worker-1",
+        "--lease",
+        "15s",
+        "--json",
+      ]);
+      expect(claim1.status, `claim1 stderr=${claim1.stderr}`).toBe(0);
+      const claim1Body = z
+        .object({
+          items: z.array(
+            z.object({
+              inboxId: z.string(),
+              leaseGeneration: z.number().int(),
+              verdict: z.object({ verdict: z.string() }),
+            }),
+          ),
+        })
+        .parse(JSON.parse(claim1.stdout.trim()));
+      expect(claim1Body.items).toHaveLength(1);
+      const inboxId = claim1Body.items[0]?.inboxId ?? "";
+      expect(claim1Body.items[0]?.leaseGeneration).toBe(1);
+      expect(claim1Body.items[0]?.verdict.verdict).toBe("READY");
+
+      // 6. Competing consumer while lease active -> exit 4 (empty).
+      const claimBusy = await runCli([
+        "inbox",
+        "claim",
+        "--repo",
+        "acme/widget",
+        "--consumer",
+        "worker-2",
+        "--json",
+      ]);
+      expect(claimBusy.status).toBe(4);
+
+      // 7. Advance clock past 15s lease expiry -> worker-2 claims gen 2.
+      clockMs += 16_000;
+      const claim2 = await runCli([
+        "inbox",
+        "claim",
+        "--repo",
+        "acme/widget",
+        "--consumer",
+        "worker-2",
+        "--lease",
+        "60s",
+        "--json",
+      ]);
+      expect(claim2.status, `claim2 stderr=${claim2.stderr}`).toBe(0);
+      const claim2Body = z
+        .object({ items: z.array(z.object({ leaseGeneration: z.number().int() })) })
+        .parse(JSON.parse(claim2.stdout.trim()));
+      expect(claim2Body.items[0]?.leaseGeneration).toBe(2);
+
+      // 8. Stale worker-1 ack with gen 1 -> exit 3 (lease_generation_mismatch).
+      const staleAck = await runCli([
+        "inbox",
+        "ack",
+        inboxId,
+        "--repo",
+        "acme/widget",
+        "--generation",
+        "1",
+        "--json",
+      ]);
+      expect(staleAck.status).toBe(3);
+      expect(staleAck.stdout).toContain("lease_generation_mismatch");
+
+      // 9. Active worker-2 ack with gen 2 -> exit 0.
+      const validAck = await runCli([
+        "inbox",
+        "ack",
+        inboxId,
+        "--repo",
+        "acme/widget",
+        "--generation",
+        "2",
+        "--json",
+      ]);
+      expect(validAck.status, `validAck stderr=${validAck.stderr}`).toBe(0);
+
+      // 10. --ack end-to-end: register another wait, complete via immediate evaluation, claim --ack.
+      const regAck = await runCli([
+        "pr",
+        "42",
+        "ready",
+        "--repo",
+        "acme/widget",
+        "--detach",
+        "--intent-id",
+        "seam-ack-flag",
+        "--json",
+      ]);
+      expect(regAck.status, `regAck stderr=${regAck.stderr}`).toBe(0);
+      const claimAck = await runCli([
+        "inbox",
+        "claim",
+        "--repo",
+        "acme/widget",
+        "--ack",
+        "--json",
+      ]);
+      expect(claimAck.status, `claimAck stderr=${claimAck.stderr}`).toBe(0);
+      const claimAckBody = z
+        .object({ acked: z.boolean(), claimed: z.number().int() })
+        .parse(JSON.parse(claimAck.stdout.trim()));
+      expect(claimAckBody.acked).toBe(true);
+      expect(claimAckBody.claimed).toBe(1);
+      const afterAck = await runCli(["inbox", "claim", "--repo", "acme/widget", "--json"]);
+      expect(afterAck.status).toBe(4);
+
+      // 11. Quota enforcement: 5 active waits succeed, 6th exits 3 with detached_wait_quota_exceeded.
+      for (let prNum = 100; prNum < 105; prNum += 1) {
+        const res = await runCli([
+          "pr",
+          String(prNum),
+          "ready",
+          "--repo",
+          "acme/widget",
+          "--detach",
+          "--json",
+        ]);
+        expect(res.status, `pr ${String(prNum)} stderr=${res.stderr}`).toBe(0);
+      }
+      const quotaRes = await runCli([
+        "pr",
+        "105",
+        "ready",
+        "--repo",
+        "acme/widget",
+        "--detach",
+        "--json",
+      ]);
+      expect(quotaRes.status).toBe(3);
+      expect(quotaRes.stdout).toContain("detached_wait_quota_exceeded");
+    } finally {
+      await new Promise<void>((resolveClosed) => {
+        detachedServer.close(() => resolveClosed());
+      });
+    }
+  }, 60_000);
 });
+
+function runWfgAsync(
+  bin: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolveDone, rejectDone) => {
+    const child = spawn(bin, [...args], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      rejectDone(new Error(`wfg timed out: ${args.join(" ")}`));
+    }, 15_000);
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      rejectDone(err);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolveDone({ status: code, stdout, stderr });
+    });
+  });
+}

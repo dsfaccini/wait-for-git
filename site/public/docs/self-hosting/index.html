@@ -235,6 +235,26 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
               <td>Optional global daily Official App Relay delivery budget.</td>
             </tr>
             <tr>
+              <td><code>WFG_MAX_ACTIVE_DETACHED_WAITS_PER_OWNER</code></td>
+              <td><code>5</code> (clamped <code>1..1,000</code>)</td>
+              <td>Optional per-owner active Detached Wait cap (X3).</td>
+            </tr>
+            <tr>
+              <td><code>WFG_INBOX_RETENTION_HOURS</code></td>
+              <td><code>24</code> (clamped <code>1..168</code>)</td>
+              <td>Optional Pull Inbox retention window in hours.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_WAKEUP_DELIVERIES_PER_OWNER_PER_DAY</code></td>
+              <td><code>100</code> (clamped <code>1..10,000</code>)</td>
+              <td>Optional per-owner daily Wakeup Destination delivery budget.</td>
+            </tr>
+            <tr>
+              <td><code>WFG_MAX_GLOBAL_WAKEUP_DELIVERIES_PER_DAY</code></td>
+              <td><code>10,000</code> (clamped <code>1..250,000</code>)</td>
+              <td>Optional global daily Wakeup Destination delivery budget.</td>
+            </tr>
+            <tr>
               <td><code>GITHUB_API_BASE_URL</code></td>
               <td><code>https://api.github.com</code></td>
               <td>Optional GitHub REST API base URL override.</td>
@@ -271,6 +291,10 @@ wfg setup --self-hosted --own-app --gateway-url https://api.&lt;domain&gt;</code
 pnpm --filter @wfg/gateway exec wrangler secret put GITHUB_CLIENT_SECRET
 pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code></pre>
       <p>
+        Each verified Wakeup Destination receives its own generated 64-character hex HMAC-SHA256
+        signing secret returned once upon verification (no shared Worker secret required).
+      </p>
+      <p>
         On the client side, <code>WFG_GITHUB_CLIENT_ID</code> is an optional
         <strong>CLI environment variable</strong> for <code>wfg setup</code> Device Flow (not a
         Gateway Worker secret).
@@ -286,10 +310,12 @@ pnpm --filter @wfg/gateway exec wrangler secret put RELAY_SIGNING_SECRET</code><
         <li>
           <strong>SQLite Durable Objects (<code>RepoHubDO</code> and <code>ControlPlaneDO</code>)</strong>:
           <code>RepoHubDO</code> stores a bounded 24-hour normalized event ring buffer, evaluates
-          wait predicates, coalesces Digest Windows, and pushes updates over Hibernatable
-          WebSockets; <code>ControlPlaneDO</code> manages control-plane state including Machine Key
-          records, single-use OAuth state/callback nonces, and Official App Relay targets and
-          challenges.
+          wait predicates and durable Detached Waits, maintains the transactional Pull Inbox
+          (<code>repo_hub_inbox</code>), coalesces Digest Windows, and pushes updates over
+          Hibernatable WebSockets; <code>ControlPlaneDO</code> manages control-plane state
+          including Machine Key records, single-use OAuth state/callback nonces, Official App Relay
+          targets and challenges, verified Wakeup Destinations, active Detached Wait reservations,
+          and daily delivery budgets.
         </li>
         <li>
           <strong>OpenTofu TLS, WAF, and Route Parity</strong>: Provisions Workers, Durable Objects,

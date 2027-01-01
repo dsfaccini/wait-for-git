@@ -4,6 +4,7 @@ use std::io::{BufRead, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod detached;
 pub mod eval;
 pub mod expr;
 pub mod parse;

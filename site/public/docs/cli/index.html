@@ -343,6 +343,90 @@ wfg deploy --environment production</code></pre>
         <code>wfg mux start</code>). The multiplexer shares one outbound WebSocket connection per
         repository owner to the Gateway and rotates connections with make-before-break handoff.
       </p>
+
+      <h2>Reactive Expressions and Custom Commands</h2>
+      <p>
+        Use <code>wfg expr</code>, <code>wfg pr &lt;number&gt; '&lt;expression&gt;'</code>, or
+        <code>wfg chain</code> to evaluate composable
+        <a
+          class="term"
+          href="/docs/glossary/#term-reactive-expression"
+          data-term="A composable boolean and temporal wait formula (and, or, not, then, for, within, compiled as bundle.v1) evaluated with 3-valued snapshot logic inside RepoHub across one or more pull requests."
+          ><strong>Reactive Expressions</strong></a
+        >
+        (<code>and</code>, <code>or</code>, <code>not</code>, <code>then</code>, <code>for</code>,
+        <code>within</code>) inside RepoHub, and validate them offline with
+        <code>wfg check '&lt;expression&gt;' [--pr &lt;n&gt;] [--json]</code>. Define reusable
+        <a
+          class="term"
+          href="/docs/glossary/#term-custom-command"
+          data-term="A named, optionally parameterized wfg workflow stored in personal (commands.yaml), repository (.wfg.yaml), or local override (.wfg.local.yaml) YAML files and expanded with AST-token parameter substitution rather than shell interpolation."
+          ><strong>Custom Commands</strong></a
+        >
+        in <code>~/.config/wfg/commands.yaml</code>, <code>&lt;git-root&gt;/.wfg.yaml</code>, or
+        <code>&lt;git-root&gt;/.wfg.local.yaml</code> with <code>wfg register</code>, inspect them
+        with <code>wfg commands</code>, <code>wfg describe</code>, <code>wfg expand</code>, and
+        <code>wfg validate</code>, and approve mutating repo-scoped
+        <a
+          class="term"
+          href="/docs/glossary/#term-local-action"
+          data-term="A built-in sequential then stage (label add, request-review, enqueue, or terminal wake) executed locally by the CLI via gh with per-PR headSha pinning, explicit .wfg.yaml digest trust gating, and a single-attempt intent journal."
+          ><strong>Local Actions</strong></a
+        >
+        with <code>wfg trust</code>.
+      </p>
+
+      <h2 id="detached-waits">Detached Waits, Pull Inbox, and Wakeup Destinations</h2>
+      <p>
+        Pass <code>--detach</code> on any One-Shot Wait (with optional <code>--intent-id</code>,
+        <code>--label</code>, <code>--destination</code>, and <code>--until-action</code> for
+        mutating chains) to register a durable
+        <a
+          class="term"
+          href="/docs/glossary/#term-detached-wait"
+          data-term="A durable wait condition registered via POST /v1/waits (--detach) that executes inside RepoHub across hibernation and restarts with zero open WebSocket or running CLI process, writing its terminal verdict into the Pull Inbox."
+          ><strong>Detached Wait</strong></a
+        >
+        inside RepoHub with zero open WebSocket connections:
+      </p>
+      <pre tabindex="0"><code>wfg pr 42 ready --detach --intent-id pr42-ready --json
+wfg waits list --repo owner/name --status active --json
+wfg waits cancel &lt;wait-id&gt; --repo owner/name --json
+wfg inbox list --repo owner/name --json
+wfg inbox claim --repo owner/name --consumer worker-1 --lease 60s --json
+wfg inbox ack &lt;inbox-id&gt; --repo owner/name --generation &lt;n&gt; --json
+wfg destinations add https://hooks.example.org/wakeup --label "CI wakeup" --json
+wfg destinations verify &lt;destination-id&gt; --json
+wfg destinations list --json
+wfg destinations remove &lt;destination-id&gt; --json</code></pre>
+      <ul>
+        <li>
+          <code>wfg inbox claim</code> acquires expiring fenced leases
+          (<code>leaseGeneration</code>) and exits <code>4</code> when the
+          <a
+            class="term"
+            href="/docs/glossary/#term-pull-inbox"
+            data-term="A transactional, owner- and repository-scoped verdict queue stored in RepoHub SQLite (repo_hub_inbox) where detached-wait completions are claimed under expiring fenced leases (leaseGeneration) and acknowledged idempotently."
+            ><strong>Pull Inbox</strong></a
+          >
+          is empty. Pass <code>--ack</code> to acknowledge immediately after claiming.
+        </li>
+        <li>
+          Stale or expired <code>ack</code> generations exit <code>3</code>
+          (<code>lease_generation_mismatch</code> or <code>lease_expired</code>), while duplicate
+          acks for the current generation succeed idempotently (<code>0</code>).
+        </li>
+        <li>
+          <a
+            class="term"
+            href="/docs/glossary/#term-wakeup-destination"
+            data-term="A domain-verified (/.well-known/wfg-wakeup-challenge), SSRF-guarded HTTPS endpoint receiving HMAC-SHA256-signed, metadata-only notifications when a Detached Wait completes, with retry backoff and quarantine preserving Pull Inbox delivery."
+            ><strong>Wakeup Destinations</strong></a
+          >
+          deliver HMAC-SHA256-signed, metadata-only HTTPS notifications with backoff retries and
+          quarantine without losing Pull Inbox items.
+        </li>
+      </ul>
     </main>
 
     <footer class="site-footer">
