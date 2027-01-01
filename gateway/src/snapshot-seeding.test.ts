@@ -513,7 +513,7 @@ function makeGreenGitHubFetch(options?: {
         token: "ghs_readonly_test_token_123456",
         expires_at: TOKEN_EXPIRES_ISO,
         permissions: {
-          contents: "read",
+          metadata: "read",
           checks: "read",
           pull_requests: "read",
           statuses: "read",
@@ -690,8 +690,8 @@ describe("GitHub App installation auth and snapshot seeding", () => {
             token: "ghs_secret_write_token_must_not_leak",
             expires_at: new Date(nowMs + 60 * 60_000).toISOString(),
             permissions: returnWritePermission
-              ? { contents: "write", checks: "read" }
-              : { contents: "read", checks: "read", pull_requests: "read" },
+              ? { metadata: "write", checks: "read" }
+              : { metadata: "read", checks: "read", pull_requests: "read" },
           });
         }
         return Response.json({ message: "not found" }, { status: 404 });
@@ -1160,5 +1160,344 @@ describe("GitHub App installation auth and snapshot seeding", () => {
     });
     await harness.flushWaitUntil();
     expect(counters.pullRequests).toBe(2);
+  });
+
+  it("holds premature READY on partial webhook state until GraphQL review threads are seeded", async () => {
+    const harness = createTestDoHarness({
+      env: { GITHUB_APP_ID: "123456", GITHUB_APP_PRIVATE_KEY: RSA_2048_PKCS8_PEM },
+      fetchImpl: makeGreenGitHubFetch({
+        graphqlHandler: () =>
+          Response.json({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    totalCount: 1,
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: "preexisting-thread-1",
+                        isResolved: false,
+                        comments: { nodes: [{ updatedAt: OLDER_ISO }] },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+      }),
+    });
+
+    // Partial webhook state: PR mergeable + passing check_run, zero GraphQL thread data yet.
+    expect(
+      (
+        await harness.sendWebhook(
+          "pull_request",
+          "del-partial-pr",
+          makePullRequestWebhookPayload({
+            action: "opened",
+            headSha: SHA_A,
+            updatedAt: BASE_ISO,
+            mergeable: true,
+          }),
+          BASE_TIME_MS,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await harness.sendWebhook(
+          "check_run",
+          "del-partial-check",
+          makeCheckRunWebhookPayload({
+            action: "completed",
+            id: 5001,
+            name: "ci / test",
+            headSha: SHA_A,
+            status: "completed",
+            conclusion: "success",
+            updatedAt: BASE_ISO,
+          }),
+          BASE_TIME_MS,
+        )
+      ).status,
+    ).toBe(200);
+
+    const sock = await harness.connectSocket("s-partial");
+    await harness.sendSync(sock, "w-partial", "acme/app", { kind: "pr_ready", prNumber: 42 });
+    // Before seed resolves, must hold (no premature READY verdict frame yet).
+    expect(sock.sent.length).toBe(1);
+
+    await harness.flushWaitUntil();
+    expect(sock.sent.length).toBe(2);
+    const verdict = VerdictFrameSchema.parse(JSON.parse(sock.sent[1] ?? "{}"));
+    expect(verdict.verdict.verdict).toBe("THREADS_OPEN");
+    expect(verdict.verdict.exitCode).toBe(3);
+    expect(verdict.verdict.unresolvedThreads).toBe(1);
+  });
+
+  it("preserves live webhook state on same-second timestamp ties, clears completed run pending deployments, and refuses contents read tokens", async () => {
+    // Same-second tie monotonicity in mergeRepoSnapshot
+    const liveState: RepoState = createRepoState("acme/app", {
+      repo: "acme/app",
+      capturedAt: BASE_ISO,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "UNKNOWN",
+          headSha: SHA_B,
+          labels: ["live"],
+          lastPushAt: BASE_ISO,
+          updatedAt: BASE_ISO,
+          threads: [{ id: "t-tie", isResolved: true, updatedAt: BASE_ISO }],
+          unresolvedThreads: 0,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 5001,
+          name: "ci / test",
+          headSha: SHA_B,
+          status: "completed",
+          conclusion: "failure",
+          runAttempt: 1,
+          updatedAt: BASE_ISO,
+        },
+      ],
+      statuses: [
+        {
+          context: "gate",
+          state: "failure",
+          headSha: SHA_B,
+          updatedAt: BASE_ISO,
+        },
+      ],
+      workflowRuns: [
+        {
+          id: 9001,
+          name: "CI",
+          triggerEvent: "pull_request",
+          headSha: SHA_B,
+          status: "in_progress",
+          conclusion: null,
+          createdAt: OLDER_ISO,
+          updatedAt: OLDER_ISO,
+          runAttempt: 1,
+          pendingDeployments: [{ environment: "prod", state: "waiting" }],
+        },
+      ],
+    });
+
+    const merged = mergeRepoSnapshot(liveState, {
+      repo: "acme/app",
+      capturedAt: BASE_ISO,
+      pullRequests: [
+        {
+          number: 42,
+          state: "OPEN",
+          draft: false,
+          merged: false,
+          mergeable: "MERGEABLE",
+          headSha: SHA_A,
+          labels: [],
+          updatedAt: BASE_ISO,
+          threads: [{ id: "t-tie", isResolved: false, updatedAt: BASE_ISO }],
+          unresolvedThreads: 1,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 5001,
+          name: "ci / test",
+          headSha: SHA_B,
+          status: "completed",
+          conclusion: "success",
+          runAttempt: 1,
+          updatedAt: BASE_ISO,
+        },
+      ],
+      statuses: [
+        {
+          context: "gate",
+          state: "success",
+          headSha: SHA_B,
+          updatedAt: BASE_ISO,
+        },
+      ],
+      workflowRuns: [
+        {
+          id: 9001,
+          name: "CI",
+          triggerEvent: "pull_request",
+          headSha: SHA_B,
+          status: "completed",
+          conclusion: "success",
+          createdAt: OLDER_ISO,
+          updatedAt: NEWER_ISO,
+          runAttempt: 1,
+        },
+      ],
+    });
+
+    const prAfter = dictGet(merged.pullRequests, "42");
+    expect(prAfter?.headSha).toBe(SHA_B);
+    expect(prAfter?.threads["t-tie"]?.isResolved).toBe(true);
+    expect(dictGet(merged.checkRuns, `${SHA_B}:5001`)?.conclusion).toBe("failure");
+    expect(dictGet(merged.commitStatuses, `${SHA_B}:gate`)?.state).toBe("failure");
+    // Completed workflow run snapshot clears prior pendingDeployments
+    expect(Object.keys(merged.pendingDeployments).length).toBe(0);
+    expect(dictGet(merged.workflowRuns, "9001")?.pendingDeployments.length).toBe(0);
+
+    // Token with contents: read is refused outside the read-only allowlist
+    const strictClient = createGitHubAppInstallationClient({
+      appId: "123456",
+      privateKeyPem: RSA_2048_PKCS8_PEM,
+      nowMs: () => BASE_TIME_MS,
+      fetchImpl: async () =>
+        Response.json({
+          token: "ghs_contents_read_refused_123456",
+          expires_at: TOKEN_EXPIRES_ISO,
+          permissions: { contents: "read", checks: "read" },
+        }),
+    });
+    await expect(strictClient.getRepoInstallationToken("acme/app", 101)).rejects.toThrow(
+      /outside read-only allowlist/,
+    );
+  });
+
+  it("self-heals stale installation IDs, seeds workflow runs by headSha, and fails safe on truncated check-runs", async () => {
+    let resolvedId = 0;
+    let mintAttempts = 0;
+    const healingClient = createGitHubAppInstallationClient({
+      appId: "123456",
+      privateKeyPem: RSA_2048_PKCS8_PEM,
+      nowMs: () => BASE_TIME_MS,
+      onInstallationResolved: (_repo, id) => {
+        resolvedId = id;
+      },
+      fetchImpl: async (input) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        if (url.pathname === "/app/installations/101/access_tokens") {
+          mintAttempts += 1;
+          return Response.json({ message: "not found" }, { status: 404 });
+        }
+        if (url.pathname === "/repos/acme/app/installation") {
+          return Response.json({ id: 202 });
+        }
+        if (url.pathname === "/app/installations/202/access_tokens") {
+          mintAttempts += 1;
+          return Response.json({
+            token: "ghs_healed_readonly_token_123456",
+            expires_at: TOKEN_EXPIRES_ISO,
+            permissions: { metadata: "read", actions: "read", checks: "read" },
+          });
+        }
+        return Response.json({ message: "not found" }, { status: 404 });
+      },
+    });
+    const healed = await healingClient.getRepoInstallationToken("acme/app", 101);
+    expect(healed.installationId).toBe(202);
+    expect(resolvedId).toBe(202);
+    expect(mintAttempts).toBe(2);
+
+    // Seed { kind: "run", headSha } via /actions/runs?head_sha=...
+    const runHarness = createTestDoHarness({
+      env: { GITHUB_APP_ID: "123456", GITHUB_APP_PRIVATE_KEY: RSA_2048_PKCS8_PEM },
+      fetchImpl: async (input) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        if (url.pathname === "/app/installations/101/access_tokens") {
+          return Response.json({
+            token: "ghs_readonly_test_token_123456",
+            expires_at: TOKEN_EXPIRES_ISO,
+            permissions: { metadata: "read", actions: "read", checks: "read", statuses: "read" },
+          });
+        }
+        if (url.pathname === `/repos/acme/app/commits/${SHA_A}/check-runs`) {
+          return Response.json({ total_count: 0, check_runs: [] });
+        }
+        if (url.pathname === `/repos/acme/app/commits/${SHA_A}/status`) {
+          return Response.json({ total_count: 0, statuses: [] });
+        }
+        if (url.pathname === "/repos/acme/app/actions/runs" && url.searchParams.get("head_sha") === SHA_A) {
+          return Response.json({
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 9501,
+                workflow_id: 77,
+                name: "CI",
+                event: "push",
+                head_sha: SHA_A,
+                head_branch: "main",
+                status: "completed",
+                conclusion: "success",
+                created_at: OLDER_ISO,
+                updated_at: BASE_ISO,
+                run_attempt: 1,
+                html_url: "https://github.com/acme/app/actions/runs/9501",
+              },
+            ],
+          });
+        }
+        return Response.json({ message: "not found" }, { status: 404 });
+      },
+    });
+    const runSock = await runHarness.connectSocket("s-run");
+    await runHarness.sendSync(runSock, "w-run", "acme/app", {
+      kind: "run",
+      headSha: SHA_A,
+    });
+    await runHarness.flushWaitUntil();
+    const runVerdict = VerdictFrameSchema.parse(JSON.parse(runSock.sent[1] ?? "{}"));
+    expect(runVerdict.verdict.verdict).toBe("COMPLETE");
+    expect(runVerdict.verdict.exitCode).toBe(0);
+
+    // Truncated check-runs response throws fail-safe error
+    const truncClient = createGitHubAppInstallationClient({
+      appId: "123456",
+      privateKeyPem: RSA_2048_PKCS8_PEM,
+      nowMs: () => BASE_TIME_MS,
+      fetchImpl: makeGreenGitHubFetch(),
+    });
+    const truncFetcher = createGitHubSnapshotFetcher({
+      installationClient: truncClient,
+      maxPages: 1,
+      nowMs: () => BASE_TIME_MS,
+      fetchImpl: async (input) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        if (url.pathname === `/repos/acme/app/commits/${SHA_A}/check-runs`) {
+          return Response.json(
+            {
+              total_count: 250,
+              check_runs: [
+                {
+                  id: 1,
+                  name: "job-1",
+                  head_sha: SHA_A,
+                  status: "completed",
+                  conclusion: "success",
+                  completed_at: BASE_ISO,
+                },
+              ],
+            },
+            { headers: { Link: '<https://api.github.com/next>; rel="next"' } },
+          );
+        }
+        return Response.json({ message: "not found" }, { status: 404 });
+      },
+    });
+    await expect(
+      truncFetcher.fetchSnapshot("acme/app", { headShas: [SHA_A] }),
+    ).rejects.toThrow(/truncated at page limit/);
   });
 });

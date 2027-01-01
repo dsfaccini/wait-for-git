@@ -1921,6 +1921,35 @@ function mergePrNumberList(
   return [...existing, prNumber];
 }
 
+function enrichExistingCheckRunMetadata(
+  existing: CheckRunRecord,
+  check: CheckRunSnapshot,
+  prNumber: number | undefined,
+): CheckRunRecord | null {
+  const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
+  const nextWorkflowRunId = existing.workflowRunId ?? check.workflowRunId;
+  const nextCheckSuiteId = existing.checkSuiteId ?? check.checkSuiteId;
+  const nextAppSlug = existing.appSlug ?? check.appSlug;
+  const nextUrl = existing.url ?? check.url;
+  if (
+    nextPrNumbers === existing.prNumbers &&
+    nextWorkflowRunId === existing.workflowRunId &&
+    nextCheckSuiteId === existing.checkSuiteId &&
+    nextAppSlug === existing.appSlug &&
+    nextUrl === existing.url
+  ) {
+    return null;
+  }
+  return {
+    ...existing,
+    ...(nextWorkflowRunId !== undefined ? { workflowRunId: nextWorkflowRunId } : {}),
+    ...(nextCheckSuiteId !== undefined ? { checkSuiteId: nextCheckSuiteId } : {}),
+    ...(nextAppSlug !== undefined ? { appSlug: nextAppSlug } : {}),
+    ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+    prNumbers: nextPrNumbers,
+  };
+}
+
 function mergeCheckRunSnapshot(
   checkRuns: Readonly<Record<string, CheckRunRecord>>,
   check: CheckRunSnapshot,
@@ -1932,24 +1961,23 @@ function mergeCheckRunSnapshot(
 
   if (existing !== undefined) {
     if (incomingAttempt < existing.runAttempt) {
-      const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
-      return nextPrNumbers === existing.prNumbers
-        ? checkRuns
-        : dictSet(checkRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES);
+      const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+      return enriched === null ? checkRuns : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
     }
     if (incomingAttempt === existing.runAttempt) {
       if (existing.status === "completed" && check.status !== "completed") {
-        const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
-        return nextPrNumbers === existing.prNumbers
+        const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+        return enriched === null
           ? checkRuns
-          : dictSet(checkRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES);
+          : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
       }
       const upgradingToCompleted = existing.status !== "completed" && check.status === "completed";
-      if (!upgradingToCompleted && compareIsoTimestamps(check.updatedAt, existing.updatedAt) < 0) {
-        const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
-        return nextPrNumbers === existing.prNumbers
+      const cmp = compareIsoTimestamps(check.updatedAt, existing.updatedAt);
+      if ((!upgradingToCompleted && cmp <= 0) || (upgradingToCompleted && cmp < 0)) {
+        const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+        return enriched === null
           ? checkRuns
-          : dictSet(checkRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES);
+          : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
       }
     }
   }
@@ -1990,10 +2018,22 @@ function mergeCheckRunSnapshot(
 
 function mergePendingDeploymentRecord(
   pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>,
+  deployments: Readonly<Record<string, DeploymentRecord>>,
   incoming: PendingDeploymentRecord,
 ): Readonly<Record<string, PendingDeploymentRecord>> {
+  if (
+    hasNewerNonWaitingDeployment(
+      deployments,
+      incoming.environment,
+      incoming.deploymentId,
+      incoming.headSha,
+      incoming.updatedAt,
+    )
+  ) {
+    return pendingDeployments;
+  }
   const existing = dictGet(pendingDeployments, incoming.key);
-  if (existing !== undefined && compareIsoTimestamps(incoming.updatedAt, existing.updatedAt) < 0) {
+  if (existing !== undefined && compareIsoTimestamps(incoming.updatedAt, existing.updatedAt) <= 0) {
     return pendingDeployments;
   }
   const merged: PendingDeploymentRecord = {
@@ -2011,6 +2051,7 @@ function mergePendingDeploymentRecord(
 function mergePendingDeploymentList(
   existing: readonly PendingDeploymentRecord[],
   incoming: readonly PendingDeploymentRecord[],
+  deployments: Readonly<Record<string, DeploymentRecord>>,
 ): readonly PendingDeploymentRecord[] {
   if (incoming.length === 0) {
     return existing;
@@ -2020,8 +2061,19 @@ function mergePendingDeploymentList(
     map = dictSet(map, item.key, item, DEFAULT_MAX_NESTED_ENTITIES);
   }
   for (const item of incoming) {
+    if (
+      hasNewerNonWaitingDeployment(
+        deployments,
+        item.environment,
+        item.deploymentId,
+        item.headSha,
+        item.updatedAt,
+      )
+    ) {
+      continue;
+    }
     const prev = dictGet(map, item.key);
-    if (prev === undefined || compareIsoTimestamps(item.updatedAt, prev.updatedAt) >= 0) {
+    if (prev === undefined || compareIsoTimestamps(item.updatedAt, prev.updatedAt) > 0) {
       map = dictSet(
         map,
         item.key,
@@ -2036,6 +2088,7 @@ function mergePendingDeploymentList(
 function mergeWorkflowRunSnapshot(
   workflowRuns: Readonly<Record<string, WorkflowRunRecord>>,
   pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>,
+  deployments: Readonly<Record<string, DeploymentRecord>>,
   run: WorkflowRunSnapshot,
   prNumber?: number,
 ): {
@@ -2068,7 +2121,8 @@ function mergeWorkflowRunSnapshot(
         };
       }
       const upgradingToCompleted = existing.status !== "completed" && run.status === "completed";
-      if (!upgradingToCompleted && compareIsoTimestamps(run.updatedAt, existing.updatedAt) < 0) {
+      const cmp = compareIsoTimestamps(run.updatedAt, existing.updatedAt);
+      if ((!upgradingToCompleted && cmp <= 0) || (upgradingToCompleted && cmp < 0)) {
         const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
         return {
           workflowRuns:
@@ -2081,34 +2135,63 @@ function mergeWorkflowRunSnapshot(
     }
   }
 
-  const incomingPending: PendingDeploymentRecord[] = (run.pendingDeployments ?? []).map((entry) => {
-    const pdKey = makePendingKey({
-      environment: entry.environment,
-      ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
-      headSha: run.headSha,
-      workflowRunId: run.id,
-    });
-    return {
-      key: pdKey,
-      environment: entry.environment,
-      state: entry.state ?? "waiting",
-      ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
-      headSha: run.headSha,
-      workflowRunId: run.id,
-      updatedAt: run.updatedAt,
-      seq: 0,
-      ...(entry.url !== undefined ? { url: entry.url } : {}),
-    };
-  });
+  const incomingPending: PendingDeploymentRecord[] = (run.pendingDeployments ?? [])
+    .map((entry) => {
+      const pdKey = makePendingKey({
+        environment: entry.environment,
+        ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+        headSha: run.headSha,
+        workflowRunId: run.id,
+      });
+      return {
+        key: pdKey,
+        environment: entry.environment,
+        state: entry.state ?? "waiting",
+        ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+        headSha: run.headSha,
+        workflowRunId: run.id,
+        updatedAt: run.updatedAt,
+        seq: 0,
+        ...(entry.url !== undefined ? { url: entry.url } : {}),
+      };
+    })
+    .filter(
+      (entry) =>
+        !hasNewerNonWaitingDeployment(
+          deployments,
+          entry.environment,
+          entry.deploymentId,
+          entry.headSha,
+          entry.updatedAt,
+        ),
+    );
 
+  const shouldClearOnComplete = run.status === "completed" && incomingPending.length === 0;
   let nextPendingDeployments = pendingDeployments;
-  for (const entry of incomingPending) {
-    nextPendingDeployments = mergePendingDeploymentRecord(nextPendingDeployments, entry);
+  let mergedRunPending: readonly PendingDeploymentRecord[];
+  if (shouldClearOnComplete) {
+    const filtered: Record<string, PendingDeploymentRecord> = {};
+    for (const [pdKey, pdVal] of Object.entries(pendingDeployments)) {
+      if (pdVal.workflowRunId !== run.id) {
+        setMutableKey(filtered, pdKey, pdVal);
+      }
+    }
+    nextPendingDeployments = trimMutableRecord(filtered, DEFAULT_MAX_ENTITIES);
+    mergedRunPending = [];
+  } else {
+    for (const entry of incomingPending) {
+      nextPendingDeployments = mergePendingDeploymentRecord(
+        nextPendingDeployments,
+        deployments,
+        entry,
+      );
+    }
+    mergedRunPending = mergePendingDeploymentList(
+      existing?.pendingDeployments ?? [],
+      incomingPending,
+      deployments,
+    );
   }
-  const mergedRunPending = mergePendingDeploymentList(
-    existing?.pendingDeployments ?? [],
-    incomingPending,
-  );
 
   const createdAt =
     existing !== undefined && compareIsoTimestamps(existing.createdAt, run.createdAt) < 0
@@ -2160,7 +2243,7 @@ function mergeCommitStatusSnapshot(
     if (cmp < 0) {
       return commitStatuses;
     }
-    if (cmp === 0 && existing.state !== "pending" && st.state === "pending") {
+    if (cmp === 0 && !(existing.state === "pending" && st.state !== "pending")) {
       return commitStatuses;
     }
   }
@@ -2201,7 +2284,7 @@ function mergeCommentSnapshots(
         getCommentActivityTimestamp(comment),
         getCommentActivityTimestamp(existing),
       );
-      if (cmp < 0) {
+      if (cmp <= 0) {
         continue;
       }
     }
@@ -2247,24 +2330,10 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
   let releases = prevState.releases;
   let advisories = prevState.advisories;
 
-  for (const check of parsed.checkRuns ?? []) {
-    checkRuns = mergeCheckRunSnapshot(checkRuns, check);
-  }
-
-  for (const run of parsed.workflowRuns ?? []) {
-    const mergedRun = mergeWorkflowRunSnapshot(workflowRuns, pendingDeployments, run);
-    workflowRuns = mergedRun.workflowRuns;
-    pendingDeployments = mergedRun.pendingDeployments;
-  }
-
-  for (const st of parsed.statuses ?? []) {
-    commitStatuses = mergeCommitStatusSnapshot(commitStatuses, st);
-  }
-
   for (const dep of parsed.deployments ?? []) {
     const key = `${dep.environment.toLowerCase()}:${dep.id}`;
     const existing = dictGet(deployments, key);
-    if (existing !== undefined && compareIsoTimestamps(dep.updatedAt, existing.updatedAt) < 0) {
+    if (existing !== undefined && compareIsoTimestamps(dep.updatedAt, existing.updatedAt) <= 0) {
       continue;
     }
     const protectionResolvedAt = existing?.protectionResolvedAt;
@@ -2304,14 +2373,32 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
     );
   }
 
+  for (const check of parsed.checkRuns ?? []) {
+    checkRuns = mergeCheckRunSnapshot(checkRuns, check);
+  }
+
+  for (const run of parsed.workflowRuns ?? []) {
+    const mergedRun = mergeWorkflowRunSnapshot(workflowRuns, pendingDeployments, deployments, run);
+    workflowRuns = mergedRun.workflowRuns;
+    pendingDeployments = mergedRun.pendingDeployments;
+  }
+
+  for (const st of parsed.statuses ?? []) {
+    commitStatuses = mergeCommitStatusSnapshot(commitStatuses, st);
+  }
+
   for (const pd of parsed.pendingDeployments ?? []) {
-    pendingDeployments = mergePendingDeploymentRecord(pendingDeployments, toPendingRecord(pd, 0));
+    pendingDeployments = mergePendingDeploymentRecord(
+      pendingDeployments,
+      deployments,
+      toPendingRecord(pd, 0),
+    );
   }
 
   for (const rel of parsed.releases ?? []) {
     const key = String(rel.id);
     const existing = dictGet(releases, key);
-    if (existing !== undefined && compareIsoTimestamps(rel.updatedAt, existing.updatedAt) < 0) {
+    if (existing !== undefined && compareIsoTimestamps(rel.updatedAt, existing.updatedAt) <= 0) {
       continue;
     }
     releases = dictSet(
@@ -2342,7 +2429,7 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
 
   for (const adv of parsed.advisories ?? []) {
     const existing = dictGet(advisories, adv.ghsaId);
-    if (existing !== undefined && compareIsoTimestamps(adv.updatedAt, existing.updatedAt) < 0) {
+    if (existing !== undefined && compareIsoTimestamps(adv.updatedAt, existing.updatedAt) <= 0) {
       continue;
     }
     advisories = dictSet(
@@ -2377,9 +2464,19 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
     if (
       existing !== undefined &&
       !isExistingPlaceholder &&
-      compareIsoTimestamps(issue.updatedAt, existing.updatedAt) < 0
+      compareIsoTimestamps(issue.updatedAt, existing.updatedAt) <= 0
     ) {
-      issues = dictSet(issues, key, { ...existing, comments: mergedComments }, DEFAULT_MAX_ENTITIES);
+      const nextUrl = existing.url ?? issue.url;
+      issues = dictSet(
+        issues,
+        key,
+        {
+          ...existing,
+          ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+          comments: mergedComments,
+        },
+        DEFAULT_MAX_ENTITIES,
+      );
       continue;
     }
     issues = dictSet(
@@ -2422,7 +2519,13 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
     }
 
     for (const run of pr.workflowRuns ?? []) {
-      const mergedRun = mergeWorkflowRunSnapshot(workflowRuns, pendingDeployments, run, pr.number);
+      const mergedRun = mergeWorkflowRunSnapshot(
+        workflowRuns,
+        pendingDeployments,
+        deployments,
+        run,
+        pr.number,
+      );
       workflowRuns = mergedRun.workflowRuns;
       pendingDeployments = mergedRun.pendingDeployments;
     }
@@ -2434,6 +2537,7 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
     for (const pd of pr.pendingDeployments ?? []) {
       pendingDeployments = mergePendingDeploymentRecord(
         pendingDeployments,
+        deployments,
         toPendingRecord(
           {
             ...pd,
@@ -2453,7 +2557,7 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
         if (cmp < 0) {
           continue;
         }
-        if (cmp === 0 && reviewTieRank(rev.state) < reviewTieRank(existingRev.state)) {
+        if (cmp === 0 && reviewTieRank(rev.state) <= reviewTieRank(existingRev.state)) {
           continue;
         }
       }
@@ -2484,7 +2588,7 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
       const existingThread = dictGet(mergedThreads, thread.id);
       if (
         existingThread !== undefined &&
-        compareIsoTimestamps(thread.updatedAt, existingThread.updatedAt) < 0
+        compareIsoTimestamps(thread.updatedAt, existingThread.updatedAt) <= 0
       ) {
         continue;
       }
@@ -2510,11 +2614,12 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
           ? existing.lastPushAt
           : existing.updatedAt
         : undefined;
-    const incomingOlderThanExisting =
-      existing !== undefined &&
-      !isExistingPlaceholder &&
-      existingEffectiveUpdatedAt !== undefined &&
-      compareIsoTimestamps(pr.updatedAt, existingEffectiveUpdatedAt) < 0;
+    const prTimeCmp =
+      existing !== undefined && !isExistingPlaceholder && existingEffectiveUpdatedAt !== undefined
+        ? compareIsoTimestamps(pr.updatedAt, existingEffectiveUpdatedAt)
+        : 1;
+    const incomingOlderThanExisting = prTimeCmp < 0;
+    const incomingSameSecond = prTimeCmp === 0;
 
     const enumeratedUnresolved = Object.values(mergedThreads).filter(
       (thread) => !thread.isResolved,
@@ -2540,19 +2645,45 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
       ? existing?.unresolvedThreadsCount !== undefined
         ? existingExcess
         : snapshotExcess
-      : pr.unresolvedThreads !== undefined
-        ? snapshotExcess
-        : existingExcess;
+      : incomingSameSecond
+        ? pr.unresolvedThreads !== undefined
+          ? existing?.unresolvedThreadsCount !== undefined
+            ? Math.max(existingExcess, snapshotExcess)
+            : snapshotExcess
+          : existingExcess
+        : pr.unresolvedThreads !== undefined
+          ? snapshotExcess
+          : existingExcess;
     const unresolvedThreadsCount = hasUnresolvedCount
       ? enumeratedUnresolved + effectiveExcess
       : undefined;
 
-    if (incomingOlderThanExisting && existing !== undefined) {
+    if ((incomingOlderThanExisting || incomingSameSecond) && existing !== undefined) {
+      const sameHead = pr.headSha === existing.headSha;
+      const tieMerged = incomingSameSecond && sameHead && (existing.merged || pr.merged);
+      const tieState: PullRequestState = tieMerged ? "MERGED" : existing.state;
+      const tieMergeable: MergeableState =
+        incomingSameSecond && sameHead && existing.mergeable === "UNKNOWN" && pr.mergeable !== "UNKNOWN"
+          ? pr.mergeable
+          : existing.mergeable;
+      const tieMergeableState =
+        incomingSameSecond && sameHead
+          ? (existing.mergeableState ?? pr.mergeableState)
+          : existing.mergeableState;
+      const tieBaseRef = existing.baseRef ?? pr.baseRef;
+      const tieUrl = existing.url ?? pr.url;
+
       pullRequests = dictSet(
         pullRequests,
         prKey,
         {
           ...existing,
+          state: tieState,
+          merged: tieMerged || existing.merged,
+          mergeable: tieMergeable,
+          ...(tieMergeableState !== undefined ? { mergeableState: tieMergeableState } : {}),
+          ...(tieBaseRef !== undefined ? { baseRef: tieBaseRef } : {}),
+          ...(tieUrl !== undefined ? { url: tieUrl } : {}),
           ...(unresolvedThreadsCount !== undefined ? { unresolvedThreadsCount } : {}),
           reviews: mergedReviews,
           threads: mergedThreads,
@@ -2576,12 +2707,9 @@ export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot):
         ? existing.mergeable
         : pr.mergeable;
     const lastPushAt =
-      existing !== undefined && !isExistingPlaceholder && existing.lastPushAt !== undefined
-        ? pr.lastPushAt === undefined ||
-          compareIsoTimestamps(existing.lastPushAt, pr.lastPushAt) > 0
-          ? existing.lastPushAt
-          : pr.lastPushAt
-        : pr.lastPushAt;
+      existing === undefined || isExistingPlaceholder || headChanged
+        ? (pr.lastPushAt ?? pr.updatedAt)
+        : (existing.lastPushAt ?? pr.lastPushAt);
     const mergeQueueRemovalReason = isMerged
       ? undefined
       : (pr.mergeQueueRemovalReason ??

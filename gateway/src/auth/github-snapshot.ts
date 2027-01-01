@@ -166,6 +166,11 @@ const GitHubWorkflowRunResponseSchema = z.object({
   html_url: z.string().nullable().optional(),
 });
 
+const GitHubWorkflowRunsListResponseSchema = z.object({
+  total_count: z.number().int().nonnegative().optional(),
+  workflow_runs: z.array(GitHubWorkflowRunResponseSchema),
+});
+
 const GitHubIssueResponseSchema = z.object({
   number: z.number().int().positive(),
   state: z.string().min(1),
@@ -271,6 +276,28 @@ function dedupePositiveInts(values: readonly number[] | undefined): readonly num
   return out;
 }
 
+const UNSAFE_REF_CHAR_REGEX = /[\u0000-\u001f\u007f\s\\?#]/;
+const MAX_REF_LENGTH = 256;
+
+function isSafeGitRef(value: string): boolean {
+  if (
+    value.length === 0 ||
+    value.length > MAX_REF_LENGTH ||
+    value === "." ||
+    value === ".." ||
+    UNSAFE_REF_CHAR_REGEX.test(value)
+  ) {
+    return false;
+  }
+  const segments = value.split("/");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
 function dedupeStrings(values: readonly string[] | undefined): readonly string[] {
   if (values === undefined || values.length === 0) {
     return [];
@@ -279,7 +306,7 @@ function dedupeStrings(values: readonly string[] | undefined): readonly string[]
   const out: string[] = [];
   for (const raw of values) {
     const val = raw.trim();
-    if (val.length > 0 && !seen.has(val)) {
+    if (isSafeGitRef(val) && !seen.has(val)) {
       seen.add(val);
       out.push(val);
       if (out.length >= MAX_SNAPSHOT_BATCH_ENTITIES) {
@@ -525,6 +552,78 @@ export function createGitHubSnapshotFetcher(
           ...(htmlUrl !== undefined ? { url: htmlUrl } : {}),
         });
       }
+      if (page === maxPages) {
+        if (
+          res.hasNextLink ||
+          (parsed.data.total_count !== undefined && parsed.data.total_count > out.length)
+        ) {
+          throw new Error("GitHub check-runs response truncated at page limit");
+        }
+        break;
+      }
+      if (!res.hasNextLink) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  function mapWorkflowRunSnapshot(
+    run: z.infer<typeof GitHubWorkflowRunResponseSchema>,
+    capturedAt: string,
+  ): WorkflowRunSnapshot {
+    const htmlUrl = safeUrl(run.html_url);
+    const runStartedAt = normalizeIsoTimestamp(run.run_started_at);
+    const workflowId = run.workflow_id ?? undefined;
+    const branch = run.head_branch ?? undefined;
+    return {
+      id: run.id,
+      ...(workflowId !== undefined ? { workflowId } : {}),
+      name: run.name ?? `workflow-${String(run.id)}`,
+      triggerEvent: run.event ?? "workflow_dispatch",
+      headSha: run.head_sha,
+      ...(branch !== undefined ? { branch } : {}),
+      status: normalizeCheckStatus(run.status ?? "pending"),
+      conclusion: run.conclusion ?? null,
+      createdAt: requiredIsoTimestamp(run.created_at, capturedAt),
+      updatedAt: requiredIsoTimestamp(run.updated_at, capturedAt),
+      ...(runStartedAt !== undefined ? { runStartedAt } : {}),
+      runAttempt: run.run_attempt ?? 1,
+      ...(htmlUrl !== undefined ? { url: htmlUrl } : {}),
+    };
+  }
+
+  async function fetchWorkflowRunsForSha(
+    owner: string,
+    repoName: string,
+    headSha: string,
+    token: string,
+    capturedAt: string,
+  ): Promise<WorkflowRunSnapshot[]> {
+    const out: WorkflowRunSnapshot[] = [];
+    const encodedSha = encodeURIComponent(headSha);
+    for (let page = 1; page <= maxPages; page += 1) {
+      const url = `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs?head_sha=${encodedSha}&per_page=${String(PER_PAGE)}&page=${String(page)}`;
+      const res = await requestJson(url, token, { method: "GET", allowNotFound: true });
+      if (res.notFound) {
+        break;
+      }
+      const parsed = GitHubWorkflowRunsListResponseSchema.safeParse(res.data);
+      if (!parsed.success) {
+        throw new Error("GitHub workflow runs response failed validation");
+      }
+      for (const item of parsed.data.workflow_runs) {
+        out.push(mapWorkflowRunSnapshot(item, capturedAt));
+      }
+      if (page === maxPages) {
+        if (
+          res.hasNextLink ||
+          (parsed.data.total_count !== undefined && parsed.data.total_count > out.length)
+        ) {
+          throw new Error("GitHub workflow runs response truncated at page limit");
+        }
+        break;
+      }
       if (!res.hasNextLink) {
         break;
       }
@@ -561,6 +660,15 @@ export function createGitHubSnapshotFetcher(
           ...(targetUrl !== undefined ? { targetUrl } : {}),
           updatedAt,
         });
+      }
+      if (page === maxPages) {
+        if (
+          res.hasNextLink ||
+          (parsed.data.total_count !== undefined && parsed.data.total_count > out.length)
+        ) {
+          throw new Error("GitHub commit status response truncated at page limit");
+        }
+        break;
       }
       if (!res.hasNextLink) {
         break;
@@ -732,6 +840,13 @@ export function createGitHubSnapshotFetcher(
       const htmlUrl = safeUrl(pr.html_url);
 
       const prCheckRuns = await fetchCheckRunsForSha(owner, repoName, headSha, token, capturedAt);
+      const prWorkflowRuns = await fetchWorkflowRunsForSha(
+        owner,
+        repoName,
+        headSha,
+        token,
+        capturedAt,
+      );
       const prStatuses = await fetchCommitStatusesForSha(
         owner,
         repoName,
@@ -770,6 +885,7 @@ export function createGitHubSnapshotFetcher(
         reviews: prReviews,
         ...(threadResult !== null ? { threads: threadResult.threads } : {}),
         checkRuns: prCheckRuns,
+        ...(prWorkflowRuns.length > 0 ? { workflowRuns: prWorkflowRuns } : {}),
         statuses: prStatuses,
       });
     }
@@ -779,6 +895,13 @@ export function createGitHubSnapshotFetcher(
         continue;
       }
       const shaCheckRuns = await fetchCheckRunsForSha(owner, repoName, headSha, token, capturedAt);
+      const shaWorkflowRuns = await fetchWorkflowRunsForSha(
+        owner,
+        repoName,
+        headSha,
+        token,
+        capturedAt,
+      );
       const shaStatuses = await fetchCommitStatusesForSha(
         owner,
         repoName,
@@ -788,6 +911,7 @@ export function createGitHubSnapshotFetcher(
       );
       fetchedShas.add(headSha);
       checkRuns.push(...shaCheckRuns);
+      workflowRuns.push(...shaWorkflowRuns);
       statuses.push(...shaStatuses);
     }
 
@@ -802,25 +926,7 @@ export function createGitHubSnapshotFetcher(
         throw new Error("GitHub workflow run response failed validation");
       }
       const run = parsedRun.data;
-      const htmlUrl = safeUrl(run.html_url);
-      const runStartedAt = normalizeIsoTimestamp(run.run_started_at);
-      const workflowId = run.workflow_id ?? undefined;
-      const branch = run.head_branch ?? undefined;
-      workflowRuns.push({
-        id: run.id,
-        ...(workflowId !== undefined ? { workflowId } : {}),
-        name: run.name ?? `workflow-${String(run.id)}`,
-        triggerEvent: run.event ?? "workflow_dispatch",
-        headSha: run.head_sha,
-        ...(branch !== undefined ? { branch } : {}),
-        status: normalizeCheckStatus(run.status ?? "pending"),
-        conclusion: run.conclusion ?? null,
-        createdAt: requiredIsoTimestamp(run.created_at, capturedAt),
-        updatedAt: requiredIsoTimestamp(run.updated_at, capturedAt),
-        ...(runStartedAt !== undefined ? { runStartedAt } : {}),
-        runAttempt: run.run_attempt ?? 1,
-        ...(htmlUrl !== undefined ? { url: htmlUrl } : {}),
-      });
+      workflowRuns.push(mapWorkflowRunSnapshot(run, capturedAt));
       if (!fetchedShas.has(run.head_sha)) {
         const runChecks = await fetchCheckRunsForSha(
           owner,

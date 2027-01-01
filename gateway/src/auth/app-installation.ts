@@ -6,6 +6,7 @@ import {
   MAX_GITHUB_REST_TIMEOUT_MS,
 } from "./github-rest.js";
 import { bytesToBase64Url, normalizeRepoSlug, utf8ToBytes } from "./machine-keys.js";
+import { SOVEREIGN_APP_PERMISSIONS } from "./manifest.js";
 
 export const DEFAULT_MIN_APP_RSA_MODULUS_BITS = 2048;
 export const APP_JWT_BACKDATE_SEC = 60;
@@ -55,6 +56,7 @@ export interface GitHubAppInstallationClientOptions {
   readonly timeoutMs?: number;
   readonly nowMs?: () => number;
   readonly minRsaModulusBits?: number;
+  readonly onInstallationResolved?: (repo: string, installationId: number) => void;
 }
 
 export interface GitHubAppInstallationClient {
@@ -284,18 +286,19 @@ export function parseRsaPrivateKeyPem(
       throw new Error("Unsupported PKCS#8 private key version");
     }
     const algId = readDerTlv(der, version.nextOffset);
-    if (algId.tag !== 0x30) {
+    if (algId.tag !== 0x30 || algId.nextOffset > outer.valueEnd) {
       throw new Error("Invalid PKCS#8 algorithm identifier");
     }
-    const oid = readDerTlv(der, algId.valueStart);
+    const algIdSlice = der.subarray(algId.valueStart, algId.valueEnd);
+    const oid = readDerTlv(algIdSlice, 0);
     if (
       oid.tag !== 0x06 ||
-      !bytesEqual(der.subarray(oid.valueStart, oid.valueEnd), RSA_ENCRYPTION_OID_BYTES)
+      !bytesEqual(algIdSlice.subarray(oid.valueStart, oid.valueEnd), RSA_ENCRYPTION_OID_BYTES)
     ) {
       throw new Error("Unsupported PKCS#8 private key algorithm (expected rsaEncryption)");
     }
     const privateKeyOctets = readDerTlv(der, algId.nextOffset);
-    if (privateKeyOctets.tag !== 0x04) {
+    if (privateKeyOctets.tag !== 0x04 || privateKeyOctets.nextOffset > outer.valueEnd) {
       throw new Error("Invalid PKCS#8 private key octet string");
     }
     const innerPkcs1 = der.subarray(privateKeyOctets.valueStart, privateKeyOctets.valueEnd);
@@ -472,6 +475,16 @@ export function createGitHubAppInstallationClient(
   const fetchFn = options.fetchImpl ?? fetch;
   const nowMsFn = options.nowMs ?? (() => Date.now());
   const privateKeyPem = options.privateKeyPem;
+  const onInstallationResolved = options.onInstallationResolved;
+
+  class InstallationTokenHttpError extends Error {
+    public readonly status: number;
+
+    public constructor(status: number) {
+      super(`GitHub App installation token mint failed with status ${String(status)}`);
+      this.status = status;
+    }
+  }
 
   let signingKeyPromise: Promise<CryptoKey> | null = null;
   const installationIdCache = new Map<string, number>();
@@ -544,6 +557,7 @@ export function createGitHubAppInstallationClient(
         throw new Error("GitHub App installation response failed validation");
       }
       lruSet(installationIdCache, repoKey, parsed.data.id, MAX_INSTALLATION_TOKEN_CACHE_ENTRIES);
+      onInstallationResolved?.(repoKey, parsed.data.id);
       return parsed.data.id;
     })().finally(() => {
       if (installationIdInFlight.get(repoKey) === promise) {
@@ -583,9 +597,7 @@ export function createGitHubAppInstallationClient(
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      throw new Error(
-        `GitHub App installation token mint failed with status ${String(response.status)}`,
-      );
+      throw new InstallationTokenHttpError(response.status);
     }
     const text = await readBoundedResponseText(response, MAX_INSTALLATION_AUTH_RESPONSE_BYTES);
     if (text === null) {
@@ -612,6 +624,11 @@ export function createGitHubAppInstallationClient(
       if (level !== "read") {
         throw new Error(
           `GitHub App installation token refused: permission ${permission} has non-read level ${level}`,
+        );
+      }
+      if (!Object.hasOwn(SOVEREIGN_APP_PERMISSIONS, permission)) {
+        throw new Error(
+          `GitHub App installation token refused: permission ${permission} is outside read-only allowlist`,
         );
       }
     }
@@ -666,8 +683,8 @@ export function createGitHubAppInstallationClient(
     }
 
     const promise = (async (): Promise<RepoInstallationToken> => {
-      const usedCachedInstallationId =
-        installationId === undefined && installationIdCache.has(repoKey);
+      const cachedOrHinted =
+        installationId !== undefined || installationIdCache.has(repoKey);
       const resolvedInstallationId =
         installationId ??
         lruGet(installationIdCache, repoKey) ??
@@ -683,8 +700,17 @@ export function createGitHubAppInstallationClient(
       try {
         return await mintRepoInstallationToken(repoKey, repoName, resolvedInstallationId);
       } catch (err: unknown) {
-        if (usedCachedInstallationId) {
+        if (
+          cachedOrHinted &&
+          err instanceof InstallationTokenHttpError &&
+          (err.status === 404 || err.status === 422)
+        ) {
           installationIdCache.delete(repoKey);
+          tokenCache.delete(cacheKey);
+          const freshInstallationId = await resolveRepoInstallationId(repoKey);
+          if (freshInstallationId !== resolvedInstallationId) {
+            return mintRepoInstallationToken(repoKey, repoName, freshInstallationId);
+          }
         }
         throw err;
       }

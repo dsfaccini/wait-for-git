@@ -2,6 +2,7 @@ import {
   PredicateEvaluationSchema,
   WaitTargetSchema,
   WfgEventSchema,
+  type Verdict,
   type WaitTarget,
 } from "@wfg/protocol";
 import { z } from "zod";
@@ -38,6 +39,7 @@ import {
   createRepoState,
   dictGet,
   evaluatePredicate,
+  matchGlob,
   mergeRepoSnapshot,
   parseRepoState,
   type RecordedEventEntry,
@@ -131,8 +133,13 @@ const DEFAULT_GITHUB_CLIENT_ID = "Iv23ligue05Cj4yzMH3I";
 const REVOKED_KEY_RETENTION_MS = 48 * 3600 * 1000;
 const MAX_SEEDED_REPO_INSTALLATIONS = 200;
 const MAX_SEED_CACHE_ENTRIES = 256;
+const MAX_CONCURRENT_SEEDS_PER_HUB = 6;
 const SEED_CACHE_TTL_MS = 15_000;
 const OWNER_SEGMENT_REGEX = /^[a-z0-9_.-]+$/;
+
+function isPositiveMatchVerdict(verdict: Verdict): boolean {
+  return verdict === "READY" || verdict === "GREEN" || verdict === "COMPLETE";
+}
 
 function dedupeSortedNumbers(values: readonly number[]): number[] {
   return Array.from(new Set(values)).sort((a, b) => a - b);
@@ -262,8 +269,7 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
       }
       if (target.headSha !== undefined) {
         const hasRun = Object.values(state.workflowRuns).some((r) => r.headSha === target.headSha);
-        const hasCheck = Object.values(state.checkRuns).some((c) => c.headSha === target.headSha);
-        if (!hasRun && !hasCheck) {
+        if (!hasRun) {
           return true;
         }
       }
@@ -272,7 +278,7 @@ export function needsSnapshotSeeding(state: RepoState, target: WaitTarget): bool
     case "status": {
       const sha = target.headSha ?? target.ref;
       return !Object.values(state.commitStatuses).some(
-        (st) => st.headSha === sha && st.context === target.context,
+        (st) => st.headSha === sha && matchGlob(target.context, st.context),
       );
     }
     case "issue": {
@@ -589,7 +595,22 @@ export class RepoHubDO implements DurableObject {
         },
         evaluateWaitTarget: (repo, target, nowMs) => {
           const state = this.getOrCreateState(repo);
-          return evaluatePredicate(state, target, nowMs);
+          const evaluation = evaluatePredicate(state, target, nowMs);
+          if (
+            evaluation.status === "terminal" &&
+            isPositiveMatchVerdict(evaluation.output.verdict) &&
+            this.getSnapshotFetcher() !== null &&
+            needsSnapshotSeeding(state, target) &&
+            !this.hasFreshSeed(repo.toLowerCase(), target, nowMs)
+          ) {
+            return {
+              status: "pending",
+              reason: "AWAITING_SNAPSHOT_SEED",
+              pendingChecks: [],
+              failingChecks: [],
+            };
+          }
+          return evaluation;
         },
       },
     );
@@ -625,6 +646,9 @@ export class RepoHubDO implements DurableObject {
         allowLoopbackHttp,
         ...(this.fetchImpl !== undefined ? { fetchImpl: this.fetchImpl } : {}),
         nowMs: this.nowMs,
+        onInstallationResolved: (resolvedRepo, resolvedId) => {
+          this.persistInstallation(resolvedRepo, resolvedId);
+        },
       });
       this.cachedSnapshotFetcher = createGitHubSnapshotFetcher({
         installationClient,
@@ -637,6 +661,16 @@ export class RepoHubDO implements DurableObject {
       this.cachedSnapshotFetcher = null;
     }
     return this.cachedSnapshotFetcher;
+  }
+
+  private hasFreshSeed(repoKey: string, target: WaitTarget, nowMs: number): boolean {
+    const scopeKey = buildSnapshotScopeKey(extractSnapshotHints(target));
+    if (scopeKey.length === 0) {
+      return true;
+    }
+    const cacheKey = `${repoKey}::${scopeKey}`;
+    const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
+    return lastCompleted !== undefined && nowMs - lastCompleted < SEED_CACHE_TTL_MS;
   }
 
   private recordSeedCompleted(cacheKey: string, completedAtMs: number): void {
@@ -694,6 +728,9 @@ export class RepoHubDO implements DurableObject {
       const cacheKey = `${repoKey}::${scopeKey}`;
       if (this.seedInFlight.has(cacheKey)) {
         continue;
+      }
+      if (this.seedInFlight.size >= MAX_CONCURRENT_SEEDS_PER_HUB) {
+        break;
       }
       const lastCompleted = this.seedCompletedAtMs.get(cacheKey);
       if (lastCompleted !== undefined && now - lastCompleted < SEED_CACHE_TTL_MS) {
@@ -1086,15 +1123,19 @@ export class RepoHubDO implements DurableObject {
           parsed.data.nowMs,
         );
       } catch (err: unknown) {
-        if (nextState !== prevState) {
+        if (nextState !== prevState && this.repoStates.get(key) === nextState) {
           this.repoStates.set(key, prevState);
         }
         throw err;
       }
       if (nextState !== prevState && !outcome.appendResult.deduplicated) {
-        this.persistState(nextState, parsed.data.nowMs);
+        if (this.repoStates.get(key) === nextState) {
+          this.persistState(nextState, parsed.data.nowMs);
+        }
       } else if (outcome.appendResult.deduplicated && nextState !== prevState) {
-        this.repoStates.set(key, prevState);
+        if (this.repoStates.get(key) === nextState) {
+          this.repoStates.set(key, prevState);
+        }
       }
       const result: WebhookDispatchResult = {
         seq: outcome.appendResult.event.seq,
