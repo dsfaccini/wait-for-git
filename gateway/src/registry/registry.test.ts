@@ -583,10 +583,13 @@ describe("Control-plane SQLite stores", () => {
     ).rejects.toThrow(/consistent/);
 
     // Revocation preserves first revoked_at.
-    const firstRevoke = await keys.revoke(key.record.id, 10, "2026-12-01T00:00:00.000Z");
-    const secondRevoke = await keys.revoke(key.record.id, 10, "2026-12-05T00:00:00.000Z");
-    expect(firstRevoke?.revokedAt).toBe("2026-12-01T00:00:00.000Z");
-    expect(secondRevoke?.revokedAt).toBe("2026-12-01T00:00:00.000Z");
+    const nowMs = Date.now();
+    const firstRevokedAt = new Date(nowMs - 5 * 24 * 3600 * 1000).toISOString();
+    const secondRevokedAt = new Date(nowMs - 1 * 24 * 3600 * 1000).toISOString();
+    const firstRevoke = await keys.revoke(key.record.id, 10, firstRevokedAt);
+    const secondRevoke = await keys.revoke(key.record.id, 10, secondRevokedAt);
+    expect(firstRevoke?.revokedAt).toBe(firstRevokedAt);
+    expect(secondRevoke?.revokedAt).toBe(firstRevokedAt);
 
     // Revoked key cannot be reactivated.
     await expect(

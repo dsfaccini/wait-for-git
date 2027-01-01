@@ -130,3 +130,35 @@ export type {
   ExchangeGitHubOAuthCodeResult,
   GitHubRestAuthClientOptions,
 } from "./github-rest.js";
+
+export {
+  APP_JWT_BACKDATE_SEC,
+  APP_JWT_TTL_SEC,
+  DEFAULT_MIN_APP_RSA_MODULUS_BITS,
+  INSTALLATION_TOKEN_REFRESH_SKEW_MS,
+  MAX_INSTALLATION_AUTH_RESPONSE_BYTES,
+  MAX_INSTALLATION_TOKEN_CACHE_ENTRIES,
+  createGitHubAppInstallationClient,
+  importRsaSigningKey,
+  parseRsaPrivateKeyPem,
+  signGitHubAppJwt,
+} from "./app-installation.js";
+
+export type {
+  GitHubAppInstallationClient,
+  GitHubAppInstallationClientOptions,
+  ParsedRsaPrivateKey,
+  RepoInstallationToken,
+} from "./app-installation.js";
+
+export {
+  MAX_SNAPSHOT_BATCH_ENTITIES,
+  MAX_SNAPSHOT_RESPONSE_BYTES,
+  createGitHubSnapshotFetcher,
+} from "./github-snapshot.js";
+
+export type {
+  GitHubSnapshotFetcher,
+  GitHubSnapshotFetcherOptions,
+  SnapshotTargetHints,
+} from "./github-snapshot.js";

@@ -13,6 +13,7 @@ export {
   dictGet,
   dictSet,
   getCommentActivityTimestamp,
+  mergeRepoSnapshot,
   parseRepoState,
   reduceRepoState,
   type AdvisoryRecord,

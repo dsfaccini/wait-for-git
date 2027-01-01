@@ -5,13 +5,17 @@ import {
   PullRequestStateSchema,
   RepoSnapshotSchema,
   ReviewStateSchema,
+  type CheckRunSnapshot,
   type CheckStatus,
+  type CommentSnapshot,
+  type CommitStatusSnapshot,
   type CommitStatusState,
   type MergeableState,
   type PendingDeploymentSnapshot,
   type PullRequestState,
   type RepoSnapshot,
   type ReviewState,
+  type WorkflowRunSnapshot,
 } from "@wfg/protocol";
 import { z } from "zod";
 import type { NormalizedWebhookRecord } from "../webhooks/normalize.js";
@@ -1905,6 +1909,865 @@ export function reduceRepoState(
     current = applyWebhookEvent(current, event);
   }
   return current;
+}
+
+function mergePrNumberList(
+  existing: readonly number[],
+  prNumber: number | undefined,
+): readonly number[] {
+  if (prNumber === undefined || existing.includes(prNumber)) {
+    return existing;
+  }
+  return [...existing, prNumber];
+}
+
+function enrichExistingCheckRunMetadata(
+  existing: CheckRunRecord,
+  check: CheckRunSnapshot,
+  prNumber: number | undefined,
+): CheckRunRecord | null {
+  const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
+  const nextWorkflowRunId = existing.workflowRunId ?? check.workflowRunId;
+  const nextCheckSuiteId = existing.checkSuiteId ?? check.checkSuiteId;
+  const nextAppSlug = existing.appSlug ?? check.appSlug;
+  const nextUrl = existing.url ?? check.url;
+  if (
+    nextPrNumbers === existing.prNumbers &&
+    nextWorkflowRunId === existing.workflowRunId &&
+    nextCheckSuiteId === existing.checkSuiteId &&
+    nextAppSlug === existing.appSlug &&
+    nextUrl === existing.url
+  ) {
+    return null;
+  }
+  return {
+    ...existing,
+    ...(nextWorkflowRunId !== undefined ? { workflowRunId: nextWorkflowRunId } : {}),
+    ...(nextCheckSuiteId !== undefined ? { checkSuiteId: nextCheckSuiteId } : {}),
+    ...(nextAppSlug !== undefined ? { appSlug: nextAppSlug } : {}),
+    ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+    prNumbers: nextPrNumbers,
+  };
+}
+
+function mergeCheckRunSnapshot(
+  checkRuns: Readonly<Record<string, CheckRunRecord>>,
+  check: CheckRunSnapshot,
+  prNumber?: number,
+): Readonly<Record<string, CheckRunRecord>> {
+  const key = `${check.headSha}:${check.id}`;
+  const existing = dictGet(checkRuns, key);
+  const incomingAttempt = check.runAttempt ?? existing?.runAttempt ?? 1;
+
+  if (existing !== undefined) {
+    if (incomingAttempt < existing.runAttempt) {
+      const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+      return enriched === null ? checkRuns : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
+    }
+    if (incomingAttempt === existing.runAttempt) {
+      if (existing.status === "completed" && check.status !== "completed") {
+        const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+        return enriched === null
+          ? checkRuns
+          : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
+      }
+      const upgradingToCompleted = existing.status !== "completed" && check.status === "completed";
+      const cmp = compareIsoTimestamps(check.updatedAt, existing.updatedAt);
+      if ((!upgradingToCompleted && cmp <= 0) || (upgradingToCompleted && cmp < 0)) {
+        const enriched = enrichExistingCheckRunMetadata(existing, check, prNumber);
+        return enriched === null
+          ? checkRuns
+          : dictSet(checkRuns, key, enriched, DEFAULT_MAX_ENTITIES);
+      }
+    }
+  }
+
+  const prNumbers = mergePrNumberList(existing?.prNumbers ?? [], prNumber);
+  const carryRunStartedAt =
+    check.runStartedAt !== undefined
+      ? check.runStartedAt
+      : existing !== undefined && incomingAttempt === existing.runAttempt
+        ? existing.runStartedAt
+        : undefined;
+  const workflowRunId = check.workflowRunId ?? existing?.workflowRunId;
+  const checkSuiteId = check.checkSuiteId ?? existing?.checkSuiteId;
+  const startedAt = check.startedAt ?? existing?.startedAt;
+  const completedAt = check.completedAt ?? existing?.completedAt;
+  const appSlug = check.appSlug ?? existing?.appSlug;
+  const url = check.url ?? existing?.url;
+
+  const nextRecord: CheckRunRecord = {
+    id: check.id,
+    name: check.name,
+    headSha: check.headSha,
+    status: check.status,
+    conclusion: check.conclusion,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(carryRunStartedAt !== undefined ? { runStartedAt: carryRunStartedAt } : {}),
+    ...(workflowRunId !== undefined ? { workflowRunId } : {}),
+    ...(checkSuiteId !== undefined ? { checkSuiteId } : {}),
+    runAttempt: incomingAttempt,
+    ...(appSlug !== undefined ? { appSlug } : {}),
+    updatedAt: check.updatedAt,
+    ...(url !== undefined ? { url } : {}),
+    prNumbers,
+  };
+  return dictSet(checkRuns, key, nextRecord, DEFAULT_MAX_ENTITIES);
+}
+
+function mergePendingDeploymentRecord(
+  pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>,
+  deployments: Readonly<Record<string, DeploymentRecord>>,
+  incoming: PendingDeploymentRecord,
+): Readonly<Record<string, PendingDeploymentRecord>> {
+  if (
+    hasNewerNonWaitingDeployment(
+      deployments,
+      incoming.environment,
+      incoming.deploymentId,
+      incoming.headSha,
+      incoming.updatedAt,
+    )
+  ) {
+    return pendingDeployments;
+  }
+  const existing = dictGet(pendingDeployments, incoming.key);
+  if (existing !== undefined && compareIsoTimestamps(incoming.updatedAt, existing.updatedAt) <= 0) {
+    return pendingDeployments;
+  }
+  const merged: PendingDeploymentRecord = {
+    ...incoming,
+    seq: existing !== undefined ? existing.seq : incoming.seq,
+    ...(incoming.url !== undefined
+      ? { url: incoming.url }
+      : existing?.url !== undefined
+        ? { url: existing.url }
+        : {}),
+  };
+  return dictSet(pendingDeployments, incoming.key, merged, DEFAULT_MAX_ENTITIES);
+}
+
+function mergePendingDeploymentList(
+  existing: readonly PendingDeploymentRecord[],
+  incoming: readonly PendingDeploymentRecord[],
+  deployments: Readonly<Record<string, DeploymentRecord>>,
+): readonly PendingDeploymentRecord[] {
+  if (incoming.length === 0) {
+    return existing;
+  }
+  let map: Readonly<Record<string, PendingDeploymentRecord>> = {};
+  for (const item of existing) {
+    map = dictSet(map, item.key, item, DEFAULT_MAX_NESTED_ENTITIES);
+  }
+  for (const item of incoming) {
+    if (
+      hasNewerNonWaitingDeployment(
+        deployments,
+        item.environment,
+        item.deploymentId,
+        item.headSha,
+        item.updatedAt,
+      )
+    ) {
+      continue;
+    }
+    const prev = dictGet(map, item.key);
+    if (prev === undefined || compareIsoTimestamps(item.updatedAt, prev.updatedAt) > 0) {
+      map = dictSet(
+        map,
+        item.key,
+        { ...item, seq: prev !== undefined ? prev.seq : item.seq },
+        DEFAULT_MAX_NESTED_ENTITIES,
+      );
+    }
+  }
+  return Object.values(map);
+}
+
+function mergeWorkflowRunSnapshot(
+  workflowRuns: Readonly<Record<string, WorkflowRunRecord>>,
+  pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>,
+  deployments: Readonly<Record<string, DeploymentRecord>>,
+  run: WorkflowRunSnapshot,
+  prNumber?: number,
+): {
+  readonly workflowRuns: Readonly<Record<string, WorkflowRunRecord>>;
+  readonly pendingDeployments: Readonly<Record<string, PendingDeploymentRecord>>;
+} {
+  const key = String(run.id);
+  const existing = dictGet(workflowRuns, key);
+
+  if (existing !== undefined) {
+    if (run.runAttempt < existing.runAttempt) {
+      const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
+      return {
+        workflowRuns:
+          nextPrNumbers === existing.prNumbers
+            ? workflowRuns
+            : dictSet(workflowRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES),
+        pendingDeployments,
+      };
+    }
+    if (run.runAttempt === existing.runAttempt) {
+      if (existing.status === "completed" && run.status !== "completed") {
+        const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
+        return {
+          workflowRuns:
+            nextPrNumbers === existing.prNumbers
+              ? workflowRuns
+              : dictSet(workflowRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES),
+          pendingDeployments,
+        };
+      }
+      const upgradingToCompleted = existing.status !== "completed" && run.status === "completed";
+      const cmp = compareIsoTimestamps(run.updatedAt, existing.updatedAt);
+      if ((!upgradingToCompleted && cmp <= 0) || (upgradingToCompleted && cmp < 0)) {
+        const nextPrNumbers = mergePrNumberList(existing.prNumbers, prNumber);
+        return {
+          workflowRuns:
+            nextPrNumbers === existing.prNumbers
+              ? workflowRuns
+              : dictSet(workflowRuns, key, { ...existing, prNumbers: nextPrNumbers }, DEFAULT_MAX_ENTITIES),
+          pendingDeployments,
+        };
+      }
+    }
+  }
+
+  const incomingPending: PendingDeploymentRecord[] = (run.pendingDeployments ?? [])
+    .map((entry) => {
+      const pdKey = makePendingKey({
+        environment: entry.environment,
+        ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+        headSha: run.headSha,
+        workflowRunId: run.id,
+      });
+      return {
+        key: pdKey,
+        environment: entry.environment,
+        state: entry.state ?? "waiting",
+        ...(entry.deploymentId !== undefined ? { deploymentId: entry.deploymentId } : {}),
+        headSha: run.headSha,
+        workflowRunId: run.id,
+        updatedAt: run.updatedAt,
+        seq: 0,
+        ...(entry.url !== undefined ? { url: entry.url } : {}),
+      };
+    })
+    .filter(
+      (entry) =>
+        !hasNewerNonWaitingDeployment(
+          deployments,
+          entry.environment,
+          entry.deploymentId,
+          entry.headSha,
+          entry.updatedAt,
+        ),
+    );
+
+  const shouldClearOnComplete = run.status === "completed" && incomingPending.length === 0;
+  let nextPendingDeployments = pendingDeployments;
+  let mergedRunPending: readonly PendingDeploymentRecord[];
+  if (shouldClearOnComplete) {
+    const filtered: Record<string, PendingDeploymentRecord> = {};
+    for (const [pdKey, pdVal] of Object.entries(pendingDeployments)) {
+      if (pdVal.workflowRunId !== run.id) {
+        setMutableKey(filtered, pdKey, pdVal);
+      }
+    }
+    nextPendingDeployments = trimMutableRecord(filtered, DEFAULT_MAX_ENTITIES);
+    mergedRunPending = [];
+  } else {
+    for (const entry of incomingPending) {
+      nextPendingDeployments = mergePendingDeploymentRecord(
+        nextPendingDeployments,
+        deployments,
+        entry,
+      );
+    }
+    mergedRunPending = mergePendingDeploymentList(
+      existing?.pendingDeployments ?? [],
+      incomingPending,
+      deployments,
+    );
+  }
+
+  const createdAt =
+    existing !== undefined && compareIsoTimestamps(existing.createdAt, run.createdAt) < 0
+      ? existing.createdAt
+      : run.createdAt;
+  const carryRunStartedAt =
+    run.runStartedAt !== undefined
+      ? run.runStartedAt
+      : existing !== undefined && run.runAttempt === existing.runAttempt
+        ? existing.runStartedAt
+        : undefined;
+  const workflowId = run.workflowId ?? existing?.workflowId;
+  const branch = run.branch ?? existing?.branch;
+  const url = run.url ?? existing?.url;
+  const prNumbers = mergePrNumberList(existing?.prNumbers ?? [], prNumber);
+
+  const nextRun: WorkflowRunRecord = {
+    id: run.id,
+    ...(workflowId !== undefined ? { workflowId } : {}),
+    workflowKey: makeWorkflowKey(workflowId, run.name),
+    name: run.name,
+    triggerEvent: run.triggerEvent,
+    headSha: run.headSha,
+    ...(branch !== undefined ? { branch } : {}),
+    status: run.status,
+    conclusion: run.conclusion,
+    createdAt,
+    updatedAt: run.updatedAt,
+    ...(carryRunStartedAt !== undefined ? { runStartedAt: carryRunStartedAt } : {}),
+    runAttempt: run.runAttempt,
+    pendingDeployments: mergedRunPending,
+    ...(url !== undefined ? { url } : {}),
+    prNumbers,
+  };
+  return {
+    workflowRuns: dictSet(workflowRuns, key, nextRun, DEFAULT_MAX_ENTITIES),
+    pendingDeployments: nextPendingDeployments,
+  };
+}
+
+function mergeCommitStatusSnapshot(
+  commitStatuses: Readonly<Record<string, CommitStatusRecord>>,
+  st: CommitStatusSnapshot,
+): Readonly<Record<string, CommitStatusRecord>> {
+  const key = `${st.headSha}:${st.context}`;
+  const existing = dictGet(commitStatuses, key);
+  if (existing !== undefined) {
+    const cmp = compareIsoTimestamps(st.updatedAt, existing.updatedAt);
+    if (cmp < 0) {
+      return commitStatuses;
+    }
+    if (cmp === 0 && !(existing.state === "pending" && st.state !== "pending")) {
+      return commitStatuses;
+    }
+  }
+  const targetUrl = st.targetUrl ?? existing?.targetUrl;
+  return dictSet(
+    commitStatuses,
+    key,
+    {
+      context: st.context,
+      state: st.state,
+      headSha: st.headSha,
+      ...(targetUrl !== undefined ? { targetUrl } : {}),
+      updatedAt: st.updatedAt,
+    },
+    DEFAULT_MAX_ENTITIES,
+  );
+}
+
+function mergeCommentSnapshots(
+  existingComments: Readonly<Record<string, CommentRecord>>,
+  incomingComments: readonly CommentSnapshot[] | undefined,
+  forceIssueKind: boolean,
+): Readonly<Record<string, CommentRecord>> {
+  if (incomingComments === undefined || incomingComments.length === 0) {
+    return existingComments;
+  }
+  let merged = existingComments;
+  for (const comment of incomingComments) {
+    const commentKind = forceIssueKind
+      ? "issue"
+      : isSnapshotReviewComment(comment)
+        ? "review"
+        : "issue";
+    const key = commentKind === "review" ? `rc:${comment.id}` : `ic:${comment.id}`;
+    const existing = dictGet(merged, key);
+    if (existing !== undefined) {
+      const cmp = compareIsoTimestamps(
+        getCommentActivityTimestamp(comment),
+        getCommentActivityTimestamp(existing),
+      );
+      if (cmp <= 0) {
+        continue;
+      }
+    }
+    merged = dictSet(
+      merged,
+      key,
+      {
+        key,
+        id: comment.id,
+        ...(comment.author !== undefined ? { author: comment.author } : {}),
+        actorIsBot: comment.actorIsBot,
+        createdAt: comment.createdAt,
+        updatedAt: comment.updatedAt,
+        markers: [...comment.markers],
+        isPrComment: forceIssueKind ? false : comment.isPrComment,
+        commentKind,
+        seq: existing !== undefined ? existing.seq : 0,
+        ...(comment.url !== undefined
+          ? { url: comment.url }
+          : existing?.url !== undefined
+            ? { url: existing.url }
+            : {}),
+      },
+      DEFAULT_MAX_NESTED_ENTITIES,
+    );
+  }
+  return merged;
+}
+
+export function mergeRepoSnapshot(prevState: RepoState, snapshot: RepoSnapshot): RepoState {
+  const parsed = RepoSnapshotSchema.parse(snapshot);
+  if (parsed.repo.toLowerCase() !== prevState.repo.toLowerCase()) {
+    return prevState;
+  }
+
+  let pullRequests = prevState.pullRequests;
+  let issues = prevState.issues;
+  let checkRuns = prevState.checkRuns;
+  let workflowRuns = prevState.workflowRuns;
+  let commitStatuses = prevState.commitStatuses;
+  let deployments = prevState.deployments;
+  let pendingDeployments = prevState.pendingDeployments;
+  let releases = prevState.releases;
+  let advisories = prevState.advisories;
+
+  for (const dep of parsed.deployments ?? []) {
+    const key = `${dep.environment.toLowerCase()}:${dep.id}`;
+    const existing = dictGet(deployments, key);
+    if (existing !== undefined && compareIsoTimestamps(dep.updatedAt, existing.updatedAt) <= 0) {
+      continue;
+    }
+    const protectionResolvedAt = existing?.protectionResolvedAt;
+    const rawWaiting = dep.isPendingProtection ?? isWaitingDeploymentState(dep.state);
+    const suppressedByProtectionWatermark =
+      rawWaiting &&
+      protectionResolvedAt !== undefined &&
+      compareIsoTimestamps(dep.updatedAt, protectionResolvedAt) <= 0;
+    deployments = dictSet(
+      deployments,
+      key,
+      {
+        id: dep.id,
+        environment: dep.environment,
+        ...(dep.headSha !== undefined
+          ? { headSha: dep.headSha }
+          : existing?.headSha !== undefined
+            ? { headSha: existing.headSha }
+            : {}),
+        ...(dep.ref !== undefined
+          ? { ref: dep.ref }
+          : existing?.ref !== undefined
+            ? { ref: existing.ref }
+            : {}),
+        state: dep.state,
+        isPendingProtection: suppressedByProtectionWatermark ? false : rawWaiting,
+        ...(protectionResolvedAt !== undefined ? { protectionResolvedAt } : {}),
+        updatedAt: dep.updatedAt,
+        seq: existing !== undefined ? existing.seq : 0,
+        ...(dep.url !== undefined
+          ? { url: dep.url }
+          : existing?.url !== undefined
+            ? { url: existing.url }
+            : {}),
+      },
+      DEFAULT_MAX_ENTITIES,
+    );
+  }
+
+  for (const check of parsed.checkRuns ?? []) {
+    checkRuns = mergeCheckRunSnapshot(checkRuns, check);
+  }
+
+  for (const run of parsed.workflowRuns ?? []) {
+    const mergedRun = mergeWorkflowRunSnapshot(workflowRuns, pendingDeployments, deployments, run);
+    workflowRuns = mergedRun.workflowRuns;
+    pendingDeployments = mergedRun.pendingDeployments;
+  }
+
+  for (const st of parsed.statuses ?? []) {
+    commitStatuses = mergeCommitStatusSnapshot(commitStatuses, st);
+  }
+
+  for (const pd of parsed.pendingDeployments ?? []) {
+    pendingDeployments = mergePendingDeploymentRecord(
+      pendingDeployments,
+      deployments,
+      toPendingRecord(pd, 0),
+    );
+  }
+
+  for (const rel of parsed.releases ?? []) {
+    const key = String(rel.id);
+    const existing = dictGet(releases, key);
+    if (existing !== undefined && compareIsoTimestamps(rel.updatedAt, existing.updatedAt) <= 0) {
+      continue;
+    }
+    releases = dictSet(
+      releases,
+      key,
+      {
+        id: rel.id,
+        tagName: rel.tagName,
+        draft: rel.draft,
+        prerelease: rel.prerelease,
+        ...(rel.publishedAt !== undefined
+          ? { publishedAt: rel.publishedAt }
+          : existing?.publishedAt !== undefined
+            ? { publishedAt: existing.publishedAt }
+            : {}),
+        updatedAt: rel.updatedAt,
+        ...(existing?.action !== undefined ? { action: existing.action } : {}),
+        seq: existing !== undefined ? existing.seq : 0,
+        ...(rel.url !== undefined
+          ? { url: rel.url }
+          : existing?.url !== undefined
+            ? { url: existing.url }
+            : {}),
+      },
+      DEFAULT_MAX_ENTITIES,
+    );
+  }
+
+  for (const adv of parsed.advisories ?? []) {
+    const existing = dictGet(advisories, adv.ghsaId);
+    if (existing !== undefined && compareIsoTimestamps(adv.updatedAt, existing.updatedAt) <= 0) {
+      continue;
+    }
+    advisories = dictSet(
+      advisories,
+      adv.ghsaId,
+      {
+        ghsaId: adv.ghsaId,
+        severity: adv.severity,
+        state: adv.state,
+        ...(adv.publishedAt !== undefined
+          ? { publishedAt: adv.publishedAt }
+          : existing?.publishedAt !== undefined
+            ? { publishedAt: existing.publishedAt }
+            : {}),
+        updatedAt: adv.updatedAt,
+        ...(existing?.action !== undefined ? { action: existing.action } : {}),
+        ...(adv.url !== undefined
+          ? { url: adv.url }
+          : existing?.url !== undefined
+            ? { url: existing.url }
+            : {}),
+      },
+      DEFAULT_MAX_ENTITIES,
+    );
+  }
+
+  for (const issue of parsed.issues ?? []) {
+    const key = String(issue.number);
+    const existing = dictGet(issues, key);
+    const mergedComments = mergeCommentSnapshots(existing?.comments ?? {}, issue.comments, true);
+    const isExistingPlaceholder = existing?.isPlaceholder === true;
+    if (
+      existing !== undefined &&
+      !isExistingPlaceholder &&
+      compareIsoTimestamps(issue.updatedAt, existing.updatedAt) <= 0
+    ) {
+      const nextUrl = existing.url ?? issue.url;
+      issues = dictSet(
+        issues,
+        key,
+        {
+          ...existing,
+          ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+          comments: mergedComments,
+        },
+        DEFAULT_MAX_ENTITIES,
+      );
+      continue;
+    }
+    issues = dictSet(
+      issues,
+      key,
+      {
+        number: issue.number,
+        state: issue.state,
+        labels: [...issue.labels],
+        assignees: [...(issue.assignees ?? [])],
+        updatedAt: issue.updatedAt,
+        isPlaceholder: false,
+        ...(existing?.lastAssignedSeq !== undefined
+          ? { lastAssignedSeq: existing.lastAssignedSeq }
+          : {}),
+        ...(existing?.lastAssignedActor !== undefined
+          ? { lastAssignedActor: existing.lastAssignedActor }
+          : {}),
+        ...(existing?.lastAssignedAt !== undefined
+          ? { lastAssignedAt: existing.lastAssignedAt }
+          : {}),
+        ...(existing?.lastAssignee !== undefined ? { lastAssignee: existing.lastAssignee } : {}),
+        ...(issue.url !== undefined
+          ? { url: issue.url }
+          : existing?.url !== undefined
+            ? { url: existing.url }
+            : {}),
+        comments: mergedComments,
+      },
+      DEFAULT_MAX_ENTITIES,
+    );
+  }
+
+  for (const pr of parsed.pullRequests ?? []) {
+    const prKey = String(pr.number);
+    const existing = dictGet(pullRequests, prKey);
+
+    for (const check of pr.checkRuns ?? []) {
+      checkRuns = mergeCheckRunSnapshot(checkRuns, check, pr.number);
+    }
+
+    for (const run of pr.workflowRuns ?? []) {
+      const mergedRun = mergeWorkflowRunSnapshot(
+        workflowRuns,
+        pendingDeployments,
+        deployments,
+        run,
+        pr.number,
+      );
+      workflowRuns = mergedRun.workflowRuns;
+      pendingDeployments = mergedRun.pendingDeployments;
+    }
+
+    for (const st of pr.statuses ?? []) {
+      commitStatuses = mergeCommitStatusSnapshot(commitStatuses, st);
+    }
+
+    for (const pd of pr.pendingDeployments ?? []) {
+      pendingDeployments = mergePendingDeploymentRecord(
+        pendingDeployments,
+        deployments,
+        toPendingRecord(
+          {
+            ...pd,
+            ...(pd.headSha !== undefined ? { headSha: pd.headSha } : { headSha: pr.headSha }),
+          },
+          0,
+        ),
+      );
+    }
+
+    let mergedReviews = existing?.reviews ?? {};
+    for (const rev of pr.reviews ?? []) {
+      const revKey = String(rev.id);
+      const existingRev = dictGet(mergedReviews, revKey);
+      if (existingRev !== undefined) {
+        const cmp = compareIsoTimestamps(rev.submittedAt, existingRev.submittedAt);
+        if (cmp < 0) {
+          continue;
+        }
+        if (cmp === 0 && reviewTieRank(rev.state) <= reviewTieRank(existingRev.state)) {
+          continue;
+        }
+      }
+      mergedReviews = dictSet(
+        mergedReviews,
+        revKey,
+        {
+          id: rev.id,
+          ...(rev.author !== undefined ? { author: rev.author } : {}),
+          actorIsBot: rev.actorIsBot,
+          state: rev.state,
+          ...(rev.commitId !== undefined ? { commitId: rev.commitId } : {}),
+          submittedAt: rev.submittedAt,
+          markers: [...rev.markers],
+          seq: existingRev !== undefined ? existingRev.seq : 0,
+          ...(rev.url !== undefined
+            ? { url: rev.url }
+            : existingRev?.url !== undefined
+              ? { url: existingRev.url }
+              : {}),
+        },
+        DEFAULT_MAX_NESTED_ENTITIES,
+      );
+    }
+
+    let mergedThreads = existing?.threads ?? {};
+    for (const thread of pr.threads ?? []) {
+      const existingThread = dictGet(mergedThreads, thread.id);
+      if (
+        existingThread !== undefined &&
+        compareIsoTimestamps(thread.updatedAt, existingThread.updatedAt) <= 0
+      ) {
+        continue;
+      }
+      mergedThreads = dictSet(
+        mergedThreads,
+        thread.id,
+        {
+          id: thread.id,
+          isResolved: thread.isResolved,
+          updatedAt: thread.updatedAt,
+        },
+        DEFAULT_MAX_NESTED_ENTITIES,
+      );
+    }
+
+    const mergedComments = mergeCommentSnapshots(existing?.comments ?? {}, pr.comments, false);
+
+    const isExistingPlaceholder = existing?.isPlaceholder === true;
+    const existingEffectiveUpdatedAt =
+      existing !== undefined && !isExistingPlaceholder
+        ? existing.lastPushAt !== undefined &&
+          compareIsoTimestamps(existing.lastPushAt, existing.updatedAt) > 0
+          ? existing.lastPushAt
+          : existing.updatedAt
+        : undefined;
+    const prTimeCmp =
+      existing !== undefined && !isExistingPlaceholder && existingEffectiveUpdatedAt !== undefined
+        ? compareIsoTimestamps(pr.updatedAt, existingEffectiveUpdatedAt)
+        : 1;
+    const incomingOlderThanExisting = prTimeCmp < 0;
+    const incomingSameSecond = prTimeCmp === 0;
+
+    const enumeratedUnresolved = Object.values(mergedThreads).filter(
+      (thread) => !thread.isResolved,
+    ).length;
+    const snapshotEnumeratedUnresolved = (pr.threads ?? []).filter(
+      (thread) => !thread.isResolved,
+    ).length;
+    const snapshotExcess =
+      pr.unresolvedThreads !== undefined
+        ? Math.max(0, pr.unresolvedThreads - snapshotEnumeratedUnresolved)
+        : 0;
+    const existingExcess =
+      existing !== undefined && existing.unresolvedThreadsCount !== undefined
+        ? Math.max(
+            0,
+            existing.unresolvedThreadsCount -
+              Object.values(existing.threads).filter((thread) => !thread.isResolved).length,
+          )
+        : 0;
+    const hasUnresolvedCount =
+      pr.unresolvedThreads !== undefined || existing?.unresolvedThreadsCount !== undefined;
+    const effectiveExcess = incomingOlderThanExisting
+      ? existing?.unresolvedThreadsCount !== undefined
+        ? existingExcess
+        : snapshotExcess
+      : incomingSameSecond
+        ? pr.unresolvedThreads !== undefined
+          ? existing?.unresolvedThreadsCount !== undefined
+            ? Math.max(existingExcess, snapshotExcess)
+            : snapshotExcess
+          : existingExcess
+        : pr.unresolvedThreads !== undefined
+          ? snapshotExcess
+          : existingExcess;
+    const unresolvedThreadsCount = hasUnresolvedCount
+      ? enumeratedUnresolved + effectiveExcess
+      : undefined;
+
+    if ((incomingOlderThanExisting || incomingSameSecond) && existing !== undefined) {
+      const sameHead = pr.headSha === existing.headSha;
+      const tieMerged = incomingSameSecond && sameHead && (existing.merged || pr.merged);
+      const tieState: PullRequestState = tieMerged ? "MERGED" : existing.state;
+      const tieMergeable: MergeableState =
+        incomingSameSecond && sameHead && existing.mergeable === "UNKNOWN" && pr.mergeable !== "UNKNOWN"
+          ? pr.mergeable
+          : existing.mergeable;
+      const tieMergeableState =
+        incomingSameSecond && sameHead
+          ? (existing.mergeableState ?? pr.mergeableState)
+          : existing.mergeableState;
+      const tieBaseRef = existing.baseRef ?? pr.baseRef;
+      const tieUrl = existing.url ?? pr.url;
+
+      pullRequests = dictSet(
+        pullRequests,
+        prKey,
+        {
+          ...existing,
+          state: tieState,
+          merged: tieMerged || existing.merged,
+          mergeable: tieMergeable,
+          ...(tieMergeableState !== undefined ? { mergeableState: tieMergeableState } : {}),
+          ...(tieBaseRef !== undefined ? { baseRef: tieBaseRef } : {}),
+          ...(tieUrl !== undefined ? { url: tieUrl } : {}),
+          ...(unresolvedThreadsCount !== undefined ? { unresolvedThreadsCount } : {}),
+          reviews: mergedReviews,
+          threads: mergedThreads,
+          comments: mergedComments,
+        },
+        DEFAULT_MAX_ENTITIES,
+      );
+      continue;
+    }
+
+    const isMerged = pr.merged || (existing !== undefined && existing.merged);
+    const nextState: PullRequestState = isMerged ? "MERGED" : pr.state;
+    const headChanged =
+      existing !== undefined && !isExistingPlaceholder && pr.headSha !== existing.headSha;
+    const nextMergeable: MergeableState =
+      pr.mergeable === "UNKNOWN" &&
+      existing !== undefined &&
+      !isExistingPlaceholder &&
+      !headChanged &&
+      existing.mergeable !== "UNKNOWN"
+        ? existing.mergeable
+        : pr.mergeable;
+    const lastPushAt =
+      existing === undefined || isExistingPlaceholder || headChanged
+        ? (pr.lastPushAt ?? pr.updatedAt)
+        : (existing.lastPushAt ?? pr.lastPushAt);
+    const mergeQueueRemovalReason = isMerged
+      ? undefined
+      : (pr.mergeQueueRemovalReason ??
+        (!headChanged ? existing?.mergeQueueRemovalReason : undefined));
+    const mergeQueueRemovedAt = isMerged
+      ? undefined
+      : (pr.mergeQueueRemovedAt ?? (!headChanged ? existing?.mergeQueueRemovedAt : undefined));
+    const baseRef = pr.baseRef ?? existing?.baseRef;
+    const mergeableState =
+      pr.mergeableState ?? (!headChanged ? existing?.mergeableState : undefined);
+    const url = pr.url ?? existing?.url;
+
+    pullRequests = dictSet(
+      pullRequests,
+      prKey,
+      {
+        number: pr.number,
+        state: nextState,
+        draft: pr.draft,
+        merged: isMerged,
+        mergeable: nextMergeable,
+        ...(mergeableState !== undefined ? { mergeableState } : {}),
+        headSha: pr.headSha,
+        ...(baseRef !== undefined ? { baseRef } : {}),
+        labels: [...pr.labels],
+        ...(lastPushAt !== undefined ? { lastPushAt } : {}),
+        ...(mergeQueueRemovalReason !== undefined ? { mergeQueueRemovalReason } : {}),
+        ...(mergeQueueRemovedAt !== undefined ? { mergeQueueRemovedAt } : {}),
+        ...(unresolvedThreadsCount !== undefined ? { unresolvedThreadsCount } : {}),
+        updatedAt: pr.updatedAt,
+        isPlaceholder: false,
+        ...(url !== undefined ? { url } : {}),
+        reviews: mergedReviews,
+        threads: mergedThreads,
+        comments: mergedComments,
+      },
+      DEFAULT_MAX_ENTITIES,
+    );
+  }
+
+  return {
+    repo: prevState.repo,
+    lastSeq: prevState.lastSeq,
+    maxDeliveryIds: prevState.maxDeliveryIds,
+    seenDeliveryIds: prevState.seenDeliveryIds,
+    pullRequests,
+    issues,
+    checkRuns,
+    checkSuites: prevState.checkSuites,
+    workflowRuns,
+    commitStatuses,
+    mergeGroupRemovals: prevState.mergeGroupRemovals,
+    deployments,
+    pendingDeployments,
+    releases,
+    advisories,
+    events: prevState.events,
+  };
 }
 
 const CheckRunRecordSchema: z.ZodType<CheckRunRecord> = z.object({

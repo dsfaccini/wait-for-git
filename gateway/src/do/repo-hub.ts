@@ -1555,6 +1555,86 @@ export class RepoHubCore {
     this.deleteWaitCheck(socketId, interestId);
   }
 
+  public hasActiveInterest(socketId: string, interestId: string): boolean {
+    const rows = this.sql.exec(
+      "SELECT 1 FROM repo_hub_socket_interests WHERE socket_id = ? AND interest_id = ? LIMIT 1",
+      socketId,
+      interestId,
+    );
+    return rows.length > 0;
+  }
+
+  public async reevaluateRepo(repo: string, nowMs: number = this.nowMs()): Promise<number> {
+    if (this.evaluateWaitTarget === undefined) {
+      return 0;
+    }
+    let verdictsSent = 0;
+    const repoLower = repo.toLowerCase();
+    try {
+      this.closeExpiredSockets(nowMs);
+      const latestCursor = this.ringBuffer.getLatestCursor();
+      for (const socket of this.sockets.getWebSockets()) {
+        const attachment = parseSocketAttachment(socket.deserializeAttachment());
+        if (!attachment || nowMs >= attachment.maxAgeAtMs) {
+          continue;
+        }
+        const interests = this.loadSocketInterests(attachment.socketId);
+        let cursorUpdated = attachment.lastCursor;
+        for (const interest of interests) {
+          if (interest.waitTarget === undefined) {
+            continue;
+          }
+          if (interest.repo.toLowerCase() !== repoLower) {
+            continue;
+          }
+          if (
+            this.authorizeRepo !== undefined &&
+            !this.authorizeRepo(interest.repo, {
+              socketId: attachment.socketId,
+              principalId: attachment.principalId,
+            })
+          ) {
+            this.removeSocketInterest(attachment.socketId, interest.id);
+            continue;
+          }
+          const evaluation = this.evaluateWaitTarget(
+            interest.repo,
+            interest.waitTarget,
+            nowMs,
+          );
+          if (evaluation.status === "terminal") {
+            this.removeSocketInterest(attachment.socketId, interest.id);
+            const sent = trySendFrame(socket, {
+              type: "verdict",
+              cursor: latestCursor,
+              interestId: interest.id,
+              verdict: evaluation.output,
+            });
+            if (sent) {
+              cursorUpdated = maxCursor(cursorUpdated, latestCursor);
+              verdictsSent += 1;
+            }
+          } else if (evaluation.nextCheckAtMs !== undefined) {
+            this.setWaitCheck(attachment.socketId, interest.id, evaluation.nextCheckAtMs);
+          } else {
+            this.deleteWaitCheck(attachment.socketId, interest.id);
+          }
+        }
+        if (cursorUpdated !== attachment.lastCursor) {
+          socket.serializeAttachment(
+            serializeSocketAttachment({
+              ...attachment,
+              lastCursor: cursorUpdated,
+            }),
+          );
+        }
+      }
+    } finally {
+      await this.scheduleNextAlarm(nowMs);
+    }
+    return verdictsSent;
+  }
+
   public evaluatePendingWaitTargets(nowMs: number = this.nowMs()): number {
     if (this.evaluateWaitTarget === undefined) {
       return 0;
